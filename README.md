@@ -11,16 +11,9 @@
 > 更新日志：<https://github.com/ImYoyoData/HyperV-VMManager/blob/main/CHANGELOG.md>
 > 两分钟产品宣传片（浅色主题）
 
-<video
-  src="https://raw.githubusercontent.com/ImYoyoData/HyperV-VMManager/main/promo-video/promo.mp4"
-  poster="https://raw.githubusercontent.com/ImYoyoData/HyperV-VMManager/main/promo-video/poster.jpg"
-  controls
-  playsinline
-  preload="metadata"
-  width="100%"
-></video>
+[![Hyper-V 虚拟机管理助手 · 两分钟宣传片（点击播放）](promo-video/preview.gif)](https://cdn.jsdelivr.net/gh/ImYoyoData/HyperV-VMManager@main/promo-video/promo-web-720p.mp4)
 
-如果内嵌播放器没有出现，可以直接下载 [`promo-video/promo.mp4`](promo-video/promo.mp4)。
+点击动图在浏览器中播放 720p 预览（2 分钟，含旁白）。完整 1080p 文件见 [`promo-video/promo.mp4`](promo-video/promo.mp4)。
 
 ## 为什么做这个
 
