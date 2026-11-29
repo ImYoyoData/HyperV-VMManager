@@ -209,7 +209,7 @@ func (s *HyperVService) reconcilePortForwards(parent context.Context, force bool
 	}
 
 	current, listErr := client.ListPortProxyRules(ctx)
-	plan := planPortForwards(rules, vms, vmErr, current, listErr, force, now)
+	plan := planPortForwards(rules, vms, vmErr, current, listErr, force, now, s.settings.Get().Web.Port)
 	if len(plan.apply) > 0 || len(plan.removePorts) > 0 {
 		if err := client.ApplyPortProxyRules(ctx, hyperv.ApplyPortProxyRequest{
 			Rules:       plan.apply,
@@ -252,6 +252,7 @@ func planPortForwards(
 	listErr error,
 	force bool,
 	now string,
+	reservedPort int,
 ) portForwardPlan {
 	plan := portForwardPlan{statuses: make(map[string]portforward.Status, len(rules))}
 
@@ -282,6 +283,14 @@ func planPortForwards(
 	desired := make(map[int]bool, len(rules))
 	for _, rule := range rules {
 		if !rule.Enabled {
+			continue
+		}
+		if reservedPort > 0 && rule.ExternalPort == reservedPort {
+			plan.statuses[rule.ID] = portforward.Status{
+				State:     portforward.StateError,
+				Message:   fmt.Sprintf("宿主机端口 %d 保留给网页服务端，请换一个端口", reservedPort),
+				UpdatedAt: now,
+			}
 			continue
 		}
 		var targetIP, vmState, message, state string

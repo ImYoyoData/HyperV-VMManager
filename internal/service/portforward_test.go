@@ -54,7 +54,7 @@ func TestResolvePortForwardTargetFixedIP(t *testing.T) {
 func TestPlanPortForwardsCleansDisabledRuleMapping(t *testing.T) {
 	rules := []portforward.Rule{{ID: "a", Name: "rdp", Enabled: false, VMName: "vm1", Protocol: "TCP", ExternalPort: 13389, InternalPort: 3389}}
 	current := []hyperv.PortProxyRule{{Protocol: "TCP", ExternalIPAddress: "0.0.0.0", ExternalPort: 13389, InternalIPAddress: "192.168.100.2", InternalPort: 3389}}
-	plan := planPortForwards(rules, nil, nil, current, nil, false, "now")
+	plan := planPortForwards(rules, nil, nil, current, nil, false, "now", 0)
 	if len(plan.apply) != 0 {
 		t.Fatalf("停用规则不应写入映射: %+v", plan.apply)
 	}
@@ -67,7 +67,7 @@ func TestPlanPortForwardsCleansWaitingVMMapping(t *testing.T) {
 	rules := []portforward.Rule{{ID: "a", Name: "rdp", Enabled: true, VMName: "vm1", Protocol: "TCP", ExternalPort: 13389, InternalPort: 3389}}
 	vms := []hyperv.VM{{Name: "vm1", State: "Off"}}
 	current := []hyperv.PortProxyRule{{Protocol: "TCP", ExternalIPAddress: "0.0.0.0", ExternalPort: 13389, InternalIPAddress: "192.168.100.2", InternalPort: 3389}}
-	plan := planPortForwards(rules, vms, nil, current, nil, false, "now")
+	plan := planPortForwards(rules, vms, nil, current, nil, false, "now", 0)
 	if len(plan.removePorts) != 1 || plan.removePorts[0] != 13389 {
 		t.Fatalf("虚拟机未运行时应清理旧映射，实际 %v", plan.removePorts)
 	}
@@ -79,7 +79,7 @@ func TestPlanPortForwardsCleansWaitingVMMapping(t *testing.T) {
 func TestPlanPortForwardsReappliesNonDefaultListenAddress(t *testing.T) {
 	rules := []portforward.Rule{{ID: "a", Name: "rdp", Enabled: true, InternalIPAddress: "10.0.0.5", Protocol: "TCP", ExternalPort: 13389, InternalPort: 3389}}
 	current := []hyperv.PortProxyRule{{Protocol: "TCP", ExternalIPAddress: "127.0.0.1", ExternalPort: 13389, InternalIPAddress: "10.0.0.5", InternalPort: 3389}}
-	plan := planPortForwards(rules, nil, nil, current, nil, false, "now")
+	plan := planPortForwards(rules, nil, nil, current, nil, false, "now", 0)
 	if len(plan.apply) != 1 || plan.apply[0].ExternalPort != 13389 {
 		t.Fatalf("非 0.0.0.0 的旧映射应重写，实际 %+v", plan.apply)
 	}
@@ -90,7 +90,7 @@ func TestPlanPortForwardsKeepsFixedRuleWhenVMListFails(t *testing.T) {
 		{ID: "fixed", Name: "web", Enabled: true, InternalIPAddress: "10.0.0.6", Protocol: "TCP", ExternalPort: 18080, InternalPort: 80},
 		{ID: "vm", Name: "rdp", Enabled: true, VMName: "vm1", Protocol: "TCP", ExternalPort: 13389, InternalPort: 3389},
 	}
-	plan := planPortForwards(rules, nil, errors.New("boom"), nil, nil, false, "now")
+	plan := planPortForwards(rules, nil, errors.New("boom"), nil, nil, false, "now", 0)
 	if len(plan.apply) != 1 || plan.apply[0].ExternalPort != 18080 {
 		t.Fatalf("固定 IP 规则应继续生效，实际 %+v", plan.apply)
 	}
@@ -102,7 +102,7 @@ func TestPlanPortForwardsKeepsFixedRuleWhenVMListFails(t *testing.T) {
 func TestPlanPortForwardsNoopWhenMappingMatches(t *testing.T) {
 	rules := []portforward.Rule{{ID: "a", Name: "rdp", Enabled: true, InternalIPAddress: "10.0.0.5", Protocol: "TCP", ExternalPort: 13389, InternalPort: 3389}}
 	current := []hyperv.PortProxyRule{{Protocol: "TCP", ExternalIPAddress: "0.0.0.0", ExternalPort: 13389, InternalIPAddress: "10.0.0.5", InternalPort: 3389}}
-	plan := planPortForwards(rules, nil, nil, current, nil, false, "now")
+	plan := planPortForwards(rules, nil, nil, current, nil, false, "now", 0)
 	if len(plan.apply) != 0 || len(plan.removePorts) != 0 {
 		t.Fatalf("映射一致时不应改动: apply=%v remove=%v", plan.apply, plan.removePorts)
 	}
@@ -137,5 +137,20 @@ func TestResolvePortForwardTargetWaitsForMissingNetwork(t *testing.T) {
 	_, _, message, state := resolvePortForwardTarget(portforward.Rule{VMName: "vm1", NetworkName: "NAT-Internal"}, vms)
 	if state != portforward.StateWaiting || message == "" {
 		t.Fatalf("指定网卡没有 IP 时应在等待状态，实际 state=%q message=%q", state, message)
+	}
+}
+
+func TestPlanPortForwardsCleansReservedWebPort(t *testing.T) {
+	rules := []portforward.Rule{{ID: "web", Name: "web", Enabled: true, InternalIPAddress: "10.0.0.6", Protocol: "TCP", ExternalPort: 17890, InternalPort: 80}}
+	current := []hyperv.PortProxyRule{{Protocol: "TCP", ExternalIPAddress: "0.0.0.0", ExternalPort: 17890, InternalIPAddress: "10.0.0.6", InternalPort: 80}}
+	plan := planPortForwards(rules, nil, nil, current, nil, false, "now", 17890)
+	if len(plan.apply) != 0 {
+		t.Fatalf("保留端口不应写入映射: %+v", plan.apply)
+	}
+	if len(plan.removePorts) != 1 || plan.removePorts[0] != 17890 {
+		t.Fatalf("保留端口的旧映射应被清理，实际 %v", plan.removePorts)
+	}
+	if plan.statuses["web"].State != portforward.StateError {
+		t.Fatalf("保留端口应报错，实际 %q", plan.statuses["web"].State)
 	}
 }
