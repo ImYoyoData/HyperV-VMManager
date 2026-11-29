@@ -7,5 +7,7 @@ export type {
     Settings,
     TunnelConfig,
     TunnelMapping,
+    TunnelProfile,
+    TunnelProfileProxy,
     WebConfig
 } from "./models.js";

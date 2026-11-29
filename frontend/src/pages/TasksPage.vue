@@ -8,7 +8,13 @@ import {
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
-import { RefreshOutline } from "@vicons/ionicons5";
+import {
+  AlertCircleOutline,
+  CheckmarkCircleOutline,
+  RefreshOutline,
+  SyncOutline,
+  TimeOutline,
+} from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import StatCard from "../components/StatCard.vue";
 import TaskKindTag from "../components/TaskKindTag.vue";
@@ -27,6 +33,7 @@ const selectedId = ref("");
 const showDetail = ref(false);
 const logBox = ref<HTMLElement | null>(null);
 const canceling = ref("");
+const clearing = ref(false);
 
 const selectedTask = computed(
   () => taskStore.items.find((task) => task.id === selectedId.value) ?? null
@@ -191,11 +198,14 @@ async function cancelTask(task: Task) {
 }
 
 async function clearFinished() {
+  clearing.value = true;
   try {
     const removed = await taskStore.clearFinished();
     message.success(`已清理 ${removed} 个已结束任务`);
   } catch (err) {
     message.error(errorMessage(err));
+  } finally {
+    clearing.value = false;
   }
 }
 
@@ -232,7 +242,7 @@ onMounted(() => {
       </template>
       刷新
     </n-button>
-    <n-button size="small" @click="clearFinished">清空已结束</n-button>
+    <n-button size="small" :loading="clearing" @click="clearFinished">清空已结束</n-button>
   </PageHeader>
 
   <n-alert v-if="taskStore.error" type="error" class="inline-error" title="读取任务失败">
@@ -240,10 +250,18 @@ onMounted(() => {
   </n-alert>
 
   <div class="stat-grid">
-    <StatCard label="排队中" :value="stats.queued" hint="等待执行的任务" />
-    <StatCard label="执行中" :value="stats.running" hint="当前正在执行" />
-    <StatCard label="已完成" :value="stats.succeeded" hint="最近 100 条任务" />
-    <StatCard label="失败" :value="stats.failed" hint="可在日志中查看原因" />
+    <StatCard label="排队中" :value="stats.queued" hint="等待执行的任务" tone="blue">
+      <template #icon><n-icon :component="TimeOutline" /></template>
+    </StatCard>
+    <StatCard label="执行中" :value="stats.running" hint="当前正在执行" tone="amber">
+      <template #icon><n-icon :component="SyncOutline" /></template>
+    </StatCard>
+    <StatCard label="已完成" :value="stats.succeeded" hint="最近 100 条任务" tone="green">
+      <template #icon><n-icon :component="CheckmarkCircleOutline" /></template>
+    </StatCard>
+    <StatCard label="失败" :value="stats.failed" hint="可在日志中查看原因" tone="violet">
+      <template #icon><n-icon :component="AlertCircleOutline" /></template>
+    </StatCard>
   </div>
 
   <div class="panel table-panel">

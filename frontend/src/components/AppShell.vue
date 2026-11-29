@@ -16,6 +16,7 @@ import {
   ServerOutline,
   SettingsOutline,
   ShieldCheckmarkOutline,
+  SwapHorizontalOutline,
 } from "@vicons/ionicons5";
 import { TaskFinished } from "../../bindings/events";
 import { HyperVService, errorMessage, isWebMode, webLogout, webMe } from "../api";
@@ -49,72 +50,103 @@ function renderIcon(icon: Component) {
 
 const menuOptions = computed<MenuOption[]>(() => [
   {
-    label: "总览",
-    key: "/",
-    icon: renderIcon(GridOutline),
+    type: "group",
+    label: "工作台",
+    key: "group-workbench",
+    children: [
+      {
+        label: "总览",
+        key: "/",
+        icon: renderIcon(GridOutline),
+      },
+      {
+        label: "计算机",
+        key: "/hosts",
+        icon: renderIcon(ServerOutline),
+      },
+    ],
   },
   {
-    label: "计算机",
-    key: "/hosts",
-    icon: renderIcon(ServerOutline),
-  },
-  { type: "divider", key: "divider-1" },
-  {
+    type: "group",
     label: "虚拟机",
-    key: "/vms",
-    icon: renderIcon(DesktopOutline),
+    key: "group-vms",
+    children: [
+      {
+        label: "虚拟机",
+        key: "/vms",
+        icon: renderIcon(DesktopOutline),
+      },
+      {
+        label: "新建虚拟机",
+        key: "/create",
+        icon: renderIcon(AddCircleOutline),
+      },
+      {
+        label: "克隆虚拟机",
+        key: "/clone",
+        icon: renderIcon(CopyOutline),
+      },
+      {
+        label: () =>
+          h("div", { class: "menu-label" }, [
+            h("span", "任务队列"),
+            taskStore.pendingCount > 0
+              ? h("span", { class: "menu-badge" }, String(taskStore.pendingCount))
+              : null,
+          ]),
+        key: "/tasks",
+        icon: renderIcon(ListOutline),
+      },
+    ],
   },
   {
-    label: "新建虚拟机",
-    key: "/create",
-    icon: renderIcon(AddCircleOutline),
+    type: "group",
+    label: "网络",
+    key: "group-network",
+    children: [
+      {
+        label: "虚拟交换机",
+        key: "/network",
+        icon: renderIcon(GitNetworkOutline),
+      },
+      {
+        label: "端口转发",
+        key: "/portforward",
+        icon: renderIcon(SwapHorizontalOutline),
+      },
+      {
+        label: "内网穿透",
+        key: "/tunnel",
+        icon: renderIcon(GlobeOutline),
+      },
+    ],
   },
   {
-    label: "克隆虚拟机",
-    key: "/clone",
-    icon: renderIcon(CopyOutline),
-  },
-  {
-    label: () =>
-      h("div", { class: "menu-label" }, [
-        h("span", "任务队列"),
-        taskStore.pendingCount > 0
-          ? h("span", { class: "menu-badge" }, String(taskStore.pendingCount))
-          : null,
-      ]),
-    key: "/tasks",
-    icon: renderIcon(ListOutline),
-  },
-  { type: "divider", key: "divider-2" },
-  {
-    label: "虚拟交换机",
-    key: "/network",
-    icon: renderIcon(GitNetworkOutline),
-  },
-  {
-    label: "内网穿透",
-    key: "/tunnel",
-    icon: renderIcon(GlobeOutline),
-  },
-  {
-    label: "环境检查",
-    key: "/setup",
-    icon: renderIcon(ShieldCheckmarkOutline),
-  },
-  {
-    label: "主机与工具",
-    key: "/host",
-    icon: renderIcon(BuildOutline),
-  },
-  {
-    label: "API 文档",
-    key: "/api-docs",
-    icon: renderIcon(DocumentTextOutline),
-  },
-  {
-    label: "设置",
-    key: "/settings",
-    icon: renderIcon(SettingsOutline),
+    type: "group",
+    label: "系统",
+    key: "group-system",
+    children: [
+      {
+        label: "环境检查",
+        key: "/setup",
+        icon: renderIcon(ShieldCheckmarkOutline),
+      },
+      {
+        label: "主机与工具",
+        key: "/host",
+        icon: renderIcon(BuildOutline),
+      },
+      {
+        label: "API 文档",
+        key: "/api-docs",
+        icon: renderIcon(DocumentTextOutline),
+      },
+      {
+        label: "设置",
+        key: "/settings",
+        icon: renderIcon(SettingsOutline),
+      },
+    ],
   },
 ]);
 
@@ -243,13 +275,22 @@ async function restartElevated() {
       </div>
 
       <div class="sidebar-footer">
-        <div class="role-line">
-          <span class="role-dot" :class="{ admin: app.isAdmin }"></span>
-          {{ app.isAdmin ? "管理员权限" : "普通用户权限" }}
+        <div class="sidebar-host" @click="router.push('/hosts')">
+          <span
+            class="role-dot"
+            :class="{ admin: app.activeHost?.connected || app.activeHost?.isLocal }"
+          ></span>
+          <div class="sidebar-host-text">
+            <div class="sidebar-host-name">{{ app.activeHost?.name || "本机" }}</div>
+            <div class="sidebar-host-address">
+              {{ app.activeHost?.isLocal ? "本地 Hyper-V" : app.activeHost?.address || "未连接" }}
+            </div>
+          </div>
+          <n-icon :component="SwapHorizontalOutline" :size="14" />
         </div>
-        <div>
-          v{{ app.appVersion || "0.1.0" }}
-          <span v-if="app.wailsVersion"> · Wails {{ app.wailsVersion }}</span>
+        <div class="sidebar-version">
+          <span>v{{ app.appVersion || "0.1.0" }}</span>
+          <span>{{ app.isAdmin ? "管理员" : "普通用户" }}</span>
         </div>
         <n-button v-if="isWebMode" size="tiny" quaternary style="margin-top: 8px" @click="logout">
           退出登录
@@ -258,28 +299,6 @@ async function restartElevated() {
     </aside>
 
     <main class="main">
-      <div class="host-bar">
-        <span
-          class="status-dot"
-          :class="app.activeHost?.connected ? 'ok' : 'idle'"
-        ></span>
-        <span class="host-bar-caption">当前主机</span>
-        <span class="host-bar-name">{{ app.activeHost?.name || "本机" }}</span>
-        <span
-          v-if="app.activeHost && !app.activeHost.isLocal"
-          class="host-bar-address mono-text"
-        >
-          {{ app.activeHost.address }}
-        </span>
-        <span v-if="app.activeHost && !app.activeHost.connected" class="cell-muted">
-          （未连接）
-        </span>
-        <span class="spacer"></span>
-        <n-button size="tiny" quaternary @click="router.push('/hosts')">
-          切换计算机
-        </n-button>
-      </div>
-
       <div v-if="app.loaded && !app.isAdmin" class="admin-banner">
         <span>
           当前进程不是以管理员身份运行。查看虚拟机可能受限，启动 / 克隆 / 新建 / 删除等操作会失败。
@@ -381,39 +400,6 @@ async function restartElevated() {
   height: 2px;
   overflow: hidden;
   margin-bottom: -2px;
-}
-
-.host-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 24px;
-  border-bottom: 1px solid var(--border-soft);
-  background: var(--surface-sunken);
-  font-size: 12px;
-  color: var(--text-3);
-}
-
-.host-bar-caption {
-  color: var(--muted);
-}
-
-.host-bar-name {
-  color: var(--text-1);
-  font-weight: 500;
-}
-
-.host-bar-address {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.host-bar .spacer {
-  flex: 1;
-}
-
-.app-loading-bar :deep(.n-progress) {
-  height: 2px;
 }
 
 .app-loading-bar :deep(.n-progress .n-progress-graph-line-fill) {

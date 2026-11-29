@@ -21,6 +21,9 @@ import * as httpapi$0 from "../httpapi/models.js";
 import * as hyperv$0 from "../hyperv/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as portforward$0 from "../portforward/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as settings$0 from "../settings/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -45,14 +48,6 @@ export function AddHost(request: hosts$0.Request): $CancellablePromise<hosts$0.I
  */
 export function AddNATStaticMapping(req: hyperv$0.NATStaticMappingRequest): $CancellablePromise<void> {
     return $Call.ByID(2057864528, req);
-}
-
-/**
- * AddTunnelMapping 把一条 NAT 端口转发追加到内网穿透映射并保存。
- * 添加后仍需要在“内网穿透”页面填写 frps 并启用。
- */
-export function AddTunnelMapping(req: $models.TunnelMappingRequest): $CancellablePromise<settings$0.Settings | null> {
-    return $Call.ByID(1466909631, req);
 }
 
 /**
@@ -204,6 +199,13 @@ export function GetHostInfo(): $CancellablePromise<hyperv$0.HostInfo | null> {
 }
 
 /**
+ * GetPortForwardStatuses 返回端口转发规则的运行状态，按规则 ID 索引。
+ */
+export function GetPortForwardStatuses(): $CancellablePromise<{ [_ in string]?: portforward$0.Status } | null> {
+    return $Call.ByID(305419724);
+}
+
+/**
  * GetSettings 返回当前设置。
  */
 export function GetSettings(): $CancellablePromise<settings$0.Settings | null> {
@@ -222,6 +224,13 @@ export function GetTask(id: string): $CancellablePromise<tasks$0.Task | null> {
  */
 export function GetTaskStats(): $CancellablePromise<tasks$0.Stats> {
     return $Call.ByID(1261907006);
+}
+
+/**
+ * GetTunnelProfileStatuses 返回所有独立穿透配置的运行状态，按配置 ID 索引。
+ */
+export function GetTunnelProfileStatuses(): $CancellablePromise<{ [_ in string]?: tunnel$0.Status } | null> {
+    return $Call.ByID(2069163551);
 }
 
 /**
@@ -281,6 +290,13 @@ export function ListNATNetworks(): $CancellablePromise<hyperv$0.NATNetwork[] | n
 }
 
 /**
+ * ListPortForwards 返回全部持久化的端口转发规则。
+ */
+export function ListPortForwards(): $CancellablePromise<portforward$0.Rule[] | null> {
+    return $Call.ByID(1641981215);
+}
+
+/**
  * ListSwitches 返回虚拟交换机列表。
  */
 export function ListSwitches(): $CancellablePromise<hyperv$0.VirtualSwitch[] | null> {
@@ -337,6 +353,13 @@ export function OpenTool(tool: string): $CancellablePromise<void> {
 }
 
 /**
+ * ParseTunnelConfig 解析用户粘贴的 frpc TOML 配置，供内网穿透页面自动填表。
+ */
+export function ParseTunnelConfig(text: string): $CancellablePromise<tunnel$0.ParsedConfig | null> {
+    return $Call.ByID(2019258693, text);
+}
+
+/**
  * PickDirectory 打开目录选择器，返回绝对路径；取消时返回空字符串。
  */
 export function PickDirectory(title: string): $CancellablePromise<string> {
@@ -362,6 +385,20 @@ export function PickFile(title: string, filterName: string, filterPattern: strin
  */
 export function PickFileIn(title: string, filterName: string, filterPattern: string, directory: string): $CancellablePromise<string> {
     return $Call.ByID(2283163446, title, filterName, filterPattern, directory);
+}
+
+/**
+ * ProbeTunnelServer 检测服务器是否可达，并尽量读取自建服务端的端口范围。
+ */
+export function ProbeTunnelServer(profile: settings$0.TunnelProfile): $CancellablePromise<tunnel$0.ServerInfo | null> {
+    return $Call.ByID(2062249969, profile);
+}
+
+/**
+ * ReconcilePortForwards 立即重新解析虚拟机 IP 并更新宿主机端口转发。
+ */
+export function ReconcilePortForwards(): $CancellablePromise<{ [_ in string]?: portforward$0.Status } | null> {
+    return $Call.ByID(2225586783);
 }
 
 /**
@@ -393,10 +430,31 @@ export function RemoveNATStaticMapping(req: hyperv$0.RemoveNATStaticMappingReque
 }
 
 /**
+ * RemovePortForward 删除一条端口转发规则，并清理对应的宿主机端口。
+ */
+export function RemovePortForward(id: string): $CancellablePromise<portforward$0.Rule[] | null> {
+    return $Call.ByID(3983522702, id);
+}
+
+/**
  * RemoveSwitch 删除虚拟交换机。
  */
 export function RemoveSwitch(name: string): $CancellablePromise<void> {
     return $Call.ByID(2970054174, name);
+}
+
+/**
+ * RemoveTunnelProfile 删除一条穿透配置并停止对应 frpc 连接。
+ */
+export function RemoveTunnelProfile(id: string): $CancellablePromise<settings$0.Settings | null> {
+    return $Call.ByID(2060281557, id);
+}
+
+/**
+ * RemoveTunnelProfileProxy 删除指定配置中的一个端口。
+ */
+export function RemoveTunnelProfileProxy(profileID: string, proxyName: string): $CancellablePromise<settings$0.Settings | null> {
+    return $Call.ByID(58028331, profileID, proxyName);
 }
 
 /**
@@ -407,10 +465,17 @@ export function RestartElevated(): $CancellablePromise<void> {
 }
 
 /**
- * RestartTunnel 按当前设置重新连接 frps，返回即时状态。
+ * RestartPortForward 强制重新写入一条端口转发（用于外部改动后恢复）。
  */
-export function RestartTunnel(): $CancellablePromise<tunnel$0.Status> {
-    return $Call.ByID(2764120487);
+export function RestartPortForward(id: string): $CancellablePromise<portforward$0.Rule[] | null> {
+    return $Call.ByID(2136389723, id);
+}
+
+/**
+ * RestartTunnelProfile 按当前配置重新连接某条独立穿透配置。
+ */
+export function RestartTunnelProfile(id: string): $CancellablePromise<tunnel$0.Status> {
+    return $Call.ByID(3586872888, id);
 }
 
 /**
@@ -422,10 +487,33 @@ export function SaveHostCredential(host: string, username: string, password: str
 }
 
 /**
+ * SavePortForward 新增或更新一条端口转发规则，并立即尝试生效。
+ */
+export function SavePortForward(rule: portforward$0.Rule): $CancellablePromise<portforward$0.Rule[] | null> {
+    return $Call.ByID(739734933, rule);
+}
+
+/**
  * SaveSettings 保存设置，并按需重启 HTTP API。
  */
 export function SaveSettings(value: settings$0.Settings): $CancellablePromise<settings$0.Settings | null> {
     return $Call.ByID(2012369394, value);
+}
+
+/**
+ * SaveTunnelProfile 新建或更新一条独立穿透配置（自建 frps 或第三方导入）。
+ * 返回保存后的完整设置，便于前端同步 app.settings。
+ */
+export function SaveTunnelProfile(profile: settings$0.TunnelProfile): $CancellablePromise<settings$0.Settings | null> {
+    return $Call.ByID(2663182434, profile);
+}
+
+/**
+ * SaveTunnelProfileProxy 为指定配置添加或更新一个端口，并在启用状态下
+ * 实际连接 frps 验证远程端口：端口被占用或不可用时会自动回滚。
+ */
+export function SaveTunnelProfileProxy(profileID: string, proxy: settings$0.TunnelProfileProxy): $CancellablePromise<settings$0.Settings | null> {
+    return $Call.ByID(3060648254, profileID, proxy);
 }
 
 /**

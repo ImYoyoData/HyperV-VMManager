@@ -20,14 +20,12 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import VmPortForwardPanel from "../components/VmPortForwardPanel.vue";
 import ConnectHelpModal from "../components/ConnectHelpModal.vue";
 import { HyperVService, errorMessage, isWebMode } from "../api";
 import type {
   EditRequest,
   HostItem,
-  NATNetwork,
-  NATStaticMapping,
+  PortForwardRule,
   VM,
   VirtualSwitch,
 } from "../api";
@@ -54,7 +52,7 @@ const search = ref("");
 const stateFilter = ref<string | null>(null);
 const autoRefresh = ref(true);
 const switches = ref<VirtualSwitch[]>([]);
-const natNetworks = ref<NATNetwork[]>([]);
+const portForwards = ref<PortForwardRule[]>([]);
 
 const hostSelectValue = ref("");
 const showHostConnect = ref(false);
@@ -92,7 +90,7 @@ async function afterHostSwitch() {
   await Promise.all([
     app.init(),
     fetchSwitches(),
-    loadNAT(),
+    loadPortForwards(),
     // 页面已有整页切换遮罩，这里用静默刷新避免表格再叠一层 loading。
     vmStore.fetch({ silent: true, force: true }),
   ]);
@@ -689,7 +687,7 @@ const columns: DataTableColumns<VM> = [
         h(
           "div",
           { class: "vm-sub" },
-          `宿主 ${item.rule.externalPort} → ${item.rule.internalPort}`
+          `宿主 ${item.externalPort} → ${item.internalPort}`
         )
       );
       if (rules.length > 2) {
@@ -758,6 +756,10 @@ function actionOptions(vm: VM): DropdownOption[] {
       label: "编辑配置",
       key: "edit",
     },
+    {
+      label: "端口转发",
+      key: "forward",
+    },
     { type: "divider", key: "divider-1" },
     { label: "启动", key: "start", disabled: vm.state !== "Off" },
     {
@@ -787,6 +789,9 @@ async function handleAction(key: string, vm: VM) {
       return;
     case "edit":
       openEdit(vm);
+      return;
+    case "forward":
+      openPortForward(vm);
       return;
     case "delete":
       openDelete(vm);
@@ -1371,56 +1376,47 @@ async function fetchSwitches() {
   }
 }
 
-async function loadNAT() {
+async function loadPortForwards() {
   if (isWebMode) return;
   try {
-    natNetworks.value = (await HyperVService.ListNATNetworks()) ?? [];
+    portForwards.value = (await HyperVService.ListPortForwards()) ?? [];
   } catch {
-    natNetworks.value = [];
+    portForwards.value = [];
   }
 }
 
-function vmForwardRules(
-  vm: VM
-): { nat: NATNetwork; rule: NATStaticMapping }[] {
-  const seen = new Set<string>();
-  const result: { nat: NATNetwork; rule: NATStaticMapping }[] = [];
+// 端口转发可以绑定虚拟机名（跟随 IP），也可以使用固定 IP。
+function vmForwardRules(vm: VM): PortForwardRule[] {
+  const ips = new Set<string>();
   for (const adapter of vm.networks ?? []) {
     for (const ip of adapter.ipAddresses ?? []) {
-      if (!ip || ip.includes(":")) continue;
-      for (const item of forwardRulesByIP.value.get(ip) ?? []) {
-        const key = `${item.nat.name}|${item.rule.protocol}|${item.rule.externalPort}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        result.push(item);
-      }
+      if (ip && !ip.includes(":")) ips.add(ip);
     }
   }
-  return result;
+  return portForwards.value.filter((rule) => {
+    if (rule.vmName) {
+      return rule.vmName.toLowerCase() === vm.name.toLowerCase();
+    }
+    return Boolean(rule.internalIPAddress && ips.has(rule.internalIPAddress));
+  });
 }
 
-// 按虚拟机 IP 建立端口转发的索引，避免表格每一行都遍历全部 NAT 规则。
-const forwardRulesByIP = computed(() => {
-  const index = new Map<string, { nat: NATNetwork; rule: NATStaticMapping }[]>();
-  for (const nat of natNetworks.value) {
-    for (const rule of nat.staticMappings ?? []) {
-      const ip = (rule.internalIPAddress || "").trim();
-      if (!ip) continue;
-      const list = index.get(ip);
-      if (list) {
-        list.push({ nat, rule });
-      } else {
-        index.set(ip, [{ nat, rule }]);
-      }
-    }
+function openPortForward(vm: VM) {
+  void router.push({ path: "/portforward", query: { vm: vm.name } });
+}
+
+function forwardTargetText(rule: PortForwardRule, vm: VM): string {
+  if (rule.vmName) {
+    return vmIPv4(vm) || "等待虚拟机 IP";
   }
-  return index;
-});
+  return rule.internalIPAddress || "—";
+}
 
 async function refresh() {
-  // 虚拟机列表是主要等待项，交换机列表在后台更新即可。
+  // 虚拟机列表是主要等待项，交换机与端口转发在后台更新即可。
   await vmStore.fetch({ force: true });
   void fetchSwitches();
+  void loadPortForwards();
 }
 
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -1447,7 +1443,7 @@ onMounted(() => {
   void hosts.fetch();
   void vmStore.fetch();
   void fetchSwitches();
-  void loadNAT();
+  void loadPortForwards();
   setupAutoRefresh();
 });
 
@@ -1547,7 +1543,16 @@ async function restartElevated() {
     >
       <template #empty>
         <div class="empty-hint">
-          {{ search || stateFilter ? "没有匹配的虚拟机" : "还没有虚拟机，创建一台试试。" }}
+          <div>{{ search || stateFilter ? "没有匹配的虚拟机" : "还没有虚拟机，创建一台试试。" }}</div>
+          <n-button
+            v-if="!search && !stateFilter"
+            size="small"
+            type="primary"
+            style="margin-top: 12px"
+            @click="router.push('/create')"
+          >
+            新建虚拟机
+          </n-button>
         </div>
       </template>
     </n-data-table>
@@ -1640,12 +1645,27 @@ async function restartElevated() {
       </div>
 
       <div v-if="!isWebMode" class="detail-section">
-        <div class="detail-section-title">端口转发与内网穿透</div>
-        <VmPortForwardPanel
-          :vm="selectedVM"
-          :nat-networks="natNetworks"
-          @changed="loadNAT"
-        />
+        <div class="detail-section-title">端口转发</div>
+        <div class="forward-summary">
+          <div v-if="vmForwardRules(selectedVM).length > 0" class="forward-summary-list">
+            <div
+              v-for="rule in vmForwardRules(selectedVM)"
+              :key="rule.id"
+              class="forward-summary-row"
+            >
+              <span class="mono-text">宿主机 {{ rule.externalPort }}</span>
+              <span class="mapping-arrow">→</span>
+              <span class="mono-text">{{ forwardTargetText(rule, selectedVM) }}:{{ rule.internalPort }}</span>
+              <n-tag v-if="!rule.enabled" size="tiny" :bordered="false">已停用</n-tag>
+            </div>
+          </div>
+          <div v-else class="form-hint">
+            这台虚拟机还没有端口转发。目标 IP 会自动跟随虚拟机变化，不需要手动更新。
+          </div>
+          <n-button size="small" type="primary" @click="openPortForward(selectedVM)">
+            打开端口转发
+          </n-button>
+        </div>
       </div>
 
       <div class="detail-section">
@@ -2149,12 +2169,15 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
         </n-tab-pane>
 
         <n-tab-pane name="forward" tab="端口转发">
-          <VmPortForwardPanel
-            v-if="!isWebMode"
-            :vm="editSource"
-            :nat-networks="natNetworks"
-            @changed="loadNAT"
-          />
+          <div v-if="!isWebMode">
+            <n-alert type="info" :show-icon="true">
+              端口转发已经移到独立页面，可以绑定虚拟机并自动跟随 IP 变化。
+              虚拟机未运行时会显示“等待虚拟机”，启动后自动恢复。
+            </n-alert>
+            <n-button size="small" type="primary" style="margin-top: 12px" @click="openPortForward(editSource)">
+              打开端口转发
+            </n-button>
+          </div>
           <n-alert v-else type="info" :show-icon="true">
             端口转发和 NAT 管理需要在桌面端进行。
           </n-alert>
@@ -2471,5 +2494,34 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-strong);
+}
+
+.forward-summary {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.forward-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.forward-summary-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.mapping-arrow {
+  color: var(--text-3);
 }
 </style>

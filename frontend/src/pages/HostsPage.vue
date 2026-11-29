@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { useDialog, useMessage } from "naive-ui";
+import { NDropdown, useDialog, useMessage, type DropdownOption } from "naive-ui";
 import {
   AddCircleOutline,
   DesktopOutline,
@@ -39,6 +39,7 @@ const connectTarget = ref<HostItem | null>(null);
 const connectPassword = ref("");
 const rememberPassword = ref(true);
 const connecting = ref(false);
+const activatingId = ref("");
 const connectError = ref("");
 const showConnectHelp = ref(false);
 
@@ -141,42 +142,62 @@ async function saveHost() {
 }
 
 async function activate(item: HostItem) {
-  if (item.active) return;
-  if (item.isLocal) {
-    try {
+  if (item.active || activatingId.value) return;
+  if (!item.isLocal && !item.connected && !item.passwordSaved) {
+    openConnect(item);
+    return;
+  }
+  activatingId.value = item.id;
+  try {
+    if (item.isLocal) {
       await hosts.connect(item.id, "");
       message.success("已切换到本机");
-      await afterSwitch();
-    } catch (err) {
-      message.error(errorMessage(err));
-    }
-    return;
-  }
-  if (item.connected) {
-    try {
+    } else if (item.connected) {
       await hosts.setActive(item.id);
       message.success(`已切换到 ${item.name}`);
-      await afterSwitch();
-    } catch (err) {
-      message.error(errorMessage(err));
-    }
-    return;
-  }
-  if (item.passwordSaved) {
-    // 已经记住密码：直接连接，不再弹出密码框。
-    try {
+    } else {
+      // 已经记住密码：直接连接，不再弹出密码框。
       await hosts.connect(item.id, "");
       message.success(`已连接 ${item.name}`);
-      await afterSwitch();
-    } catch (err) {
-      // 保存的密码可能已经失效，直接打开密码框让用户重新输入，
-      // 同时保留错误信息和修复入口。
+    }
+    await afterSwitch();
+  } catch (err) {
+    if (item.isLocal) {
+      message.error(errorMessage(err));
+    } else {
+      // 保存的密码可能已经失效，直接打开密码框让用户重新输入。
       openConnect(item);
       connectError.value = errorMessage(err);
     }
+  } finally {
+    activatingId.value = "";
+  }
+}
+
+function hostActionOptions(item: HostItem): DropdownOption[] {
+  const options: DropdownOption[] = [{ label: "编辑连接", key: "edit" }];
+  if (item.passwordSaved) {
+    options.push({ label: "忘记已保存的密码", key: "forget" });
+  }
+  options.push(
+    { type: "divider", key: "host-action-divider" },
+    { label: "删除计算机", key: "delete" }
+  );
+  return options;
+}
+
+function onHostAction(key: string, item: HostItem) {
+  if (key === "edit") {
+    openEdit(item);
     return;
   }
-  openConnect(item);
+  if (key === "forget") {
+    forgetPassword(item);
+    return;
+  }
+  if (key === "delete") {
+    confirmRemove(item);
+  }
 }
 
 // 本地计算机固定只有一个：已经存在时直接切换，不会重复添加。
@@ -367,36 +388,23 @@ onMounted(() => {
           size="small"
           type="primary"
           ghost
+          :loading="activatingId === item.id"
+          :disabled="!!activatingId && activatingId !== item.id"
           @click="activate(item)"
         >
           {{ item.connected || item.isLocal ? "切换到此主机" : "连接" }}
         </n-button>
         <n-tag v-else size="small" type="success" :bordered="false">正在使用</n-tag>
-        <n-button
+        <span class="spacer"></span>
+        <n-dropdown
           v-if="!item.isLocal"
-          size="small"
-          quaternary
-          @click="openEdit(item)"
+          trigger="click"
+          placement="bottom-end"
+          :options="hostActionOptions(item)"
+          @select="(key: string | number) => onHostAction(String(key), item)"
         >
-          编辑
-        </n-button>
-        <n-button
-          v-if="!item.isLocal"
-          size="small"
-          quaternary
-          type="error"
-          @click="confirmRemove(item)"
-        >
-          删除
-        </n-button>
-        <n-button
-          v-if="item.passwordSaved"
-          size="small"
-          quaternary
-          @click="forgetPassword(item)"
-        >
-          忘记密码
-        </n-button>
+          <n-button size="small" quaternary>更多</n-button>
+        </n-dropdown>
       </div>
     </div>
   </div>
@@ -675,6 +683,10 @@ Enable-WSManCredSSP -Role Client -DelegateComputer "192.168.0.16" -Force
   gap: 8px;
   border-top: 1px solid var(--border-soft);
   padding-top: 11px;
+}
+
+.host-actions .spacer {
+  flex: 1;
 }
 
 .remote-help {

@@ -207,6 +207,18 @@ onMounted(() => {
           <div class="card-title">增强会话</div>
           <div class="card-subtitle">VMConnect 的剪贴板、驱动器重定向与更高分辨率</div>
         </div>
+        <div class="spacer"></div>
+        <div v-if="session" class="session-switch">
+          <span class="session-switch-label">
+            {{ session.hostPolicyEnabled ? "已开启" : "已关闭" }}
+          </span>
+          <n-switch
+            :value="session.hostPolicyEnabled"
+            :disabled="!session.supported"
+            :loading="toggling"
+            @update:value="toggleSession"
+          />
+        </div>
       </div>
 
       <n-alert v-if="sessionError" type="warning" class="inline-error">
@@ -238,25 +250,6 @@ onMounted(() => {
             </n-descriptions-item>
           </n-descriptions>
 
-          <div class="settings-actions">
-            <n-button
-              size="small"
-              type="primary"
-              :disabled="!session.supported"
-              :loading="toggling"
-              @click="toggleSession(true)"
-            >
-              开启增强会话
-            </n-button>
-            <n-button
-              size="small"
-              :disabled="!session.supported"
-              :loading="toggling"
-              @click="toggleSession(false)"
-            >
-              关闭增强会话
-            </n-button>
-          </div>
           <div class="form-hint">
             开启后需要关闭并重新打开 VMConnect 窗口才会生效。
           </div>
@@ -298,5 +291,16 @@ onMounted(() => {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.session-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.session-switch-label {
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 </style>

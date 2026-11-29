@@ -23,13 +23,14 @@ import (
 	"hypervvmmanager/internal/hosts"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/tunnel"
 )
 
 const (
-	appVersion   = "0.3.0"
+	appVersion   = "0.5.0"
 	wailsVersion = "3.1.0"
 )
 
@@ -62,18 +63,33 @@ type HyperVService struct {
 	mu           sync.RWMutex
 	clients      map[string]*hyperv.Client
 	activeHostID string
+
+	profileMu      sync.Mutex
+	profileRunners map[string]*tunnel.Runner
+	profileConfigs map[string]settings.TunnelProfile
+
+	forwardStore    *portforward.Store
+	forwardSaveMu   sync.Mutex
+	forwardMu       sync.Mutex
+	forwardStatuses map[string]portforward.Status
+	forwardCancel   context.CancelFunc
+	forwardWG       sync.WaitGroup
 }
 
 // New 组装服务并注册任务执行器。
 func New(queue *tasks.Queue, store *settings.Store, hostStore *hosts.Store) *HyperVService {
 	local := hyperv.NewClientForTarget(hyperv.LocalTarget())
 	s := &HyperVService{
-		queue:        queue,
-		settings:     store,
-		hostStore:    hostStore,
-		tunnel:       tunnel.New(),
-		clients:      map[string]*hyperv.Client{hosts.LocalID: local},
-		activeHostID: hosts.LocalID,
+		queue:           queue,
+		settings:        store,
+		hostStore:       hostStore,
+		tunnel:          tunnel.New(),
+		clients:         map[string]*hyperv.Client{hosts.LocalID: local},
+		activeHostID:    hosts.LocalID,
+		profileRunners:  map[string]*tunnel.Runner{},
+		profileConfigs:  map[string]settings.TunnelProfile{},
+		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
+		forwardStatuses: map[string]portforward.Status{},
 	}
 	s.registerHandlers()
 	return s
@@ -421,6 +437,8 @@ func (s *HyperVService) SetActiveHost(id string) (*hosts.Item, error) {
 	s.mu.Unlock()
 	item := s.hostItem(*profile)
 	s.emitHostChanged()
+	// 端口转发针对当前计算机，切换主机后立即重新解析虚拟机 IP 并更新。
+	go s.reconcilePortForwards(context.Background(), false)
 	return &item, nil
 }
 
@@ -467,7 +485,8 @@ func (s *HyperVService) ServiceStartup(ctx context.Context, _ application.Servic
 			APIKeys:       cfg.APIKeys,
 		})
 	}
-	s.tunnel.Apply(tunnel.ConfigFromSettings(cfg))
+	s.applyTunnelProfiles(cfg.TunnelProfiles)
+	s.startPortForwardWatcher()
 	return nil
 }
 
@@ -499,6 +518,8 @@ func (s *HyperVService) GetVersions() (string, string) {
 func (s *HyperVService) ServiceShutdown() error {
 	applog.Info("应用退出")
 	s.queue.Stop()
+	s.stopPortForwardWatcher()
+	s.stopTunnelProfiles()
 	s.tunnel.Stop()
 	if s.api != nil {
 		s.api.Shutdown()
@@ -1246,11 +1267,6 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 	if value.Web.Password != "" && len(value.Web.Password) < 6 {
 		return nil, errors.New("网页控制台密码至少 6 位；留空表示保持不变")
 	}
-	if value.Tunnel.Enabled {
-		if err := tunnel.Validate(tunnel.ConfigFromSettings(value)); err != nil {
-			return nil, err
-		}
-	}
 	previous := s.settings.Get()
 	saved, err := s.settings.Save(value)
 	if err != nil {
@@ -1265,8 +1281,8 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 	} else if !webAuthEqual(previous, saved) {
 		s.applyWebAuth(saved)
 	}
-	if !tunnelConfigEqual(previous, saved) {
-		s.applyTunnel(saved)
+	if !reflect.DeepEqual(previous.TunnelProfiles, saved.TunnelProfiles) {
+		s.applyTunnelProfiles(saved.TunnelProfiles)
 	}
 	s.applyAutoStart(saved.AutoStart)
 	return &saved, nil
@@ -1282,12 +1298,6 @@ func webAuthEqual(a, b settings.Settings) bool {
 	return a.Web.Username == b.Web.Username &&
 		a.Web.Password == b.Web.Password &&
 		reflect.DeepEqual(a.APIKeys, b.APIKeys)
-}
-
-func tunnelConfigEqual(a, b settings.Settings) bool {
-	return reflect.DeepEqual(a.Tunnel, b.Tunnel) &&
-		a.Web.Enabled == b.Web.Enabled &&
-		a.Web.Port == b.Web.Port
 }
 
 func (s *HyperVService) applyAutoStart(enabled bool) {
@@ -1310,14 +1320,6 @@ type APIKeyRequest struct {
 	Name       string   `json:"name"`
 	Permission string   `json:"permission"`
 	HostIDs    []string `json:"hostIDs,omitempty"`
-}
-
-// TunnelMappingRequest 是虚拟机详情里“映射到公网”的输入。
-type TunnelMappingRequest struct {
-	Name       string `json:"name"`
-	LocalIP    string `json:"localIP"`
-	LocalPort  int    `json:"localPort"`
-	RemotePort int    `json:"remotePort"`
 }
 
 // ListAPIKeys 返回所有 API Key（包含 Token，仅桌面端使用）。
@@ -1483,58 +1485,9 @@ func (s *HyperVService) applyWebAuth(value settings.Settings) {
 	})
 }
 
-// applyTunnel 按新设置重启内置 frp 客户端。
-func (s *HyperVService) applyTunnel(value settings.Settings) {
-	go func() {
-		// 与网页控制台重启错开，保证本地端口先就绪。
-		time.Sleep(500 * time.Millisecond)
-		s.tunnel.Apply(tunnel.ConfigFromSettings(value))
-	}()
-}
-
 // GetTunnelStatus 返回内网穿透运行状态。
 func (s *HyperVService) GetTunnelStatus() tunnel.Status {
 	return s.tunnel.Status()
-}
-
-// RestartTunnel 按当前设置重新连接 frps，返回即时状态。
-func (s *HyperVService) RestartTunnel() tunnel.Status {
-	current := s.settings.Get()
-	return s.tunnel.Apply(tunnel.ConfigFromSettings(current))
-}
-
-// AddTunnelMapping 把一条 NAT 端口转发追加到内网穿透映射并保存。
-// 添加后仍需要在“内网穿透”页面填写 frps 并启用。
-func (s *HyperVService) AddTunnelMapping(req TunnelMappingRequest) (*settings.Settings, error) {
-	req.Name = strings.TrimSpace(req.Name)
-	req.LocalIP = strings.TrimSpace(req.LocalIP)
-	if req.LocalIP == "" {
-		req.LocalIP = "127.0.0.1"
-	}
-	if req.LocalPort < 1 || req.LocalPort > 65535 {
-		return nil, errors.New("本地端口必须在 1 到 65535 之间")
-	}
-	if req.RemotePort < 0 || req.RemotePort > 65535 {
-		return nil, errors.New("远程端口必须在 0 到 65535 之间")
-	}
-	if req.Name == "" {
-		req.Name = fmt.Sprintf("map-%d", req.LocalPort)
-	}
-	saved, err := s.settings.Update(func(current *settings.Settings) {
-		current.Tunnel.Mappings = append(current.Tunnel.Mappings, settings.TunnelMapping{
-			ID:         "map-" + randomHex(4),
-			Enabled:    true,
-			Name:       req.Name,
-			LocalIP:    req.LocalIP,
-			LocalPort:  req.LocalPort,
-			RemotePort: req.RemotePort,
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.applyTunnel(saved)
-	return &saved, nil
 }
 
 func randomHex(size int) string {

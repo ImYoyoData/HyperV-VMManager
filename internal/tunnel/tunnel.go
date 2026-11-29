@@ -28,16 +28,19 @@ var proxyNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
 // Config 是启动内置 frpc 所需要的参数。
 type Config struct {
-	Enabled    bool
-	WebEnabled bool
-	ServerAddr string
-	ServerPort int
-	Token      string
-	Protocol   string
-	ProxyName  string
-	RemotePort int
-	LocalPort  int
-	Mappings   []Mapping
+	Enabled                   bool
+	WebEnabled                bool
+	ServerAddr                string
+	ServerPort                int
+	User                      string
+	Token                     string
+	Protocol                  string
+	ProxyName                 string
+	RemotePort                int
+	LocalPort                 int
+	TLSEnable                 *bool
+	DisableCustomTLSFirstByte *bool
+	Mappings                  []Mapping
 }
 
 // Mapping 是一条额外的 TCP 端口映射。
@@ -49,17 +52,68 @@ type Mapping struct {
 	RemotePort int
 }
 
+// ProxyStatus 是单个 frp 代理（端口映射）的运行状态。
+type ProxyStatus struct {
+	Name       string `json:"name"`
+	Phase      string `json:"phase"`
+	RemoteAddr string `json:"remoteAddr,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// frp 代理状态阶段，与 frp 库保持一致。
+const (
+	ProxyPhaseRunning     = "running"
+	ProxyPhaseStartError  = "start error"
+	ProxyPhaseCheckFailed = "check failed"
+)
+
 // Status 是内网穿透的运行时状态，供桌面端与设置页展示。
 type Status struct {
-	Enabled      bool   `json:"enabled"`
-	Running      bool   `json:"running"`
-	Connected    bool   `json:"connected"`
-	Error        string `json:"error,omitempty"`
-	ServerAddr   string `json:"serverAddr,omitempty"`
-	RemoteAddr   string `json:"remoteAddr,omitempty"`
-	ProxyName    string `json:"proxyName,omitempty"`
-	LocalAddress string `json:"localAddress,omitempty"`
-	StartedAt    string `json:"startedAt,omitempty"`
+	Enabled      bool          `json:"enabled"`
+	Running      bool          `json:"running"`
+	Connected    bool          `json:"connected"`
+	Error        string        `json:"error,omitempty"`
+	ServerAddr   string        `json:"serverAddr,omitempty"`
+	RemoteAddr   string        `json:"remoteAddr,omitempty"`
+	ProxyName    string        `json:"proxyName,omitempty"`
+	LocalAddress string        `json:"localAddress,omitempty"`
+	StartedAt    string        `json:"startedAt,omitempty"`
+	Proxies      []ProxyStatus `json:"proxies,omitempty"`
+}
+
+// Proxy 返回指定名称的代理状态。
+func (s Status) Proxy(name string) (ProxyStatus, bool) {
+	for _, proxy := range s.Proxies {
+		if proxy.Name == name {
+			return proxy, true
+		}
+	}
+	return ProxyStatus{}, false
+}
+
+// HumanizeError 把 frp 常见的英文错误转换成便于理解的中文提示。
+func HumanizeError(message string) string {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return ""
+	}
+	lower := strings.ToLower(message)
+	switch {
+	case strings.Contains(lower, "port already used"):
+		return "远程端口已被占用，请换一个端口，或留空让 frps 自动分配"
+	case strings.Contains(lower, "port not allowed"):
+		return "远程端口不在 frps 的 allowPorts 允许范围内，请换一个端口或留空自动分配"
+	case strings.Contains(lower, "authentication failed"),
+		strings.Contains(lower, "auth failed"),
+		strings.Contains(lower, "token in login"):
+		return "frps 密钥不正确，请检查 Token"
+	case strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "connect to server error"),
+		strings.Contains(lower, "no route to host"),
+		strings.Contains(lower, "i/o timeout"):
+		return "无法连接 frps 服务器，请检查地址、端口和防火墙"
+	}
+	return message
 }
 
 // Runner 管理单个内置 frpc 客户端的生命周期；配置变更时整体重启。
@@ -77,16 +131,20 @@ func New() *Runner {
 
 // ConfigFromSettings 将持久化配置转换为运行参数。
 func ConfigFromSettings(value settings.Settings) Config {
+	webEnabled := value.Web.Enabled && !value.Tunnel.DisableWebProxy
 	cfg := Config{
-		Enabled:    value.Tunnel.Enabled && (value.Web.Enabled || len(value.Tunnel.Mappings) > 0),
-		WebEnabled: value.Web.Enabled,
-		ServerAddr: value.Tunnel.ServerAddr,
-		ServerPort: value.Tunnel.ServerPort,
-		Token:      value.Tunnel.Token,
-		Protocol:   value.Tunnel.Protocol,
-		ProxyName:  value.Tunnel.ProxyName,
-		RemotePort: value.Tunnel.RemotePort,
-		LocalPort:  value.Web.Port,
+		Enabled:                   value.Tunnel.Enabled && (webEnabled || len(value.Tunnel.Mappings) > 0),
+		WebEnabled:                webEnabled,
+		ServerAddr:                value.Tunnel.ServerAddr,
+		ServerPort:                value.Tunnel.ServerPort,
+		User:                      strings.TrimSpace(value.Tunnel.User),
+		Token:                     value.Tunnel.Token,
+		Protocol:                  value.Tunnel.Protocol,
+		ProxyName:                 value.Tunnel.ProxyName,
+		RemotePort:                value.Tunnel.RemotePort,
+		LocalPort:                 value.Web.Port,
+		TLSEnable:                 value.Tunnel.TLSEnable,
+		DisableCustomTLSFirstByte: value.Tunnel.DisableCustomTLSFirstByte,
 	}
 	for _, mapping := range value.Tunnel.Mappings {
 		cfg.Mappings = append(cfg.Mappings, Mapping{
@@ -98,6 +156,34 @@ func ConfigFromSettings(value settings.Settings) Config {
 		})
 	}
 	return cfg
+}
+
+// ConfigFromProfile 将一条独立穿透配置转换为 frpc 运行参数。
+// 独立配置不包含网页控制台代理，只运行它自己的 proxies。
+func ConfigFromProfile(profile settings.TunnelProfile) Config {
+	mappings := make([]Mapping, 0, len(profile.Proxies))
+	for _, proxy := range profile.Proxies {
+		mappings = append(mappings, Mapping{
+			Enabled:    true,
+			Name:       proxy.Name,
+			LocalIP:    proxy.LocalIP,
+			LocalPort:  proxy.LocalPort,
+			RemotePort: proxy.RemotePort,
+		})
+	}
+	return Config{
+		Enabled:                   profile.Enabled,
+		WebEnabled:                false,
+		ServerAddr:                profile.ServerAddr,
+		ServerPort:                profile.ServerPort,
+		User:                      profile.User,
+		Token:                     profile.Token,
+		Protocol:                  profile.Protocol,
+		ProxyName:                 "hvvm-web",
+		TLSEnable:                 profile.TLSEnable,
+		DisableCustomTLSFirstByte: profile.DisableCustomTLSFirstByte,
+		Mappings:                  mappings,
+	}
 }
 
 // Validate 校验内网穿透配置。
@@ -195,12 +281,18 @@ func (r *Runner) Apply(cfg Config) Status {
 		}
 	}
 
-	svc, err := newService(cfg)
+	svc, proxyNames, err := newService(cfg)
 	if err != nil {
 		initial.Running = false
 		initial.Error = err.Error()
 		r.setStatus(initial)
 		return initial
+	}
+	if len(proxyNames) > 0 {
+		initial.Proxies = make([]ProxyStatus, 0, len(proxyNames))
+		for _, name := range proxyNames {
+			initial.Proxies = append(initial.Proxies, ProxyStatus{Name: name, Phase: "wait start"})
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -211,17 +303,8 @@ func (r *Runner) Apply(cfg Config) Status {
 	r.status = initial
 	r.mu.Unlock()
 
-	go r.run(ctx, cancel, generation, svc, cfg.ProxyName)
-	watchName := cfg.ProxyName
-	if !cfg.WebEnabled {
-		for _, mapping := range cfg.Mappings {
-			if mapping.Enabled {
-				watchName = cfg.ProxyName + "-" + mapping.Name
-				break
-			}
-		}
-	}
-	go r.watch(ctx, generation, svc, watchName)
+	go r.run(ctx, cancel, generation, svc)
+	go r.watch(ctx, generation, svc, proxyNames)
 	return initial
 }
 
@@ -257,7 +340,7 @@ func (r *Runner) setStatus(status Status) {
 	r.mu.Unlock()
 }
 
-func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, generation int, svc *frpclient.Service, proxyName string) {
+func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, generation int, svc *frpclient.Service) {
 	err := svc.Run(ctx)
 	cancel()
 
@@ -277,7 +360,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, generation 
 	r.mu.Unlock()
 }
 
-func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Service, proxyName string) {
+func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Service, proxyNames []string) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -285,20 +368,46 @@ func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Servi
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			working, ok := svc.StatusExporter().GetProxyStatus(proxyName)
-			if !ok {
-				continue
+			connected := false
+			remoteAddr := ""
+			lastErr := ""
+			proxies := make([]ProxyStatus, 0, len(proxyNames))
+			for _, name := range proxyNames {
+				working, ok := svc.StatusExporter().GetProxyStatus(name)
+				if !ok {
+					continue
+				}
+				proxies = append(proxies, ProxyStatus{
+					Name:       name,
+					Phase:      working.Phase,
+					RemoteAddr: working.RemoteAddr,
+					Error:      HumanizeError(working.Err),
+				})
+				switch working.Phase {
+				case frpproxy.ProxyPhaseRunning:
+					connected = true
+					if remoteAddr == "" {
+						remoteAddr = working.RemoteAddr
+					}
+				case frpproxy.ProxyPhaseStartErr, frpproxy.ProxyPhaseCheckFailed:
+					if working.Err != "" {
+						lastErr = HumanizeError(working.Err)
+					}
+				}
 			}
 			r.mu.Lock()
 			if r.generation == generation {
-				r.status.Connected = working.Phase == frpproxy.ProxyPhaseRunning
-				if working.RemoteAddr != "" {
-					r.status.RemoteAddr = working.RemoteAddr
+				r.status.Connected = connected
+				if remoteAddr != "" {
+					r.status.RemoteAddr = remoteAddr
 				}
-				if working.Phase == frpproxy.ProxyPhaseStartErr || working.Phase == frpproxy.ProxyPhaseCheckFailed {
-					if working.Err != "" {
-						r.status.Error = working.Err
-					}
+				if len(proxies) > 0 {
+					r.status.Proxies = proxies
+				}
+				if connected {
+					r.status.Error = ""
+				} else if lastErr != "" {
+					r.status.Error = lastErr
 				}
 			}
 			r.mu.Unlock()
@@ -306,9 +415,10 @@ func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Servi
 	}
 }
 
-func newService(cfg Config) (*frpclient.Service, error) {
+func newService(cfg Config) (*frpclient.Service, []string, error) {
 	loginFailExit := true
 	common := &v1.ClientCommonConfig{
+		User:          cfg.User,
 		ServerAddr:    cfg.ServerAddr,
 		ServerPort:    cfg.ServerPort,
 		LoginFailExit: &loginFailExit,
@@ -318,6 +428,10 @@ func newService(cfg Config) (*frpclient.Service, error) {
 		},
 		Transport: v1.ClientTransportConfig{
 			Protocol: cfg.Protocol,
+			TLS: v1.TLSClientConfig{
+				Enable:                    cfg.TLSEnable,
+				DisableCustomTLSFirstByte: cfg.DisableCustomTLSFirstByte,
+			},
 		},
 		Log: v1.LogConfig{
 			To:                "console",
@@ -328,7 +442,11 @@ func newService(cfg Config) (*frpclient.Service, error) {
 
 	configSource := source.NewConfigSource()
 	proxies := make([]v1.ProxyConfigurer, 0, 1+len(cfg.Mappings))
+	names := make([]string, 0, 1+len(cfg.Mappings))
+	usedNames := map[string]bool{}
 	if cfg.WebEnabled {
+		names = append(names, cfg.ProxyName)
+		usedNames[cfg.ProxyName] = true
 		proxies = append(proxies, &v1.TCPProxyConfig{
 			ProxyBaseConfig: v1.ProxyBaseConfig{
 				Name: cfg.ProxyName,
@@ -341,25 +459,35 @@ func newService(cfg Config) (*frpclient.Service, error) {
 			RemotePort: cfg.RemotePort,
 		})
 	}
-	for _, mapping := range cfg.Mappings {
+	for i, mapping := range cfg.Mappings {
 		if !mapping.Enabled {
 			continue
 		}
+		// 直接使用配置中的代理名称，配合 frpc 的 user 字段即可保持
+		// frps 端看到的 {user}.{name} 与用户粘贴的配置一致。
 		name := strings.TrimSpace(mapping.Name)
 		if name == "" {
-			name = "map"
+			name = fmt.Sprintf("map-%d", i+1)
 		}
-		proxyName := cfg.ProxyName + "-" + name
-		if len(proxyName) > 64 {
-			proxyName = proxyName[:64]
+		if usedNames[name] {
+			base := name
+			for suffix := 2; ; suffix++ {
+				candidate := fmt.Sprintf("%s-%d", base, suffix)
+				if !usedNames[candidate] {
+					name = candidate
+					break
+				}
+			}
 		}
+		usedNames[name] = true
+		names = append(names, name)
 		localIP := strings.TrimSpace(mapping.LocalIP)
 		if localIP == "" {
 			localIP = "127.0.0.1"
 		}
 		proxies = append(proxies, &v1.TCPProxyConfig{
 			ProxyBaseConfig: v1.ProxyBaseConfig{
-				Name: proxyName,
+				Name: name,
 				Type: "tcp",
 				ProxyBackend: v1.ProxyBackend{
 					LocalIP:   localIP,
@@ -370,15 +498,19 @@ func newService(cfg Config) (*frpclient.Service, error) {
 		})
 	}
 	if len(proxies) == 0 {
-		return nil, fmt.Errorf("没有启用的 frp 端口映射")
+		return nil, nil, fmt.Errorf("没有启用的 frp 端口映射")
 	}
 	if err := configSource.ReplaceAll(proxies, nil); err != nil {
-		return nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
+		return nil, nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
 	}
 
-	return frpclient.NewService(frpclient.ServiceOptions{
+	svc, err := frpclient.NewService(frpclient.ServiceOptions{
 		Common:                 common,
 		ConfigSourceAggregator: source.NewAggregator(configSource),
 		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return svc, names, nil
 }

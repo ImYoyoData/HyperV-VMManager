@@ -39,6 +39,14 @@ tasks:
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
 
+  build:tunnelserver:
+    summary: 打包内网穿透服务端（Linux amd64/arm64 + Windows amd64/arm64）
+    cmds:
+      - cmd: bash tunnelserver/build.sh
+        platforms: [linux, darwin]
+      - cmd: powershell -ExecutionPolicy Bypass -File tunnelserver/build.ps1
+        platforms: [windows]
+
   install:msix:tools:
     summary: Installs tools required for Windows MSIX packaging
     cmds:

@@ -1,6 +1,6 @@
 import { HyperVService as WailsHyperVService } from "../../bindings/hypervvmmanager/internal/service";
 import type { Bootstrap } from "../../bindings/hypervvmmanager/internal/service/models";
-import type { APIKeyRequest, TunnelMappingRequest } from "../../bindings/hypervvmmanager/internal/service/models";
+import type { APIKeyRequest } from "../../bindings/hypervvmmanager/internal/service/models";
 import type {
   VM,
   HostInfo,
@@ -23,9 +23,22 @@ import type {
   SetLocalUserPasswordRequest,
 } from "../../bindings/hypervvmmanager/internal/hyperv/models";
 import type { Task, TaskLog, Stats as TaskStats } from "../../bindings/hypervvmmanager/internal/tasks/models";
-import type { Settings, APIKey } from "../../bindings/hypervvmmanager/internal/settings/models";
+import type {
+  Settings,
+  APIKey,
+  TunnelProfile,
+  TunnelProfileProxy,
+} from "../../bindings/hypervvmmanager/internal/settings/models";
 import type { Status as APIStatus } from "../../bindings/hypervvmmanager/internal/httpapi/models";
-import type { Status as TunnelStatus } from "../../bindings/hypervvmmanager/internal/tunnel/models";
+import type {
+  Status as TunnelStatus,
+  ParsedConfig as TunnelParsedConfig,
+  ServerInfo as TunnelServerInfo,
+} from "../../bindings/hypervvmmanager/internal/tunnel/models";
+import type {
+  Rule as PortForwardRule,
+  Status as PortForwardStatus,
+} from "../../bindings/hypervvmmanager/internal/portforward/models";
 import type {
   Item as HostItem,
   Request as HostRequest,
@@ -48,10 +61,15 @@ export type {
   TaskStats,
   Settings,
   APIKey,
+  TunnelProfile,
+  TunnelProfileProxy,
   APIKeyRequest,
   APIStatus,
   TunnelStatus,
-  TunnelMappingRequest,
+  TunnelParsedConfig,
+  TunnelServerInfo,
+  PortForwardRule,
+  PortForwardStatus,
   CreateRequest,
   CloneRequest,
   EditRequest,
@@ -66,10 +84,13 @@ export type {
 };
 
 // Wails 桌面端使用 WebView2 / WKWebView / WebKitGTK；普通浏览器没有这些标志。
+// Wails v3 的 server 模式会在浏览器里注入 window._wails，仍然使用同一套绑定，
+// 因此也要按桌面端处理；只有独立网页控制台（没有 _wails）才走 HTTP API。
 export const isWebMode =
   typeof window !== "undefined" &&
   !(window as unknown as { chrome?: { webview?: unknown } }).chrome?.webview &&
-  !(window as unknown as { wails?: unknown }).wails;
+  !(window as unknown as { wails?: unknown }).wails &&
+  !(window as unknown as { _wails?: unknown })._wails;
 
 interface WebRequestOptions {
   silent?: boolean;
@@ -270,10 +291,35 @@ const webService = {
   // 内网穿透由安装在本机的桌面端管理，网页控制台只展示状态。
   GetTunnelStatus: () =>
     Promise.resolve({ enabled: false, running: false, connected: false } as TunnelStatus),
-  RestartTunnel: () =>
+  GetTunnelProfileStatuses: () =>
+    Promise.resolve({} as Record<string, TunnelStatus>),
+  ProbeTunnelServer: (_profile: TunnelProfile) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面检测服务端")),
+  SaveTunnelProfile: (_profile: TunnelProfile) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面管理配置")),
+  RemoveTunnelProfile: (_id: string) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面管理配置")),
+  SaveTunnelProfileProxy: (_profileID: string, _proxy: TunnelProfileProxy) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面添加端口")),
+  RemoveTunnelProfileProxy: (_profileID: string, _proxyName: string) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面管理端口")),
+  ParseTunnelConfig: (_text: string) =>
+    Promise.reject(new Error("请在桌面端“内网穿透”页面导入 frpc 配置")),
+  RestartTunnelProfile: (_id: string) =>
     Promise.reject(new Error("请在桌面端“内网穿透”页面管理 frp 连接")),
-  AddTunnelMapping: (_req: TunnelMappingRequest) =>
-    Promise.reject(new Error("请在桌面端配置内网穿透")),
+
+  // 端口转发需要在本机执行 netsh，网页端只读展示。
+  ListPortForwards: () => Promise.resolve([] as PortForwardRule[]),
+  GetPortForwardStatuses: () =>
+    Promise.resolve({} as Record<string, PortForwardStatus>),
+  ReconcilePortForwards: () =>
+    Promise.reject(new Error("请在桌面端“端口转发”页面管理规则")),
+  SavePortForward: (_rule: PortForwardRule) =>
+    Promise.reject(new Error("请在桌面端“端口转发”页面管理规则")),
+  RemovePortForward: (_id: string) =>
+    Promise.reject(new Error("请在桌面端“端口转发”页面管理规则")),
+  RestartPortForward: (_id: string) =>
+    Promise.reject(new Error("请在桌面端“端口转发”页面管理规则")),
 
   PickFile: () =>
     Promise.reject(new Error("网页控制台不能访问宿主机文件，请手动输入绝对路径")),

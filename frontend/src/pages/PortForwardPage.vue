@@ -1,0 +1,586 @@
+<script setup lang="ts">
+import { computed, h, onMounted, onUnmounted, reactive, ref } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import {
+  NButton,
+  NSpace,
+  NSwitch,
+  NTag,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+} from "naive-ui";
+import { AddCircleOutline, RefreshOutline } from "@vicons/ionicons5";
+import PageHeader from "../components/PageHeader.vue";
+import { HyperVService, errorMessage, isWebMode } from "../api";
+import type { PortForwardRule, PortForwardStatus, VM } from "../api";
+
+const route = useRoute();
+const router = useRouter();
+const message = useMessage();
+const dialog = useDialog();
+
+const rules = ref<PortForwardRule[]>([]);
+const statuses = ref<Record<string, PortForwardStatus | undefined>>({});
+const vms = ref<VM[]>([]);
+const loading = ref(false);
+const refreshing = ref(false);
+const loadError = ref("");
+const busyId = ref("");
+
+const showEditor = ref(false);
+const saving = ref(false);
+const editing = ref<PortForwardRule | null>(null);
+const form = reactive({
+  targetType: "vm" as "vm" | "ip",
+  name: "",
+  vmName: "",
+  internalIPAddress: "",
+  externalPort: 13389,
+  internalPort: 3389,
+  note: "",
+  enabled: true,
+});
+
+let statusTimer: ReturnType<typeof setInterval> | undefined;
+
+function vmIPv4(vm: VM | undefined): string[] {
+  if (!vm) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const adapter of vm.networks ?? []) {
+    for (const raw of adapter.ipAddresses ?? []) {
+      const ip = (raw || "").trim();
+      if (!ip || ip.includes(":") || ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+      if (seen.has(ip)) continue;
+      seen.add(ip);
+      result.push(ip);
+    }
+  }
+  return result;
+}
+
+function findVM(name: string | undefined): VM | undefined {
+  if (!name) return undefined;
+  return vms.value.find((vm) => vm.name.toLowerCase() === name.toLowerCase());
+}
+
+const vmOptions = computed(() =>
+  vms.value.map((vm) => {
+    const ips = vmIPv4(vm);
+    return {
+      label: `${vm.name}${ips.length ? `（${ips.join(" / ")}）` : "（暂无 IPv4）"}`,
+      value: vm.name,
+    };
+  })
+);
+
+const selectedVM = computed(() => findVM(form.vmName));
+
+function targetAddress(row: PortForwardRule): string {
+  const status = statuses.value[row.id];
+  if (status?.targetIP) return status.targetIP;
+  if (row.vmName) {
+    return vmIPv4(findVM(row.vmName))[0] || "等待虚拟机 IP";
+  }
+  return row.internalIPAddress || "—";
+}
+
+function statusOf(row: PortForwardRule): PortForwardStatus | undefined {
+  return statuses.value[row.id];
+}
+
+function statusText(row: PortForwardRule): string {
+  if (!row.enabled) return "已停用";
+  const status = statusOf(row);
+  if (!status) return "检查中";
+  switch (status.state) {
+    case "applied":
+      return "已生效";
+    case "waiting":
+      return "等待虚拟机";
+    case "error":
+      return "失败";
+    default:
+      return "检查中";
+  }
+}
+
+function statusType(row: PortForwardRule): "default" | "success" | "warning" | "error" {
+  if (!row.enabled) return "default";
+  const status = statusOf(row);
+  if (!status) return "default";
+  switch (status.state) {
+    case "applied":
+      return "success";
+    case "waiting":
+      return "warning";
+    case "error":
+      return "error";
+    default:
+      return "default";
+  }
+}
+
+const columns: DataTableColumns<PortForwardRule> = [
+  {
+    title: "启用",
+    key: "enabled",
+    width: 70,
+    render: (row) =>
+      h(NSwitch, {
+        size: "small",
+        value: row.enabled,
+        loading: busyId.value === `toggle:${row.id}`,
+        "onUpdate:value": (value: boolean) => void toggleRule(row, value),
+      }),
+  },
+  {
+    title: "名称 / 目标",
+    key: "name",
+    minWidth: 190,
+    render: (row) =>
+      h("div", null, [
+        h("div", { class: "vm-name" }, row.name || "未命名"),
+        h(
+          "div",
+          { class: "vm-sub" },
+          row.vmName ? `跟随虚拟机 · ${row.vmName}` : `固定 IP · ${row.internalIPAddress || "—"}`
+        ),
+      ]),
+  },
+  {
+    title: "宿主机端口",
+    key: "externalPort",
+    width: 110,
+    render: (row) => h("span", { class: "mono-text" }, String(row.externalPort)),
+  },
+  {
+    title: "转发到",
+    key: "target",
+    minWidth: 200,
+    render: (row) =>
+      h("div", null, [
+        h("div", { class: "mono-text" }, `${targetAddress(row)}:${row.internalPort}`),
+        row.vmName && statusOf(row)?.vmState
+          ? h("div", { class: "vm-sub" }, `虚拟机状态：${statusOf(row)?.vmState}`)
+          : null,
+      ]),
+  },
+  {
+    title: "状态",
+    key: "status",
+    width: 110,
+    render: (row) => h(NTag, { size: "tiny", bordered: false, type: statusType(row) }, {
+      default: () => statusText(row),
+    }),
+  },
+  {
+    title: "说明",
+    key: "note",
+    minWidth: 150,
+    ellipsis: { tooltip: true },
+    render: (row) => h("span", { class: "cell-muted" }, row.note || statusOf(row)?.message || "—"),
+  },
+  {
+    title: "操作",
+    key: "actions",
+    width: 190,
+    align: "right",
+    fixed: "right",
+    render: (row) =>
+      h(
+        NSpace,
+        { justify: "end", size: 6, wrap: false },
+        {
+          default: () => [
+            h(
+              NButton,
+              { size: "tiny", quaternary: true, onClick: () => openEdit(row) },
+              { default: () => "编辑" }
+            ),
+            h(
+              NButton,
+              {
+                size: "tiny",
+                tertiary: true,
+                loading: busyId.value === `restart:${row.id}`,
+                disabled: !row.enabled,
+                onClick: () => void restartRule(row),
+              },
+              { default: () => "重连" }
+            ),
+            h(
+              NButton,
+              { size: "tiny", quaternary: true, type: "error", onClick: () => confirmRemove(row) },
+              { default: () => "删除" }
+            ),
+          ],
+        }
+      ),
+  },
+];
+
+async function loadRules() {
+  loading.value = true;
+  loadError.value = "";
+  try {
+    rules.value = (await HyperVService.ListPortForwards()) ?? [];
+  } catch (err) {
+    loadError.value = errorMessage(err);
+    rules.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadStatuses() {
+  if (isWebMode) return;
+  try {
+    statuses.value = (await HyperVService.GetPortForwardStatuses()) ?? {};
+  } catch {
+    // 状态读取失败时保留旧值，下一次轮询会重试。
+  }
+}
+
+async function loadVMs() {
+  try {
+    vms.value = (await HyperVService.ListVMSummaries()) ?? [];
+  } catch {
+    vms.value = [];
+  }
+}
+
+async function refreshAll() {
+  refreshing.value = true;
+  try {
+    if (!isWebMode) {
+      try {
+        statuses.value = (await HyperVService.ReconcilePortForwards()) ?? {};
+      } catch {
+        // 立即重算失败时仍展示上一次的状态
+      }
+    }
+    await Promise.all([loadRules(), loadStatuses(), loadVMs()]);
+  } finally {
+    refreshing.value = false;
+  }
+}
+
+function resetForm() {
+  form.targetType = "vm";
+  form.name = "";
+  form.vmName = vms.value[0]?.name ?? "";
+  form.internalIPAddress = "";
+  form.externalPort = 13389;
+  form.internalPort = 3389;
+  form.note = "";
+  form.enabled = true;
+  editing.value = null;
+}
+
+function openCreate(vmName?: string) {
+  resetForm();
+  if (vmName) {
+    form.targetType = "vm";
+    form.vmName = vmName;
+  }
+  showEditor.value = true;
+}
+
+function openEdit(row: PortForwardRule) {
+  editing.value = row;
+  form.targetType = row.vmName ? "vm" : "ip";
+  form.name = row.name;
+  form.vmName = row.vmName || vms.value[0]?.name || "";
+  form.internalIPAddress = row.internalIPAddress || "";
+  form.externalPort = row.externalPort;
+  form.internalPort = row.internalPort;
+  form.note = row.note || "";
+  form.enabled = row.enabled;
+  showEditor.value = true;
+}
+
+async function saveRule() {
+  const externalPort = Number(form.externalPort);
+  const internalPort = Number(form.internalPort);
+  if (!Number.isInteger(externalPort) || externalPort < 1 || externalPort > 65535) {
+    message.warning("宿主机端口必须在 1 到 65535 之间");
+    return;
+  }
+  if (!Number.isInteger(internalPort) || internalPort < 1 || internalPort > 65535) {
+    message.warning("目标端口必须在 1 到 65535 之间");
+    return;
+  }
+  if (form.targetType === "vm" && !form.vmName) {
+    message.warning("请选择虚拟机");
+    return;
+  }
+  if (form.targetType === "ip" && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(form.internalIPAddress.trim())) {
+    message.warning("请输入有效的目标 IPv4 地址");
+    return;
+  }
+  const duplicate = rules.value.find(
+    (rule) => rule.externalPort === externalPort && rule.id !== editing.value?.id
+  );
+  if (duplicate) {
+    message.warning(`宿主机端口 ${externalPort} 已被「${duplicate.name}」使用`);
+    return;
+  }
+  saving.value = true;
+  try {
+    const saved = await HyperVService.SavePortForward({
+      id: editing.value?.id || "",
+      name: form.name.trim(),
+      enabled: form.enabled,
+      vmName: form.targetType === "vm" ? form.vmName : "",
+      internalIPAddress: form.targetType === "ip" ? form.internalIPAddress.trim() : "",
+      protocol: "TCP",
+      externalPort,
+      internalPort,
+      note: form.note.trim(),
+    });
+    rules.value = saved ?? rules.value;
+    showEditor.value = false;
+    message.success(editing.value ? "端口转发已更新" : "端口转发已添加");
+    window.setTimeout(() => void loadStatuses(), 800);
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function toggleRule(row: PortForwardRule, enabled: boolean) {
+  const previous = row.enabled;
+  row.enabled = enabled;
+  busyId.value = `toggle:${row.id}`;
+  try {
+    const saved = await HyperVService.SavePortForward({ ...row, enabled });
+    rules.value = saved ?? rules.value;
+    window.setTimeout(() => void loadStatuses(), 600);
+  } catch (err) {
+    row.enabled = previous;
+    message.error(errorMessage(err));
+  } finally {
+    busyId.value = "";
+  }
+}
+
+async function restartRule(row: PortForwardRule) {
+  busyId.value = `restart:${row.id}`;
+  try {
+    const saved = await HyperVService.RestartPortForward(row.id);
+    rules.value = saved ?? rules.value;
+    await loadStatuses();
+    message.success("已重新写入端口转发");
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    busyId.value = "";
+  }
+}
+
+function confirmRemove(row: PortForwardRule) {
+  dialog.warning({
+    title: "删除端口转发",
+    content: `确定删除「${row.name || row.id}」吗？宿主机端口 ${row.externalPort} 会被清理。`,
+    positiveText: "删除",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      try {
+        const saved = await HyperVService.RemovePortForward(row.id);
+        rules.value = saved ?? rules.value.filter((item) => item.id !== row.id);
+        message.success("端口转发已删除");
+      } catch (err) {
+        message.error(errorMessage(err));
+      }
+    },
+  });
+}
+
+onMounted(async () => {
+  const vmQuery = typeof route.query.vm === "string" ? route.query.vm : "";
+  await refreshAll();
+  if (vmQuery) {
+    openCreate(vmQuery);
+    void router.replace({ path: route.path, query: {} });
+  }
+  if (!isWebMode) {
+    statusTimer = setInterval(() => {
+      void loadStatuses();
+    }, 5000);
+  }
+});
+
+onUnmounted(() => {
+  if (statusTimer) clearInterval(statusTimer);
+});
+</script>
+
+<template>
+  <PageHeader title="端口转发" subtitle="把宿主机端口转发到虚拟机，虚拟机 IP 变化时自动跟随">
+    <n-button size="small" :loading="refreshing" @click="refreshAll">
+      <template #icon>
+        <n-icon :component="RefreshOutline" />
+      </template>
+      刷新
+    </n-button>
+    <n-button v-if="!isWebMode" size="small" type="primary" @click="openCreate()">
+      <template #icon>
+        <n-icon :component="AddCircleOutline" />
+      </template>
+      添加转发
+    </n-button>
+  </PageHeader>
+
+  <n-alert v-if="isWebMode" type="warning" :show-icon="true" class="inline-error">
+    端口转发需要在安装本应用的桌面端配置；网页控制台只展示规则。
+  </n-alert>
+
+  <div class="panel forward-tip">
+    <div class="forward-tip-title">虚拟机 IP 会自动跟随</div>
+    <div class="form-hint">
+      选择目标虚拟机后，后台每 20 秒读取一次虚拟机当前 IPv4，IP 变化时自动更新 Windows portproxy。
+      虚拟机未运行或还没获取到 IP 时，规则会显示为“等待虚拟机”，旧映射会自动移除，避免指向错误地址。
+      目前只支持 TCP。
+    </div>
+  </div>
+
+  <n-alert v-if="loadError" type="warning" class="inline-error" title="无法读取端口转发规则">
+    {{ loadError }}
+  </n-alert>
+
+  <div class="panel table-panel">
+    <n-data-table
+      :columns="columns"
+      :data="rules"
+      :loading="loading"
+      :bordered="false"
+      :single-line="false"
+      size="small"
+      :row-key="(row: PortForwardRule) => row.id"
+      :scroll-x="1050"
+    >
+      <template #empty>
+        <div class="empty-hint">
+          <div>还没有端口转发规则。选择虚拟机和服务端口即可创建。</div>
+          <n-button
+            v-if="!isWebMode"
+            size="small"
+            type="primary"
+            style="margin-top: 12px"
+            @click="openCreate()"
+          >
+            添加第一条转发
+          </n-button>
+        </div>
+      </template>
+    </n-data-table>
+  </div>
+
+  <n-modal
+    v-model:show="showEditor"
+    preset="card"
+    :title="editing ? '编辑端口转发' : '添加端口转发'"
+    style="width: 600px"
+  >
+    <n-form label-placement="top" size="small">
+      <n-form-item label="目标类型">
+        <n-radio-group v-model:value="form.targetType">
+          <n-radio-button value="vm">虚拟机（自动跟随 IP）</n-radio-button>
+          <n-radio-button value="ip">固定 IP</n-radio-button>
+        </n-radio-group>
+      </n-form-item>
+      <n-form-item v-if="form.targetType === 'vm'" label="虚拟机">
+        <n-select
+          v-model:value="form.vmName"
+          :options="vmOptions"
+          filterable
+          placeholder="选择虚拟机"
+          :status="!form.vmName ? 'warning' : undefined"
+        />
+        <div class="form-hint" style="margin-top: 4px">
+          <template v-if="selectedVM">
+            当前 IPv4：{{ vmIPv4(selectedVM).join("、") || "暂未获取到" }}
+            <template v-if="selectedVM.state !== 'Running'"> · 虚拟机当前 {{ selectedVM.state }}</template>
+          </template>
+          <template v-else>虚拟机列表读取失败时可以直接使用“固定 IP”。</template>
+        </div>
+      </n-form-item>
+      <n-form-item v-else label="目标 IPv4">
+        <n-input v-model:value="form.internalIPAddress" placeholder="例如 192.168.100.2" />
+      </n-form-item>
+
+      <n-form-item label="名称（可选）">
+        <n-input v-model:value="form.name" placeholder="留空时使用虚拟机名或目标 IP" />
+      </n-form-item>
+
+      <div class="form-grid">
+        <n-form-item label="宿主机端口">
+          <n-input-number
+            v-model:value="form.externalPort"
+            :min="1"
+            :max="65535"
+            style="width: 100%"
+          />
+        </n-form-item>
+        <n-form-item label="虚拟机服务端口">
+          <n-input-number
+            v-model:value="form.internalPort"
+            :min="1"
+            :max="65535"
+            style="width: 100%"
+          />
+        </n-form-item>
+      </div>
+
+      <n-form-item label="说明（可选）">
+        <n-input v-model:value="form.note" placeholder="例如：Windows 远程桌面、网站 80 端口" />
+      </n-form-item>
+
+      <n-form-item label="立即启用">
+        <n-switch v-model:value="form.enabled" />
+        <span class="form-hint" style="margin-left: 10px">
+          停用后宿主机端口会被清理，规则仍会保留。
+        </span>
+      </n-form-item>
+
+      <n-alert type="info" :show-icon="true" style="margin-top: 4px">
+        宿主机端口监听在 0.0.0.0，局域网设备可以直接访问。
+        虚拟机重启导致 IP 变化时，这里会自动更新，不需要手动改规则。
+      </n-alert>
+    </n-form>
+    <template #footer>
+      <n-space justify="end">
+        <n-button size="small" @click="showEditor = false">取消</n-button>
+        <n-button size="small" type="primary" :loading="saving" @click="saveRule">
+          保存
+        </n-button>
+      </n-space>
+    </template>
+  </n-modal>
+</template>
+
+<style scoped>
+.forward-tip {
+  padding: 12px 16px;
+}
+
+.forward-tip-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 4px;
+}
+
+.table-panel {
+  padding: 6px 8px;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0 14px;
+}
+</style>

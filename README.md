@@ -206,22 +206,42 @@ curl -H "Authorization: Bearer <key>" \
 ## 内网穿透
 
 内置 **frp 官方客户端库**（fatedier/frp，Apache-2.0），frpc 直接编译进应用，不需要额外下载 `frpc.exe`。
+“内网穿透”是一个独立菜单，不再放在设置页里。
 
-- 在“设置 → 内网穿透（frp）”中填写 frps 地址、端口、Token、传输协议。
-- 默认映射网页控制台：`127.0.0.1:<网页端口>` → `frps:<远程端口>`。
-- 可以添加多条 **自定义端口映射**，目标 IP/端口可以指向虚拟机内的服务，例如
-  `172.17.136.94:3389`、`172.17.136.94:22`、`172.17.136.94:80`。
-- 公网侧仍然需要一台运行 `frps` 的服务器（自建或使用 frp 服务商）；应用只内置客户端。
-- frpc 运行在**当前电脑**上，因此目标 IP 必须是当前电脑能直接访问的地址。
-  如果虚拟机在远程 Hyper-V 主机的 NAT / 内部网络中，需要先在远程主机上做端口转发，
-  或把 frpc 部署到那台远程主机。
+### 自建服务器（推荐）
 
-虚拟机端口映射的两种典型情况：
+仓库里的 `tunnelserver/` 是一个独立的内网穿透服务端程序：把 frps 包在里面，用
+「连接端口 + 密钥 + 允许端口范围」三个配置启动，并额外提供带密钥的检测接口。
+支持 Linux（amd64/arm64）和 Windows（amd64/arm64），构建方式见 `tunnelserver/README.md`。
 
-1. **虚拟机使用外部交换机或可路由 IP**：直接把目标 IP 填成虚拟机 IP，frpc 可以直连。
-2. **虚拟机在 NAT / Default Switch / 内部交换机后面**：当前电脑通常无法直接访问其 IP。
-   可以在 Hyper-V 主机上执行 `netsh interface portproxy`（或 `Add-NetNatStaticMapping`）把
-   主机端口转发到虚拟机 IP:端口，然后让本应用映射到该主机地址:端口。
+1. 在服务器上运行 `hv-tunnelserver`，首次启动会生成 `hvfrps.toml` 和随机密钥；
+2. 在应用里打开“内网穿透 → 新建自建服务器”，填写地址、连接端口（默认 7000）和密钥；
+3. 点“检测服务器”确认在线，之后点“添加端口”即可逐个映射。
+
+添加端口时：
+
+- 指定的公网端口会先由服务端检测，已被占用或不可用会直接拒绝；
+- 公网端口留空时，服务端会在允许范围内随机分配一个可用端口并固定下来；
+- 保存后 frpc 会实际连接一次，失败会自动回滚，不会留下半成品配置；
+- 已经连接的端口会显示真实公网端口和运行状态。
+
+### 第三方服务商
+
+“粘贴 frpc 配置”支持整段 TOML，自动识别 `user`、`auth.token`、`serverAddr/serverPort`、
+`transport.tls.*` 和 `[[proxies]]`。一条配置里的所有 TCP 代理会归入同一条穿透配置，
+每条代理对应一个公网端口；粘贴成功后原始内容立即清空，Token 不会显示在界面上。
+
+### 端口转发与虚拟机 IP
+
+虚拟机端口不再需要手动抄 IP。在独立的“端口转发”页面选择虚拟机和服务端口即可：
+
+- 后台每 20 秒读取一次虚拟机 IPv4，IP 变化后自动更新 Windows portproxy；
+- 虚拟机未运行或暂时没有 IP 时规则显示“等待虚拟机”，旧映射会自动移除；
+- 端口转发使用 Windows portproxy（仅 TCP），外部端口监听在宿主机所有网卡；
+- 内网穿透添加端口时可以直接选择端口转发规则，自动填入 `127.0.0.1:外部端口`。
+
+需要把网页控制台本身暴露到公网时，在任意一条自建/第三方配置里添加一个本地端口为
+网页控制台端口（例如 `127.0.0.1:17890`）的映射即可，不再需要单独的“默认 frps 连接”。
 
 ## 目录结构
 
@@ -231,9 +251,12 @@ internal/hyperv/              Hyper-V 客户端、PowerShell/远程 WinRM 执行
 internal/tasks/               单 worker 任务队列与持久化
 internal/hosts/               主机配置存储
 internal/service/             Wails 绑定门面、任务提交、API Key、设置
+internal/portforward/         端口转发规则存储（可绑定虚拟机、跟随 IP）
+internal/tunnel/              frpc 客户端封装、粘贴配置解析、自建服务端探测
 internal/httpapi/             内置网页控制台 / HTTP API / 登录会话
 internal/settings/            设置读写与迁移
-frontend/src/pages/           总览、计算机、虚拟机、新建、克隆、任务、网络、主机、设置、环境、API 文档
+tunnelserver/                 独立的内网穿透服务端（frps 封装 + 检测接口）
+frontend/src/pages/           总览、计算机、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
 docs/architecture.md          总体设计与 API
 docs/roadmap.md               多主机、端口映射、网页访问、内网穿透设计
 ```
@@ -245,13 +268,13 @@ docs/roadmap.md               多主机、端口映射、网页访问、内网�
 - 远程密码默认只保存在当前会话；勾选“记住密码”后会加密保存到 Windows 凭据管理器，重启应用仍可直接连接。
 - 克隆使用 `Export-VM` + `Import-VM`，需要足够的临时磁盘空间，耗时会随虚拟硬盘大小增加。
 - 取消运行中的任务会终止 PowerShell 进程或远程会话，可能留下部分导出/导入文件。
-- 端口映射使用 Windows NAT + portproxy（仅 TCP）；内置 frp 穿透需要可访问的 frps 服务器。
+- 端口映射使用 Windows NAT + portproxy（仅 TCP），可绑定虚拟机并自动跟随 IP；内置 frp 穿透需要可访问的 frps 服务器或自建 `hv-tunnelserver`。
 - 请勿在家庭版 Windows 上使用；应用会提示升级到支持 Hyper-V 的版本。
 
 ## CI / 发布
 
 - 推送到 `dev`：构建 Windows x64 / ARM64 / x86，不发布。
-- 推送到 `main`：构建三个架构，并按 `build/config.yml` 版本号创建 GitHub Release。
+- 推送到 `main`：构建三个架构，并按 `build/config.yml` 版本号创建 GitHub Release；同时构建 Linux/Windows 的 `hv-tunnelserver` 服务端并附带到 Release。
 - 详见 `.github/workflows/build.yml`。
 
 ## 许可

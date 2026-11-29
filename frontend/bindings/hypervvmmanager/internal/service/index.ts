@@ -8,6 +8,5 @@ export {
 
 export type {
     APIKeyRequest,
-    Bootstrap,
-    TunnelMappingRequest
+    Bootstrap
 } from "./models.js";

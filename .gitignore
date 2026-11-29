@@ -5,3 +5,7 @@ frontend/dist
 frontend/node_modules
 
 *.syso
+
+# 本地测试与打包产物
+.test-appdata/
+/dist/

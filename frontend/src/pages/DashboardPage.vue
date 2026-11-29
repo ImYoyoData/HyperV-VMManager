@@ -87,7 +87,7 @@ async function openTool(tool: string) {
   </n-alert>
 
   <div class="stat-grid">
-    <StatCard label="虚拟机总数" :value="vmStore.totalCount" :hint="`${vmStore.runningCount} 台运行中`">
+    <StatCard label="虚拟机总数" :value="vmStore.totalCount" :hint="`${vmStore.runningCount} 台运行中`" tone="blue">
       <template #icon>
         <n-icon :component="DesktopOutline" />
       </template>
@@ -95,6 +95,7 @@ async function openTool(tool: string) {
     <StatCard
       label="运行中"
       :value="vmStore.runningCount"
+      tone="green"
       :hint="vmStore.totalCount > 0 ? `占比 ${Math.round((vmStore.runningCount / vmStore.totalCount) * 100)}%` : '暂无虚拟机'"
     >
       <template #icon>
@@ -104,6 +105,7 @@ async function openTool(tool: string) {
     <StatCard
       label="已分配内存"
       :value="formatMB(assignedMemory)"
+      tone="violet"
       hint="所有运行中虚拟机的当前内存"
     >
       <template #icon>
@@ -113,6 +115,7 @@ async function openTool(tool: string) {
     <StatCard
       label="待处理任务"
       :value="taskStore.pendingCount"
+      tone="amber"
       :hint="taskStore.failedCount > 0 ? `${taskStore.failedCount} 个任务失败` : '队列空闲'"
     >
       <template #icon>
@@ -196,27 +199,45 @@ async function openTool(tool: string) {
       <div class="quick-grid">
         <button class="quick-btn" @click="router.push('/create')">
           <span class="quick-icon"><n-icon :component="AddCircleOutline" /></span>
-          新建虚拟机
+          <span class="quick-text">
+            <span class="quick-label">新建虚拟机</span>
+            <span class="quick-hint">从镜像或空硬盘创建</span>
+          </span>
         </button>
         <button class="quick-btn" @click="router.push('/clone')">
           <span class="quick-icon"><n-icon :component="CopyOutline" /></span>
-          克隆虚拟机
+          <span class="quick-text">
+            <span class="quick-label">克隆虚拟机</span>
+            <span class="quick-hint">复制现有虚拟机</span>
+          </span>
         </button>
         <button class="quick-btn" @click="router.push('/tasks')">
           <span class="quick-icon"><n-icon :component="ListOutline" /></span>
-          任务队列
+          <span class="quick-text">
+            <span class="quick-label">任务队列</span>
+            <span class="quick-hint">查看进度与日志</span>
+          </span>
         </button>
         <button class="quick-btn" @click="router.push('/vms')">
           <span class="quick-icon"><n-icon :component="GridOutline" /></span>
-          虚拟机列表
+          <span class="quick-text">
+            <span class="quick-label">虚拟机列表</span>
+            <span class="quick-hint">管理电源与配置</span>
+          </span>
         </button>
         <button class="quick-btn" @click="openTool('hyperv-manager')">
           <span class="quick-icon"><n-icon :component="ServerOutline" /></span>
-          Hyper-V 管理器
+          <span class="quick-text">
+            <span class="quick-label">Hyper-V 管理器</span>
+            <span class="quick-hint">打开系统原生工具</span>
+          </span>
         </button>
         <button class="quick-btn" @click="openTool('switch-manager')">
           <span class="quick-icon"><n-icon :component="BuildOutline" /></span>
-          虚拟交换机管理器
+          <span class="quick-text">
+            <span class="quick-label">虚拟交换机管理器</span>
+            <span class="quick-hint">配置网络与桥接</span>
+          </span>
         </button>
       </div>
     </div>

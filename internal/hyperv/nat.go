@@ -43,17 +43,7 @@ try {
     if ($addr) { $lanIP = "$($addr.IPAddress)" }
   }
 } catch { }
-$proxyRules = @()
-foreach ($line in @(netsh interface portproxy show v4tov4 2>$null)) {
-  if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s*$') {
-    $proxyRules += [pscustomobject]@{
-      externalIPAddress = "$($matches[1])"
-      externalPort = [int]$matches[2]
-      internalIPAddress = "$($matches[3])"
-      internalPort = [int]$matches[4]
-    }
-  }
-}
+$proxyRules = @(Get-HvPortProxyRules)
 $items = New-Object System.Collections.ArrayList
 foreach ($nat in @(Get-NetNat -ErrorAction SilentlyContinue | Sort-Object Name)) {
   $prefix = "$($nat.InternalIPInterfaceAddressPrefix)"
@@ -168,7 +158,7 @@ Write-HvResult ([ordered]@{ natName = "$($opts.natName)"; protocol = "TCP"; exte
 // ListNATNetworks 返回主机上的 Windows NAT 实例、主机虚拟网卡地址和端口转发规则。
 func (c *Client) ListNATNetworks(ctx context.Context) ([]NATNetwork, error) {
 	var items []NATNetwork
-	if err := c.run(ctx, natScriptHelpers+listNATScript, nil, &items); err != nil {
+	if err := c.run(ctx, natScriptHelpers+portProxyFunctions+listNATScript, nil, &items); err != nil {
 		return nil, err
 	}
 	if items == nil {

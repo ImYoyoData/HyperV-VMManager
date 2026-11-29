@@ -104,3 +104,46 @@ func TestConfigFromSettingsMappings(t *testing.T) {
 		t.Fatalf("自定义映射校验失败: %v", err)
 	}
 }
+
+func TestConfigFromSettingsImportedFRPFields(t *testing.T) {
+	value := settings.Defaults()
+	value.Tunnel.Enabled = true
+	value.Tunnel.ServerAddr = "frp.example.com"
+	value.Tunnel.ServerPort = 7000
+	value.Tunnel.User = "test-user"
+	value.Tunnel.DisableWebProxy = true
+	tlsEnabled := false
+	disableFirstByte := false
+	value.Tunnel.TLSEnable = &tlsEnabled
+	value.Tunnel.DisableCustomTLSFirstByte = &disableFirstByte
+	value.Tunnel.Mappings = []settings.TunnelMapping{{
+		Enabled:    true,
+		Name:       "my-tcp",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  5000,
+		RemotePort: 20363,
+	}}
+
+	cfg := ConfigFromSettings(value)
+	if cfg.WebEnabled {
+		t.Fatal("DisableWebProxy 为 true 时不应生成网页控制台代理")
+	}
+	if !cfg.Enabled {
+		t.Fatal("存在自定义映射时应启用穿透")
+	}
+	if cfg.User != "test-user" {
+		t.Fatalf("user 未传递: %+v", cfg)
+	}
+	if cfg.TLSEnable == nil || *cfg.TLSEnable {
+		t.Fatalf("TLSEnable 未传递: %+v", cfg.TLSEnable)
+	}
+	if cfg.DisableCustomTLSFirstByte == nil || *cfg.DisableCustomTLSFirstByte {
+		t.Fatalf("DisableCustomTLSFirstByte 未传递: %+v", cfg.DisableCustomTLSFirstByte)
+	}
+	if len(cfg.Mappings) != 1 || cfg.Mappings[0].Name != "my-tcp" {
+		t.Fatalf("导入映射未正确转换: %+v", cfg.Mappings)
+	}
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("导入配置校验失败: %v", err)
+	}
+}

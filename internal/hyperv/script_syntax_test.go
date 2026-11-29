@@ -15,18 +15,20 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		t.Skip("仅 Windows 需要检查 PowerShell 语法")
 	}
 	scripts := map[string]string{
-		"create-disk":  buildScript(createDiskScript, true),
-		"create-vm":    buildScript(createVMScript, true),
-		"clone-export": buildScript(cloneExportScript, true),
-		"clone-diff":   buildScript(cloneDifferencingScript, true),
-		"clone-import": buildScript(cloneImportScript, true),
-		"edit":         buildScript(editVMScript, true),
-		"environment":  buildScript(environmentScript, true),
-		"nat-list":     buildScript(natScriptHelpers+listNATScript, true),
-		"nat-create":   buildScript(natScriptHelpers+createNATScript, true),
-		"nat-remove":   buildScript(natScriptHelpers+removeNATScript, true),
-		"nat-add":      buildScript(natScriptHelpers+addNATMappingScript, true),
-		"nat-del":      buildScript(natScriptHelpers+removeNATMappingScript, true),
+		"create-disk":    buildScript(createDiskScript, true),
+		"create-vm":      buildScript(createVMScript, true),
+		"clone-export":   buildScript(cloneExportScript, true),
+		"clone-diff":     buildScript(cloneDifferencingScript, true),
+		"clone-import":   buildScript(cloneImportScript, true),
+		"edit":           buildScript(editVMScript, true),
+		"environment":    buildScript(environmentScript, true),
+		"nat-list":       buildScript(natScriptHelpers+portProxyFunctions+listNATScript, true),
+		"nat-create":     buildScript(natScriptHelpers+createNATScript, true),
+		"nat-remove":     buildScript(natScriptHelpers+removeNATScript, true),
+		"nat-add":        buildScript(natScriptHelpers+addNATMappingScript, true),
+		"nat-del":        buildScript(natScriptHelpers+removeNATMappingScript, true),
+		"portproxy-list": buildScript(portProxyFunctions+listPortProxyScript, true),
+		"portproxy-set":  buildScript(portProxyFunctions+applyPortProxyScript, true),
 	}
 	for name, script := range scripts {
 		name, script := name, script

@@ -26,7 +26,6 @@ declare module 'vue' {
     NDescriptions: typeof import('naive-ui')['NDescriptions']
     NDescriptionsItem: typeof import('naive-ui')['NDescriptionsItem']
     NDialogProvider: typeof import('naive-ui')['NDialogProvider']
-    NDivider: typeof import('naive-ui')['NDivider']
     NDrawer: typeof import('naive-ui')['NDrawer']
     NDrawerContent: typeof import('naive-ui')['NDrawerContent']
     NForm: typeof import('naive-ui')['NForm']
@@ -58,7 +57,6 @@ declare module 'vue' {
     TaskKindTag: typeof import('./components/TaskKindTag.vue')['default']
     TaskStatusTag: typeof import('./components/TaskStatusTag.vue')['default']
     TitleBar: typeof import('./components/TitleBar.vue')['default']
-    VmPortForwardPanel: typeof import('./components/VmPortForwardPanel.vue')['default']
     VmStateTag: typeof import('./components/VmStateTag.vue')['default']
   }
 }

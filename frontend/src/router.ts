@@ -52,6 +52,12 @@ const router = createRouter({
       meta: { title: "虚拟交换机" },
     },
     {
+      path: "/portforward",
+      name: "portforward",
+      component: () => import("./pages/PortForwardPage.vue"),
+      meta: { title: "端口转发" },
+    },
+    {
       path: "/tunnel",
       name: "tunnel",
       component: () => import("./pages/TunnelPage.vue"),

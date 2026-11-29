@@ -265,13 +265,6 @@ onMounted(() => {
       重新检查
     </n-button>
     <n-button
-      v-if="setup.checked && !setup.ready"
-      size="small"
-      @click="enterApp"
-    >
-      仍然进入
-    </n-button>
-    <n-button
       v-if="setup.ready"
       size="small"
       type="primary"
@@ -299,7 +292,16 @@ onMounted(() => {
       <div class="setup-hero-title">{{ overallTitle }}</div>
       <div class="setup-hero-desc">{{ overallDescription }}</div>
     </div>
-    <n-spin v-if="setup.loading" size="small" />
+    <div class="setup-hero-actions">
+      <n-spin v-if="setup.loading" size="small" />
+      <n-button
+        v-if="setup.checked && !setup.ready"
+        size="small"
+        @click="enterApp"
+      >
+        仍然进入
+      </n-button>
+    </div>
   </div>
 
   <div v-if="status" class="device-card">
@@ -575,6 +577,13 @@ onMounted(() => {
 .setup-hero.danger .setup-hero-icon {
   background: var(--err-bg);
   color: var(--err-fg);
+}
+
+.setup-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
 }
 
 .setup-hero-text {

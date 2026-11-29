@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { h, onMounted, reactive, ref } from "vue";
+import { useRouter } from "vue-router";
 import {
   NButton,
   NIcon,
@@ -14,11 +15,11 @@ import { HyperVService, errorMessage, isWebMode } from "../api";
 import type {
   HostNetworkAdapter,
   NATNetwork,
-  NATStaticMapping,
   VirtualSwitch,
 } from "../api";
 import { switchTypeLabel, switchTypeTag } from "../utils/format";
 
+const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
 
@@ -191,7 +192,6 @@ function confirmRemove(item: VirtualSwitch) {
 const natNetworks = ref<NATNetwork[]>([]);
 const natLoading = ref(false);
 const natError = ref("");
-const vmIPOptions = ref<{ label: string; value: string }[]>([]);
 
 const showCreateNAT = ref(false);
 const creatingNAT = ref(false);
@@ -201,16 +201,6 @@ const natForm = reactive({
   switchName: "NAT-Internal",
   hostIP: "192.168.100.1",
   prefixLength: 24,
-});
-
-const showForward = ref(false);
-const forwardingNAT = ref<NATNetwork | null>(null);
-const addingForward = ref(false);
-const forwardForm = reactive({
-  protocol: "TCP",
-  externalPort: 3389,
-  internalIPAddress: "",
-  internalPort: 3389,
 });
 
 async function loadNAT() {
@@ -224,26 +214,6 @@ async function loadNAT() {
     natNetworks.value = [];
   } finally {
     natLoading.value = false;
-  }
-}
-
-async function loadVMIPs() {
-  try {
-    const vms = (await HyperVService.ListVMSummaries()) ?? [];
-    const options: { label: string; value: string }[] = [];
-    const seen = new Set<string>();
-    for (const vm of vms) {
-      for (const adapter of vm.networks ?? []) {
-        for (const ip of adapter.ipAddresses ?? []) {
-          if (!ip || ip.includes(":") || seen.has(ip)) continue;
-          seen.add(ip);
-          options.push({ label: `${vm.name} · ${ip}`, value: ip });
-        }
-      }
-    }
-    vmIPOptions.value = options;
-  } catch {
-    vmIPOptions.value = [];
   }
 }
 
@@ -311,70 +281,6 @@ function confirmRemoveNAT(nat: NATNetwork) {
       try {
         await HyperVService.RemoveNATNetwork(nat.name);
         message.success("NAT 已删除");
-        await loadNAT();
-      } catch (err) {
-        message.error(errorMessage(err));
-      }
-    },
-  });
-}
-
-function openForward(nat: NATNetwork) {
-  forwardingNAT.value = nat;
-  const parts = (nat.prefix.split("/")[0] || "").split(".");
-  forwardForm.protocol = "TCP";
-  forwardForm.externalPort = 3389;
-  forwardForm.internalPort = 3389;
-  forwardForm.internalIPAddress =
-    parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}.2` : "";
-  showForward.value = true;
-  void loadVMIPs();
-}
-
-async function addForward() {
-  const nat = forwardingNAT.value;
-  if (!nat) return;
-  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(forwardForm.internalIPAddress.trim())) {
-    message.warning("请输入虚拟机内部 IPv4 地址");
-    return;
-  }
-  if (forwardForm.externalPort < 1 || forwardForm.internalPort < 1) {
-    message.warning("端口必须在 1 到 65535 之间");
-    return;
-  }
-  addingForward.value = true;
-  try {
-    await HyperVService.AddNATStaticMapping({
-      natName: nat.name,
-      protocol: forwardForm.protocol,
-      externalPort: Number(forwardForm.externalPort),
-      internalIPAddress: forwardForm.internalIPAddress.trim(),
-      internalPort: Number(forwardForm.internalPort),
-    });
-    message.success("端口转发已添加");
-    showForward.value = false;
-    await loadNAT();
-  } catch (err) {
-    message.error(errorMessage(err));
-  } finally {
-    addingForward.value = false;
-  }
-}
-
-function removeForward(nat: NATNetwork, mapping: NATStaticMapping) {
-  dialog.warning({
-    title: "删除端口转发",
-    content: `确定删除 ${mapping.protocol} ${mapping.externalPort} → ${mapping.internalIPAddress}:${mapping.internalPort} 吗？`,
-    positiveText: "删除",
-    negativeText: "取消",
-    onPositiveClick: async () => {
-      try {
-        await HyperVService.RemoveNATStaticMapping({
-          natName: nat.name,
-          protocol: mapping.protocol,
-          externalPort: mapping.externalPort,
-        });
-        message.success("端口转发已删除");
         await loadNAT();
       } catch (err) {
         message.error(errorMessage(err));
@@ -463,7 +369,8 @@ onMounted(() => {
       <div>
         <div class="card-title">内部网络 NAT（端口转发）</div>
         <div class="card-subtitle">
-          内部交换机 + 自建 Windows NAT。虚拟机使用静态 IP 隔离在内部网段，再通过端口转发暴露服务。
+          内部交换机 + 自建 Windows NAT。虚拟机使用静态 IP 隔离在内部网段，
+          端口转发请到独立的“端口转发”页面配置。
         </div>
       </div>
       <div class="spacer"></div>
@@ -472,6 +379,9 @@ onMounted(() => {
           <n-icon :component="RefreshOutline" />
         </template>
         刷新 NAT
+      </n-button>
+      <n-button size="small" @click="router.push('/portforward')">
+        端口转发
       </n-button>
       <n-button size="small" type="primary" @click="openCreateNAT">
         <template #icon>
@@ -488,7 +398,8 @@ onMounted(() => {
     <div class="form-hint nat-tip">
       Windows NAT 负责虚拟机出站上网；端口转发使用 Windows portproxy（TCP），
       外部端口监听在宿主机所有网卡。虚拟机需要手动设置同网段静态 IP、网关为下面的“主机 IP”，
-      DNS 可填写外部 DNS（如 8.8.8.8）。添加端口转发后，可直接在“设置 → 内网穿透”里选择并映射到公网。
+      DNS 可填写外部 DNS（如 8.8.8.8）。端口转发已移到独立的“端口转发”页面，
+      支持绑定虚拟机并自动跟随 IP 变化。
     </div>
 
     <n-alert v-if="editingNAT" type="warning" :show-icon="true" style="margin-bottom: 10px">
@@ -509,7 +420,7 @@ onMounted(() => {
         </div>
         <div class="nat-card-actions">
           <n-button size="tiny" @click="openEditNAT(nat)">编辑 NAT</n-button>
-          <n-button size="tiny" @click="openForward(nat)">添加端口转发</n-button>
+          <n-button size="tiny" @click="router.push('/portforward')">管理端口转发</n-button>
           <n-button size="tiny" tertiary type="error" @click="confirmRemoveNAT(nat)">
             删除 NAT
           </n-button>
@@ -522,24 +433,9 @@ onMounted(() => {
         <span>交换机 <span class="mono-text">{{ nat.switchName || "—" }}</span></span>
       </div>
 
-      <div v-if="nat.staticMappings?.length" class="nat-mappings">
-        <div
-          v-for="mapping in nat.staticMappings"
-          :key="`${mapping.protocol}-${mapping.externalPort}`"
-          class="nat-mapping"
-        >
-          <span class="nat-mapping-label">
-            {{ mapping.protocol }} <span class="mono-text">{{ mapping.externalPort }}</span>
-          </span>
-          <span class="nat-mapping-arrow">→</span>
-          <span class="mono-text">{{ mapping.internalIPAddress }}:{{ mapping.internalPort }}</span>
-          <div class="spacer"></div>
-          <n-button size="tiny" quaternary type="error" @click="removeForward(nat, mapping)">
-            删除
-          </n-button>
-        </div>
+      <div class="form-hint">
+        虚拟机端口转发请在左侧“端口转发”页面管理，规则会跟随虚拟机 IP 自动更新。
       </div>
-      <div v-else class="form-hint">还没有端口转发规则。</div>
     </div>
   </div>
 
@@ -587,59 +483,6 @@ onMounted(() => {
         <n-button size="small" @click="showCreateNAT = false">取消</n-button>
         <n-button size="small" type="primary" :loading="creatingNAT" @click="createNAT">
           {{ editingNAT ? "保存" : "创建" }}
-        </n-button>
-      </n-space>
-    </template>
-  </n-modal>
-
-  <n-modal
-    v-model:show="showForward"
-    preset="card"
-    :title="`添加端口转发${forwardingNAT ? ' · ' + forwardingNAT.name : ''}`"
-    style="width: 520px"
-  >
-    <n-form label-placement="top" size="small">
-      <div class="form-grid">
-        <n-form-item label="协议">
-          <n-tag size="small" :bordered="false" type="info">
-            TCP（Windows portproxy）
-          </n-tag>
-        </n-form-item>
-        <n-form-item label="宿主机外部端口">
-          <n-input-number
-            v-model:value="forwardForm.externalPort"
-            :min="1"
-            :max="65535"
-            style="width: 100%"
-          />
-        </n-form-item>
-        <n-form-item label="虚拟机内部 IP">
-          <n-auto-complete
-            v-model:value="forwardForm.internalIPAddress"
-            :options="vmIPOptions"
-            placeholder="例如 192.168.100.2"
-          />
-        </n-form-item>
-        <n-form-item label="虚拟机内部端口">
-          <n-input-number
-            v-model:value="forwardForm.internalPort"
-            :min="1"
-            :max="65535"
-            style="width: 100%"
-          />
-        </n-form-item>
-      </div>
-      <n-alert type="info" :show-icon="true">
-        外部端口监听在宿主机所有网卡（0.0.0.0）。添加后可在“设置 → 内网穿透”里选择这条转发，
-        把宿主机 {{ forwardingNAT?.externalIP || "局域网 IP" }}:{{ forwardForm.externalPort }}
-        映射到公网。
-      </n-alert>
-    </n-form>
-    <template #footer>
-      <n-space justify="end">
-        <n-button size="small" @click="showForward = false">取消</n-button>
-        <n-button size="small" type="primary" :loading="addingForward" @click="addForward">
-          添加
         </n-button>
       </n-space>
     </template>
@@ -767,28 +610,4 @@ onMounted(() => {
   color: var(--text-3);
 }
 
-.nat-mappings {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.nat-mapping {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-2);
-}
-
-.nat-mapping-label {
-  min-width: 80px;
-}
-
-.nat-mapping-arrow {
-  color: var(--text-3);
-}
 </style>

@@ -39,14 +39,22 @@ type WebConfig struct {
 // TunnelConfig 是内置 frp 客户端（内网穿透）的配置。
 // frp 以 Go 库的形式编译进应用，不需要额外安装 frpc.exe。
 type TunnelConfig struct {
-	Enabled    bool            `json:"enabled"`
-	ServerAddr string          `json:"serverAddr"`
-	ServerPort int             `json:"serverPort"`
-	Token      string          `json:"token"`
-	Protocol   string          `json:"protocol"` // tcp | kcp | quic | websocket | wss
-	ProxyName  string          `json:"proxyName"`
-	RemotePort int             `json:"remotePort"` // 网页控制台在 frps 上的端口，0 表示随机
-	Mappings   []TunnelMapping `json:"mappings,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	ServerAddr string `json:"serverAddr"`
+	ServerPort int    `json:"serverPort"`
+	User       string `json:"user,omitempty"`
+	Token      string `json:"token"`
+	Protocol   string `json:"protocol"` // tcp | kcp | quic | websocket | wss
+	ProxyName  string `json:"proxyName"`
+	RemotePort int    `json:"remotePort"` // 网页控制台在 frps 上的端口，0 表示随机
+	// DisableWebProxy 为 true 时只使用 Mappings 中的代理，不再自动暴露网页控制台。
+	DisableWebProxy bool `json:"disableWebProxy,omitempty"`
+	// TLSEnable 对应 frpc 的 transport.tls.enable；nil 表示使用 frp 默认值（开启）。
+	TLSEnable *bool `json:"tlsEnable,omitempty"`
+	// DisableCustomTLSFirstByte 对应 transport.tls.disableCustomTLSFirstByte；
+	// nil 表示使用 frp 默认值（禁用自定义首字节）。
+	DisableCustomTLSFirstByte *bool           `json:"disableCustomTLSFirstByte,omitempty"`
+	Mappings                  []TunnelMapping `json:"mappings,omitempty"`
 }
 
 // TunnelMapping 是一条额外的 TCP 端口映射，可指向虚拟机内的服务端口。
@@ -57,6 +65,38 @@ type TunnelMapping struct {
 	LocalIP    string `json:"localIP"` // 目标 IP，默认 127.0.0.1
 	LocalPort  int    `json:"localPort"`
 	RemotePort int    `json:"remotePort"` // 0 表示由 frps 随机分配
+}
+
+// TunnelProfileProxy 是独立穿透配置中的单个代理。
+type TunnelProfileProxy struct {
+	Name       string `json:"name"`
+	Type       string `json:"type"` // 当前仅支持 tcp
+	LocalIP    string `json:"localIP"`
+	LocalPort  int    `json:"localPort"`
+	RemotePort int    `json:"remotePort"`
+}
+
+// TunnelProfile 是一条独立的 frpc 客户端配置。
+// 每条配置拥有自己的 frps 地址、user、token、TLS 和代理，
+// 多个 TunnelProfile 可以同时运行，互不影响。
+// Managed 表示这条配置由用户在“自建服务器”里手动创建，
+// 允许暂时没有任何代理，稍后再逐个添加端口。
+type TunnelProfile struct {
+	ID                        string               `json:"id"`
+	Name                      string               `json:"name"`
+	Enabled                   bool                 `json:"enabled"`
+	Managed                   bool                 `json:"managed,omitempty"`
+	APIPort                   int                  `json:"apiPort,omitempty"`
+	AllowPortStart            int                  `json:"allowPortStart,omitempty"`
+	AllowPortEnd              int                  `json:"allowPortEnd,omitempty"`
+	ServerAddr                string               `json:"serverAddr"`
+	ServerPort                int                  `json:"serverPort"`
+	User                      string               `json:"user,omitempty"`
+	Token                     string               `json:"token"`
+	Protocol                  string               `json:"protocol"`
+	TLSEnable                 *bool                `json:"tlsEnable,omitempty"`
+	DisableCustomTLSFirstByte *bool                `json:"disableCustomTLSFirstByte,omitempty"`
+	Proxies                   []TunnelProfileProxy `json:"proxies"`
 }
 
 // APIKey 是供自动化脚本使用的 API Key。
@@ -72,23 +112,24 @@ type APIKey struct {
 
 // Settings 是应用级配置，对应原 TUI 脚本的 $defaults。
 type Settings struct {
-	StorageRoot            string       `json:"storageRoot"`
-	LogDir                 string       `json:"logDir"`
-	DefaultGeneration      int          `json:"defaultGeneration"`
-	DefaultMemoryStartupMB int64        `json:"defaultMemoryStartupMB"`
-	DefaultDynamicMemory   bool         `json:"defaultDynamicMemory"`
-	DefaultMemoryMinimumMB int64        `json:"defaultMemoryMinimumMB"`
-	DefaultMemoryMaximumMB int64        `json:"defaultMemoryMaximumMB"`
-	DefaultCPUCount        int          `json:"defaultCPUCount"`
-	DefaultBandwidthMbps   int          `json:"defaultBandwidthMbps"`
-	AutoRefreshSeconds     int          `json:"autoRefreshSeconds"`
-	Theme                  string       `json:"theme"`         // system | light | dark
-	CloseBehavior          string       `json:"closeBehavior"` // ask | close | tray
-	AutoStart              bool         `json:"autoStart"`
-	Web                    WebConfig    `json:"web"`
-	Tunnel                 TunnelConfig `json:"tunnel"`
-	APIKeys                []APIKey     `json:"apiKeys"`
-	API                    APIConfig    `json:"api,omitempty"` // 旧版字段，仅迁移使用
+	StorageRoot            string          `json:"storageRoot"`
+	LogDir                 string          `json:"logDir"`
+	DefaultGeneration      int             `json:"defaultGeneration"`
+	DefaultMemoryStartupMB int64           `json:"defaultMemoryStartupMB"`
+	DefaultDynamicMemory   bool            `json:"defaultDynamicMemory"`
+	DefaultMemoryMinimumMB int64           `json:"defaultMemoryMinimumMB"`
+	DefaultMemoryMaximumMB int64           `json:"defaultMemoryMaximumMB"`
+	DefaultCPUCount        int             `json:"defaultCPUCount"`
+	DefaultBandwidthMbps   int             `json:"defaultBandwidthMbps"`
+	AutoRefreshSeconds     int             `json:"autoRefreshSeconds"`
+	Theme                  string          `json:"theme"`         // system | light | dark
+	CloseBehavior          string          `json:"closeBehavior"` // ask | close | tray
+	AutoStart              bool            `json:"autoStart"`
+	Web                    WebConfig       `json:"web"`
+	Tunnel                 TunnelConfig    `json:"tunnel"`
+	TunnelProfiles         []TunnelProfile `json:"tunnelProfiles,omitempty"`
+	APIKeys                []APIKey        `json:"apiKeys"`
+	API                    APIConfig       `json:"api,omitempty"` // 旧版字段，仅迁移使用
 }
 
 // Defaults 返回默认配置。网页控制台默认开启，账号 admin，密码随机生成。
@@ -278,6 +319,7 @@ func (s *Store) Get() Settings {
 	for i := range cp.APIKeys {
 		cp.APIKeys[i].HostIDs = append([]string(nil), cp.APIKeys[i].HostIDs...)
 	}
+	cp.TunnelProfiles = cloneTunnelProfiles(s.settings.TunnelProfiles)
 	return cp
 }
 
@@ -296,6 +338,23 @@ func (s *Store) Save(value Settings) (Settings, error) {
 	}
 	if strings.TrimSpace(value.Tunnel.Token) == "" {
 		value.Tunnel.Token = s.settings.Tunnel.Token
+	}
+	if value.TunnelProfiles == nil {
+		value.TunnelProfiles = s.settings.TunnelProfiles
+	} else {
+		// 网页端拿到的配置是脱敏的（Token 为空），保存时按 ID 补回原 Token，
+		// 避免管理端口或修改服务器地址时把密钥清空。
+		for i := range value.TunnelProfiles {
+			if strings.TrimSpace(value.TunnelProfiles[i].Token) != "" {
+				continue
+			}
+			for _, existing := range s.settings.TunnelProfiles {
+				if existing.ID == value.TunnelProfiles[i].ID {
+					value.TunnelProfiles[i].Token = existing.Token
+					break
+				}
+			}
+		}
 	}
 	if value.APIKeys == nil {
 		value.APIKeys = s.settings.APIKeys
@@ -333,6 +392,7 @@ func (s *Store) GetLockedCopy() Settings {
 	for i := range cp.APIKeys {
 		cp.APIKeys[i].HostIDs = append([]string(nil), cp.APIKeys[i].HostIDs...)
 	}
+	cp.TunnelProfiles = cloneTunnelProfiles(s.settings.TunnelProfiles)
 	return cp
 }
 
@@ -428,6 +488,7 @@ func normalize(value Settings) Settings {
 	}
 
 	value.Tunnel.ServerAddr = strings.TrimSpace(value.Tunnel.ServerAddr)
+	value.Tunnel.User = strings.TrimSpace(value.Tunnel.User)
 	value.Tunnel.Token = strings.TrimSpace(value.Tunnel.Token)
 	if value.Tunnel.ServerPort < 1 || value.Tunnel.ServerPort > 65535 {
 		value.Tunnel.ServerPort = 7000
@@ -445,6 +506,84 @@ func normalize(value Settings) Settings {
 	if value.Tunnel.RemotePort < 0 || value.Tunnel.RemotePort > 65535 {
 		value.Tunnel.RemotePort = 0
 	}
+
+	// 旧版本的“默认 frps 连接”现在统一迁移成独立穿透配置：
+	// 网页控制台代理变成一条普通端口，自定义映射逐条转换。
+	// 迁移后旧字段全部清空，界面上只保留可管理的连通配置。
+	if value.Tunnel.Enabled && strings.TrimSpace(value.Tunnel.ServerAddr) != "" {
+		proxies := make([]TunnelProfileProxy, 0, len(value.Tunnel.Mappings)+1)
+		if value.Web.Enabled && !value.Tunnel.DisableWebProxy {
+			name := NormalizeProxyName(value.Tunnel.ProxyName)
+			if name == "" {
+				name = "hvvm-web"
+			}
+			proxies = append(proxies, TunnelProfileProxy{
+				Name:       name,
+				Type:       "tcp",
+				LocalIP:    "127.0.0.1",
+				LocalPort:  value.Web.Port,
+				RemotePort: value.Tunnel.RemotePort,
+			})
+		}
+		for _, mapping := range value.Tunnel.Mappings {
+			if !mapping.Enabled || mapping.LocalPort < 1 || mapping.LocalPort > 65535 {
+				continue
+			}
+			if mapping.RemotePort < 0 || mapping.RemotePort > 65535 {
+				continue
+			}
+			name := NormalizeProxyName(mapping.Name)
+			if name == "" {
+				name = fmt.Sprintf("proxy-%d", len(proxies)+1)
+			}
+			localIP := strings.TrimSpace(mapping.LocalIP)
+			if localIP == "" {
+				localIP = "127.0.0.1"
+			}
+			proxies = append(proxies, TunnelProfileProxy{
+				Name:       name,
+				Type:       "tcp",
+				LocalIP:    localIP,
+				LocalPort:  mapping.LocalPort,
+				RemotePort: mapping.RemotePort,
+			})
+		}
+		if len(proxies) > 0 {
+			exists := false
+			for _, profile := range value.TunnelProfiles {
+				if strings.EqualFold(profile.ServerAddr, value.Tunnel.ServerAddr) &&
+					profile.ServerPort == value.Tunnel.ServerPort &&
+					profile.Token == value.Tunnel.Token {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				value.TunnelProfiles = append(value.TunnelProfiles, TunnelProfile{
+					ID:                        newTunnelProfileID(),
+					Name:                      proxies[0].Name,
+					Enabled:                   true,
+					ServerAddr:                value.Tunnel.ServerAddr,
+					ServerPort:                value.Tunnel.ServerPort,
+					User:                      value.Tunnel.User,
+					Token:                     value.Tunnel.Token,
+					Protocol:                  value.Tunnel.Protocol,
+					TLSEnable:                 value.Tunnel.TLSEnable,
+					DisableCustomTLSFirstByte: value.Tunnel.DisableCustomTLSFirstByte,
+					Proxies:                   proxies,
+				})
+			}
+		}
+		value.Tunnel.Enabled = false
+		value.Tunnel.ServerAddr = ""
+		value.Tunnel.User = ""
+		value.Tunnel.Token = ""
+		value.Tunnel.DisableWebProxy = false
+		value.Tunnel.Mappings = nil
+		value.Tunnel.TLSEnable = nil
+		value.Tunnel.DisableCustomTLSFirstByte = nil
+	}
+
 	mappings := make([]TunnelMapping, 0, len(value.Tunnel.Mappings))
 	seenMappings := map[string]bool{}
 	for _, mapping := range value.Tunnel.Mappings {
@@ -472,6 +611,7 @@ func normalize(value Settings) Settings {
 		mappings = append(mappings, mapping)
 	}
 	value.Tunnel.Mappings = mappings
+	value.TunnelProfiles = normalizeTunnelProfiles(value.TunnelProfiles)
 
 	seen := map[string]bool{}
 	keys := make([]APIKey, 0, len(value.APIKeys))
@@ -523,11 +663,165 @@ func normalizeHostIDs(ids []string) []string {
 	return result
 }
 
+func normalizeTunnelProfiles(profiles []TunnelProfile) []TunnelProfile {
+	result := make([]TunnelProfile, 0, len(profiles))
+	seenIDs := map[string]bool{}
+	for _, profile := range profiles {
+		profile.ID = strings.TrimSpace(profile.ID)
+		if profile.ID == "" || seenIDs[profile.ID] {
+			profile.ID = newTunnelProfileID()
+		}
+		for seenIDs[profile.ID] {
+			profile.ID = newTunnelProfileID()
+		}
+		seenIDs[profile.ID] = true
+
+		profile.ServerAddr = strings.TrimSpace(profile.ServerAddr)
+		if profile.ServerAddr == "" {
+			continue
+		}
+		if profile.ServerPort < 1 || profile.ServerPort > 65535 {
+			profile.ServerPort = 7000
+		}
+		if profile.Managed {
+			if profile.APIPort <= 0 || profile.APIPort > 65535 {
+				if profile.ServerPort < 65535 {
+					profile.APIPort = profile.ServerPort + 1
+				} else {
+					profile.APIPort = 0
+				}
+			}
+			if profile.AllowPortStart < 1 || profile.AllowPortEnd > 65535 || profile.AllowPortStart > profile.AllowPortEnd {
+				profile.AllowPortStart = 0
+				profile.AllowPortEnd = 0
+			}
+		} else {
+			profile.APIPort = 0
+			profile.AllowPortStart = 0
+			profile.AllowPortEnd = 0
+		}
+		profile.User = strings.TrimSpace(profile.User)
+		profile.Token = strings.TrimSpace(profile.Token)
+		profile.Protocol = strings.ToLower(strings.TrimSpace(profile.Protocol))
+		switch profile.Protocol {
+		case "tcp", "kcp", "quic", "websocket", "wss":
+		default:
+			profile.Protocol = "tcp"
+		}
+		profile.Name = strings.TrimSpace(profile.Name)
+		if profile.Name == "" {
+			if len(profile.Proxies) > 0 {
+				profile.Name = strings.TrimSpace(profile.Proxies[0].Name)
+			}
+			if profile.Name == "" {
+				profile.Name = profile.ServerAddr
+			}
+		}
+
+		proxies := make([]TunnelProfileProxy, 0, len(profile.Proxies))
+		seenNames := map[string]bool{}
+		for i, proxy := range profile.Proxies {
+			proxy.Type = strings.ToLower(strings.TrimSpace(proxy.Type))
+			if proxy.Type == "" {
+				proxy.Type = "tcp"
+			}
+			if proxy.Type != "tcp" {
+				continue
+			}
+			proxy.LocalIP = strings.TrimSpace(proxy.LocalIP)
+			if proxy.LocalIP == "" {
+				proxy.LocalIP = "127.0.0.1"
+			}
+			if proxy.LocalPort < 1 || proxy.LocalPort > 65535 {
+				continue
+			}
+			if proxy.RemotePort < 0 || proxy.RemotePort > 65535 {
+				continue
+			}
+			proxy.Name = NormalizeProxyName(proxy.Name)
+			if proxy.Name == "" {
+				proxy.Name = fmt.Sprintf("proxy-%d", i+1)
+			}
+			if seenNames[proxy.Name] {
+				base := proxy.Name
+				for suffix := 2; ; suffix++ {
+					candidate := fmt.Sprintf("%s-%d", base, suffix)
+					if !seenNames[candidate] {
+						proxy.Name = candidate
+						break
+					}
+				}
+			}
+			seenNames[proxy.Name] = true
+			proxies = append(proxies, proxy)
+		}
+		// 自建服务器允许先保存服务器信息、稍后再添加端口；
+		// 第三方粘贴的配置如果没有有效 TCP 代理则直接丢弃。
+		if len(proxies) == 0 && !profile.Managed {
+			continue
+		}
+		profile.Proxies = proxies
+		result = append(result, profile)
+	}
+	return result
+}
+
+// NormalizeProxyName 把代理名限制为 frp 允许的字符集与长度。
+func NormalizeProxyName(value string) string {
+	value = strings.TrimSpace(value)
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	name := strings.Trim(b.String(), "-")
+	if name == "" {
+		return ""
+	}
+	runes := []rune(name)
+	if len(runes) > 64 {
+		name = string(runes[:64])
+	}
+	return name
+}
+
+func newTunnelProfileID() string {
+	buf := make([]byte, 5)
+	_, _ = rand.Read(buf)
+	return "tp-" + hex.EncodeToString(buf)
+}
+
+func cloneTunnelProfiles(input []TunnelProfile) []TunnelProfile {
+	if input == nil {
+		return nil
+	}
+	result := make([]TunnelProfile, len(input))
+	for i, profile := range input {
+		cp := profile
+		cp.Proxies = append([]TunnelProfileProxy(nil), profile.Proxies...)
+		if profile.TLSEnable != nil {
+			value := *profile.TLSEnable
+			cp.TLSEnable = &value
+		}
+		if profile.DisableCustomTLSFirstByte != nil {
+			value := *profile.DisableCustomTLSFirstByte
+			cp.DisableCustomTLSFirstByte = &value
+		}
+		result[i] = cp
+	}
+	return result
+}
+
 // Masked 返回可安全暴露给网页前端的设置副本。
 func Masked(value Settings) Settings {
 	cp := value
 	cp.Web.Password = ""
 	cp.Tunnel.Token = ""
+	cp.TunnelProfiles = nil
 	cp.APIKeys = nil
 	cp.API = APIConfig{}
 	return cp

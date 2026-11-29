@@ -55,6 +55,7 @@ export interface Settings {
     "autoStart": boolean;
     "web": WebConfig;
     "tunnel": TunnelConfig;
+    "tunnelProfiles"?: TunnelProfile[] | null;
     "apiKeys": APIKey[] | null;
 
     /**
@@ -71,6 +72,7 @@ export interface TunnelConfig {
     "enabled": boolean;
     "serverAddr": string;
     "serverPort": number;
+    "user"?: string;
     "token": string;
 
     /**
@@ -83,6 +85,22 @@ export interface TunnelConfig {
      * 网页控制台在 frps 上的端口，0 表示随机
      */
     "remotePort": number;
+
+    /**
+     * DisableWebProxy 为 true 时只使用 Mappings 中的代理，不再自动暴露网页控制台。
+     */
+    "disableWebProxy"?: boolean;
+
+    /**
+     * TLSEnable 对应 frpc 的 transport.tls.enable；nil 表示使用 frp 默认值（开启）。
+     */
+    "tlsEnable"?: boolean | null;
+
+    /**
+     * DisableCustomTLSFirstByte 对应 transport.tls.disableCustomTLSFirstByte；
+     * nil 表示使用 frp 默认值（禁用自定义首字节）。
+     */
+    "disableCustomTLSFirstByte"?: boolean | null;
     "mappings"?: TunnelMapping[] | null;
 }
 
@@ -103,6 +121,46 @@ export interface TunnelMapping {
     /**
      * 0 表示由 frps 随机分配
      */
+    "remotePort": number;
+}
+
+/**
+ * TunnelProfile 是一条独立的 frpc 客户端配置。
+ * 每条配置拥有自己的 frps 地址、user、token、TLS 和代理，
+ * 多个 TunnelProfile 可以同时运行，互不影响。
+ * Managed 表示这条配置由用户在“自建服务器”里手动创建，
+ * 允许暂时没有任何代理，稍后再逐个添加端口。
+ */
+export interface TunnelProfile {
+    "id": string;
+    "name": string;
+    "enabled": boolean;
+    "managed"?: boolean;
+    "apiPort"?: number;
+    "allowPortStart"?: number;
+    "allowPortEnd"?: number;
+    "serverAddr": string;
+    "serverPort": number;
+    "user"?: string;
+    "token": string;
+    "protocol": string;
+    "tlsEnable"?: boolean | null;
+    "disableCustomTLSFirstByte"?: boolean | null;
+    "proxies": TunnelProfileProxy[] | null;
+}
+
+/**
+ * TunnelProfileProxy 是独立穿透配置中的单个代理。
+ */
+export interface TunnelProfileProxy {
+    "name": string;
+
+    /**
+     * 当前仅支持 tcp
+     */
+    "type": string;
+    "localIP": string;
+    "localPort": number;
     "remotePort": number;
 }
 
