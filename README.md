@@ -9,9 +9,18 @@
 > Wails v3 + Go + Vue 3 + Naive UI
 > 仓库：<https://github.com/ImYoyoData/HyperV-VMManager>
 > 更新日志：<https://github.com/ImYoyoData/HyperV-VMManager/blob/main/CHANGELOG.md>
-> 两分钟产品宣传片（浅色主题）：[`promo-video/promo.mp4`](promo-video/promo.mp4)
+> 两分钟产品宣传片（浅色主题）
 
-[![Hyper-V 虚拟机管理助手 · 两分钟宣传片](promo-video/poster.jpg)](promo-video/promo.mp4)
+<video
+  src="https://raw.githubusercontent.com/ImYoyoData/HyperV-VMManager/main/promo-video/promo.mp4"
+  poster="https://raw.githubusercontent.com/ImYoyoData/HyperV-VMManager/main/promo-video/poster.jpg"
+  controls
+  playsinline
+  preload="metadata"
+  width="100%"
+></video>
+
+如果内嵌播放器没有出现，可以直接下载 [`promo-video/promo.mp4`](promo-video/promo.mp4)。
 
 ## 为什么做这个
 
