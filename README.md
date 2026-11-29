@@ -9,6 +9,9 @@
 > Wails v3 + Go + Vue 3 + Naive UI
 > 仓库：<https://github.com/ImYoyoData/HyperV-VMManager>
 > 更新日志：<https://github.com/ImYoyoData/HyperV-VMManager/blob/main/CHANGELOG.md>
+> 两分钟产品宣传片（浅色主题）：[`promo-video/promo.mp4`](promo-video/promo.mp4)
+
+[![Hyper-V 虚拟机管理助手 · 两分钟宣传片](promo-video/poster.jpg)](promo-video/promo.mp4)
 
 ## 为什么做这个
 
@@ -261,7 +264,12 @@ curl -H "Authorization: Bearer <key>" \
 - 后台每 20 秒读取一次虚拟机 IPv4，IP 变化后自动更新 Windows portproxy；
 - 虚拟机未运行或暂时没有 IP 时规则显示“等待虚拟机”，旧映射会自动移除；
 - 端口转发使用 Windows portproxy（仅 TCP），外部端口监听在宿主机所有网卡；
-- 内网穿透添加端口时可以直接选择端口转发规则，自动填入 `127.0.0.1:外部端口`。
+- 内网穿透添加端口时可以直接选择端口转发规则，自动填入 `127.0.0.1:外部端口`；
+- 停用或删除规则会立即清理 portproxy；应用重启后也会移除已停用规则的旧映射；
+- 只把监听在 `0.0.0.0` 的映射视为已生效，外部工具留下的其他监听地址会被自动纠正；
+- 宿主机外部端口不能占用网页服务端端口，避免抢占网页控制台；
+- 多网卡虚拟机可以指定跟随哪块虚拟交换机，避免多个 IPv4 时映射到错误网段；
+- 虚拟机列表暂时读取失败时，固定 IP 规则仍会继续生效。
 
 需要把网页控制台本身暴露到公网时，在任意一条自建/第三方配置里添加一个本地端口为
 网页控制台端口（例如 `127.0.0.1:17890`）的映射即可，不再需要单独的“默认 frps 连接”。
@@ -279,6 +287,7 @@ internal/tunnel/              frpc 客户端封装、粘贴配置解析、自建
 internal/httpapi/             内置网页控制台 / HTTP API / 登录会话 / 滑块验证
 internal/settings/            设置读写与迁移
 tunnelserver/                 独立的内网穿透服务端（frps 封装 + 检测接口）
+promo-video/                  两分钟宣传片工程（HTML/JS 逐帧渲染，含提示词、成片与封面）
 frontend/src/pages/           总览、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
 docs/architecture.md          总体设计与 API
 docs/roadmap.md               端口映射、网页访问、内网穿透设计
@@ -286,7 +295,7 @@ docs/roadmap.md               端口映射、网页访问、内网穿透设计
 
 ## 已知限制
 
-- 当前版本固定管理本机，不提供远程主机切换和远程 VMConnect；网页端也不能启动 VMConnect，需要到桌面端连接控制台。- 网页端不能打开宿主机的文件选择器，镜像/ISO/存储路径需要手动输入绝对路径。
+- 当前版本固定管理本机，不提供远程主机切换和远程 VMConnect；网页端也不能启动 VMConnect，需要到桌面端连接控制台。
 - 克隆使用 `Export-VM` + `Import-VM`，需要足够的临时磁盘空间，耗时会随虚拟硬盘大小增加。
 - 取消运行中的任务会终止 PowerShell 进程，可能留下部分导出/导入文件。
 - 端口映射使用 Windows NAT + portproxy（仅 TCP），可绑定虚拟机并自动跟随 IP；内置 frp 穿透需要可访问的 frps 服务器或自建 `hv-tunnelserver`。

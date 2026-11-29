@@ -60,10 +60,15 @@ const applyPortProxyScript = `
 $rules = @($opts.rules)
 $removePorts = @($opts.removePorts)
 try { Start-Service iphlpsvc -ErrorAction SilentlyContinue } catch { }
+$existing = @(Get-HvPortProxyRules)
 foreach ($port in $removePorts) {
   $port = [int]$port
   if ($port -lt 1 -or $port -gt 65535) { continue }
   & netsh interface portproxy delete v4tov4 "listenaddress=0.0.0.0" "listenport=$port" 2>$null | Out-Null
+  foreach ($entry in $existing) {
+    if ([int]$entry.externalPort -ne $port) { continue }
+    & netsh interface portproxy delete v4tov4 "listenaddress=$($entry.externalIPAddress)" "listenport=$port" 2>$null | Out-Null
+  }
 }
 $applied = 0
 foreach ($rule in $rules) {
@@ -72,6 +77,10 @@ foreach ($rule in $rules) {
   $internalPort = [int]$rule.internalPort
   $internalIP = "$($rule.internalIPAddress)"
   & netsh interface portproxy delete v4tov4 "listenaddress=0.0.0.0" "listenport=$port" 2>$null | Out-Null
+  foreach ($entry in $existing) {
+    if ([int]$entry.externalPort -ne $port) { continue }
+    & netsh interface portproxy delete v4tov4 "listenaddress=$($entry.externalIPAddress)" "listenport=$port" 2>$null | Out-Null
+  }
   $output = & netsh interface portproxy add v4tov4 "listenaddress=0.0.0.0" "listenport=$port" "connectaddress=$internalIP" "connectport=$internalPort" 2>&1
   if ($LASTEXITCODE -ne 0) {
     throw ("端口 {0} 转发失败：{1}" -f $port, (($output | ForEach-Object { "$_" }) -join ' '))

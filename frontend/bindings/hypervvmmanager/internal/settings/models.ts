@@ -55,7 +55,7 @@ export interface Settings {
     "web": WebConfig;
     "tunnel": TunnelConfig;
     "tunnelProfiles"?: TunnelProfile[] | null;
-    "apiKeys": APIKey[] | null;
+    "apiKeys"?: APIKey[] | null;
 
     /**
      * 旧版字段，仅迁移使用

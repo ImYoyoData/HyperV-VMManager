@@ -11,6 +11,7 @@ func TestNormalizeBindsVMRule(t *testing.T) {
 		ID:                " pf-1 ",
 		Name:              " RDP ",
 		VMName:            " vm-win11 ",
+		NetworkName:       " NAT-Internal ",
 		InternalIPAddress: "192.168.100.2",
 		Protocol:          " tcp ",
 		ExternalPort:      13389,
@@ -19,7 +20,7 @@ func TestNormalizeBindsVMRule(t *testing.T) {
 	if rule.Protocol != "TCP" {
 		t.Fatalf("协议应统一为 TCP，实际 %q", rule.Protocol)
 	}
-	if rule.VMName != "vm-win11" || rule.Name != "RDP" || rule.ID != "pf-1" {
+	if rule.VMName != "vm-win11" || rule.NetworkName != "NAT-Internal" || rule.Name != "RDP" || rule.ID != "pf-1" {
 		t.Fatalf("字段未清理: %+v", rule)
 	}
 	if rule.InternalIPAddress != "" {

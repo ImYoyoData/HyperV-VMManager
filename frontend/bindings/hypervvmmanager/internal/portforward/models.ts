@@ -4,12 +4,14 @@
 /**
  * Rule 是一条端口转发规则。
  * VMName 为空时使用 InternalIPAddress（固定目标）；否则目标 IP 跟随虚拟机。
+ * NetworkName 可选：多网卡虚拟机可以指定跟随哪块虚拟交换机上的网卡。
  */
 export interface Rule {
     "id": string;
     "name": string;
     "enabled": boolean;
     "vmName"?: string;
+    "networkName"?: string;
     "internalIPAddress"?: string;
     "protocol": string;
     "externalPort": number;

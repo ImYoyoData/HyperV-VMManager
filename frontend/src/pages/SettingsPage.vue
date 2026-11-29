@@ -92,7 +92,6 @@ function copySettings(value: Settings): Settings {
   return {
     ...value,
     web: { ...value.web },
-    apiKeys: null,
   };
 }
 
@@ -175,7 +174,6 @@ async function save(notify = false) {
       // 穿透配置在独立页面管理，这里原样保留，避免设置页覆盖。
       tunnel: app.settings.tunnel,
       tunnelProfiles: app.settings.tunnelProfiles,
-      apiKeys: null,
     };
     await app.saveSettings(value);
     themes.setMode(form.theme as ThemeMode);

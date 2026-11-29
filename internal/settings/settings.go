@@ -127,7 +127,7 @@ type Settings struct {
 	Web                    WebConfig       `json:"web"`
 	Tunnel                 TunnelConfig    `json:"tunnel"`
 	TunnelProfiles         []TunnelProfile `json:"tunnelProfiles,omitempty"`
-	APIKeys                []APIKey        `json:"apiKeys"`
+	APIKeys                []APIKey        `json:"apiKeys,omitempty"`
 	API                    APIConfig       `json:"api,omitempty"` // 旧版字段，仅迁移使用
 }
 

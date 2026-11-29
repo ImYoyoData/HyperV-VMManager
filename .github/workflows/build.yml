@@ -169,6 +169,7 @@ jobs:
           | `hv-tunnelserver-linux-arm64` | 内网穿透服务端 | Linux ARM64 服务器 |
           | `hv-tunnelserver-windows-amd64.exe` | 内网穿透服务端 | Windows x64 服务器 |
           | `hv-tunnelserver-windows-arm64.exe` | 内网穿透服务端 | Windows ARM64 服务器 |
+          | `promo.mp4` | 产品宣传片 | 两分钟 1080p 浅色主题宣传片 |
 
           ### 桌面主程序
 
@@ -202,6 +203,8 @@ jobs:
           files: |
             artifacts/HyperV-VMManager-*.exe
             artifacts/hv-tunnelserver-*
+            promo-video/promo.mp4
+            promo-video/poster.jpg
           generate_release_notes: false
           fail_on_unmatched_files: true
         env:

@@ -35,6 +35,7 @@ const form = reactive({
   targetType: "vm" as "vm" | "ip",
   name: "",
   vmName: "",
+  networkName: "",
   internalIPAddress: "",
   externalPort: 13389,
   internalPort: 3389,
@@ -45,10 +46,16 @@ const form = reactive({
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 
 function vmIPv4(vm: VM | undefined): string[] {
+  return networkIPv4(vm, "");
+}
+
+function networkIPv4(vm: VM | undefined, networkName: string | undefined): string[] {
   if (!vm) return [];
+  const target = (networkName || "").trim().toLowerCase();
   const seen = new Set<string>();
   const result: string[] = [];
   for (const adapter of vm.networks ?? []) {
+    if (target && (adapter.switchName || "").trim().toLowerCase() !== target) continue;
     for (const raw of adapter.ipAddresses ?? []) {
       const ip = (raw || "").trim();
       if (!ip || ip.includes(":") || ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
@@ -77,11 +84,34 @@ const vmOptions = computed(() =>
 
 const selectedVM = computed(() => findVM(form.vmName));
 
+const networkOptions = computed(() => {
+  const vm = selectedVM.value;
+  const options = [{ label: "自动选择（优先私有 IPv4）", value: "" }];
+  if (!vm) return options;
+  const names = new Set<string>();
+  for (const adapter of vm.networks ?? []) {
+    const name = (adapter.switchName || "").trim();
+    if (!name || names.has(name)) continue;
+    names.add(name);
+    const ips = networkIPv4(vm, name);
+    options.push({
+      label: `${name}${ips.length ? ` · ${ips.join(" / ")}` : "（暂无 IPv4）"}`,
+      value: name,
+    });
+  }
+  return options;
+});
+
+function onVMChange(value: string) {
+  form.vmName = value;
+  form.networkName = "";
+}
+
 function targetAddress(row: PortForwardRule): string {
   const status = statuses.value[row.id];
   if (status?.targetIP) return status.targetIP;
   if (row.vmName) {
-    return vmIPv4(findVM(row.vmName))[0] || "等待虚拟机 IP";
+    return networkIPv4(findVM(row.vmName), row.networkName)[0] || "等待虚拟机 IP";
   }
   return row.internalIPAddress || "—";
 }
@@ -145,7 +175,9 @@ const columns: DataTableColumns<PortForwardRule> = [
         h(
           "div",
           { class: "vm-sub" },
-          row.vmName ? `跟随虚拟机 · ${row.vmName}` : `固定 IP · ${row.internalIPAddress || "—"}`
+          row.vmName
+            ? `跟随虚拟机 · ${row.vmName}${row.networkName ? ` · ${row.networkName}` : ""}`
+            : `固定 IP · ${row.internalIPAddress || "—"}`
         ),
       ]),
   },
@@ -268,6 +300,7 @@ function resetForm() {
   form.targetType = "vm";
   form.name = "";
   form.vmName = vms.value[0]?.name ?? "";
+  form.networkName = "";
   form.internalIPAddress = "";
   form.externalPort = 13389;
   form.internalPort = 3389;
@@ -290,6 +323,7 @@ function openEdit(row: PortForwardRule) {
   form.targetType = row.vmName ? "vm" : "ip";
   form.name = row.name;
   form.vmName = row.vmName || vms.value[0]?.name || "";
+  form.networkName = row.networkName || "";
   form.internalIPAddress = row.internalIPAddress || "";
   form.externalPort = row.externalPort;
   form.internalPort = row.internalPort;
@@ -331,6 +365,7 @@ async function saveRule() {
       name: form.name.trim(),
       enabled: form.enabled,
       vmName: form.targetType === "vm" ? form.vmName : "",
+      networkName: form.targetType === "vm" ? form.networkName : "",
       internalIPAddress: form.targetType === "ip" ? form.internalIPAddress.trim() : "",
       protocol: "TCP",
       externalPort,
@@ -340,7 +375,7 @@ async function saveRule() {
     rules.value = saved ?? rules.value;
     showEditor.value = false;
     message.success(editing.value ? "端口转发已更新" : "端口转发已添加");
-    window.setTimeout(() => void loadStatuses(), 800);
+    await loadStatuses();
   } catch (err) {
     message.error(errorMessage(err));
   } finally {
@@ -355,7 +390,7 @@ async function toggleRule(row: PortForwardRule, enabled: boolean) {
   try {
     const saved = await HyperVService.SavePortForward({ ...row, enabled });
     rules.value = saved ?? rules.value;
-    window.setTimeout(() => void loadStatuses(), 600);
+    await loadStatuses();
   } catch (err) {
     row.enabled = previous;
     message.error(errorMessage(err));
@@ -389,6 +424,7 @@ function confirmRemove(row: PortForwardRule) {
         const saved = await HyperVService.RemovePortForward(row.id);
         rules.value = saved ?? rules.value.filter((item) => item.id !== row.id);
         message.success("端口转发已删除");
+        await loadStatuses();
       } catch (err) {
         message.error(errorMessage(err));
       }
@@ -433,8 +469,8 @@ onUnmounted(() => {
     <div class="forward-tip-title">虚拟机 IP 会自动跟随</div>
     <div class="form-hint">
       选择目标虚拟机后，后台每 20 秒读取一次虚拟机当前 IPv4，IP 变化时自动更新 Windows portproxy。
-      虚拟机未运行或还没获取到 IP 时，规则会显示为“等待虚拟机”，旧映射会自动移除，避免指向错误地址。
-      目前只支持 TCP。
+      多网卡虚拟机可以指定跟随哪块虚拟交换机。虚拟机未运行或还没获取到 IP 时，规则会显示为“等待虚拟机”，
+      旧映射会自动移除，避免指向错误地址。目前只支持 TCP。
     </div>
   </div>
 
@@ -487,11 +523,12 @@ onUnmounted(() => {
       </n-form-item>
       <n-form-item v-if="form.targetType === 'vm'" label="虚拟机">
         <n-select
-          v-model:value="form.vmName"
+          :value="form.vmName"
           :options="vmOptions"
           filterable
           placeholder="选择虚拟机"
           :status="!form.vmName ? 'warning' : undefined"
+          @update:value="onVMChange"
         />
         <div class="form-hint" style="margin-top: 4px">
           <template v-if="selectedVM">
@@ -499,6 +536,12 @@ onUnmounted(() => {
             <template v-if="selectedVM.state !== 'Running'"> · 虚拟机当前 {{ selectedVM.state }}</template>
           </template>
           <template v-else>虚拟机列表读取失败时可以直接使用“固定 IP”。</template>
+        </div>
+      </n-form-item>
+      <n-form-item v-if="form.targetType === 'vm'" label="跟随网卡（多网卡可选）">
+        <n-select v-model:value="form.networkName" :options="networkOptions" />
+        <div class="form-hint" style="margin-top: 4px">
+          留空时自动选择私有 IPv4；多网卡虚拟机可以指定跟随哪块虚拟交换机。
         </div>
       </n-form-item>
       <n-form-item v-else label="目标 IPv4">

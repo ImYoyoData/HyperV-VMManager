@@ -1,0 +1,171 @@
+{
+  "title": "Hyper-V 虚拟机管理助手 · 两分钟宣传片",
+  "version": "v0.7.0",
+  "duration": 119.981,
+  "fps": 30,
+  "resolution": "1920x1080",
+  "narration": {
+    "source": "C:/Users/12948/Desktop/tts-test/mmtts.py",
+    "voice": "Chinese (Mandarin)_Gentle_Senior",
+    "speed": 1.0,
+    "total_narration_seconds": 112.28
+  },
+  "music": {
+    "file": "audio/bgm.mp3",
+    "license": "Mixkit Stock Music Free License (no attribution required)",
+    "source": "https://github.com/Vincentwei1021/video-shotcraft/tree/main/assets/audio/bgm"
+  },
+  "shots": [
+    {
+      "category": "opening",
+      "shot": "brand-ink-open",
+      "scene": "01-opening",
+      "start": 0.0,
+      "duration": 4.682,
+      "prompt": "prompts/opening-brand-ink-open.md",
+      "usage": "十字准星描画 + 字标逐字压印 + 副标打字机；spotlight-hero-card 钨丝聚光锁定 logo 并扫两圈香槟轮廓"
+    },
+    {
+      "category": "typography",
+      "shot": "typewriter-moves",
+      "scene": "02-problem",
+      "start": 4.682,
+      "duration": 12.089,
+      "prompt": "prompts/typography-typewriter-moves.md",
+      "usage": "PowerShell 表格、端口冲突和超时错误逐行打出，最后以打字机大字点出状态失控；镜头持续推近终端"
+    },
+    {
+      "category": "effects",
+      "shot": "scanline-assemble-flyin",
+      "scene": "03-dashboard",
+      "start": 16.771,
+      "duration": 10.475,
+      "prompt": "prompts/effects-scanline-assemble-flyin.md",
+      "usage": "graze-face-tour 大倾角贴面掠过，扫描线驱动侧栏、统计卡、主机信息和虚拟机表格依次装配"
+    },
+    {
+      "category": "interaction",
+      "shot": "type-and-filter",
+      "scene": "04-vm-list",
+      "start": 27.246,
+      "duration": 13.157,
+      "prompt": "prompts/interaction-type-and-filter.md",
+      "usage": "搜索框输入 win11、非匹配行淡出、光标点击电源操作并弹出任务队列；相机两次推近"
+    },
+    {
+      "category": "ui-entrance",
+      "shot": "card-stack",
+      "scene": "05-create-clone",
+      "start": 40.403,
+      "duration": 12.727,
+      "prompt": "prompts/ui-entrance-card-stack.md",
+      "usage": "autolayout-gap-dial 间距拨盘把七张向导卡推开再弹簧回弹，聚光点亮中心“新建虚拟机”卡并扫两圈轮廓"
+    },
+    {
+      "category": "transition",
+      "shot": "card-flip-reveal",
+      "scene": "06-capability-flip",
+      "start": 53.13,
+      "duration": 7.491,
+      "prompt": "prompts/transition-card-flip-reveal.md",
+      "usage": "能力卡 3D 翻面；翻面结束用 print-texture-transitions 的纸墨洇开接下一场"
+    },
+    {
+      "category": "effects",
+      "shot": "glow-flyline-moves",
+      "scene": "07-network",
+      "start": 60.621,
+      "duration": 11.88,
+      "prompt": "prompts/effects-glow-flyline-moves.md",
+      "usage": "宿主与三台虚拟机之间的发光连线和数据包；光斑漂移 + 切换时飞线横掠"
+    },
+    {
+      "category": "data",
+      "shot": "timeline-travel",
+      "scene": "08-tasks",
+      "start": 72.501,
+      "duration": 10.092,
+      "prompt": "prompts/data-timeline-travel.md",
+      "usage": "v0.3 → v0.5 → v0.6 横向时间轴，随后推近任务队列、进度条、失败原因和完整日志"
+    },
+    {
+      "category": "camera",
+      "shot": "cursor-flyover",
+      "scene": "09-server-web",
+      "start": 82.593,
+      "duration": 22.487,
+      "prompt": "prompts/camera-cursor-flyover.md",
+      "usage": "相机连续横移巡览桌面端服务端开关、网页滑块登录、内置 frps 内网穿透三段场景"
+    },
+    {
+      "category": "rhythm",
+      "shot": "quad-split-parallel-scenes",
+      "scene": "10-rhythm",
+      "start": 105.08,
+      "duration": 6.133,
+      "prompt": "prompts/rhythm-quad-split-parallel-scenes.md",
+      "usage": "beat-step-list-theme-cycle：四宫格按拍轮换主题色，同时展示搜索、克隆、端口、穿透"
+    },
+    {
+      "category": "outro",
+      "shot": "ui-strip-away-outro",
+      "scene": "11-outro",
+      "start": 111.213,
+      "duration": 8.768,
+      "prompt": "prompts/outro-ui-strip-away-outro.md",
+      "usage": "四宫格依次向外蒸发，浅色场里字标、slogan、版本信息和 GitHub 地址定版"
+    }
+  ],
+  "camera": {
+    "system": "全片共用一台相机：CAM_KEYS 样条路径控制位移/缩放/旋转，CUTS 表控制每个场景边界的交接方式",
+    "transitions": [
+      "zoom-through",
+      "whip-pan",
+      "push-up/down",
+      "3D perspective slide"
+    ],
+    "inside_scenes": "每个场景另有推近、俯仰、视差和局部镜头（VM 搜索/操作、服务端三段巡览、四宫格推近）"
+  },
+  "theme": {
+    "style": "light",
+    "note": "全片统一浅色主题，开场/终端/产品/结尾共用同一套底色与品牌蓝；片头片尾淡入淡出也到浅色，不再有深浅切换接缝"
+  },
+  "extra_shots": [
+    {
+      "shot": "graze-face-tour",
+      "category": "camera",
+      "time": "00:16",
+      "usage": "总览窗口以 24° 俯仰 + 15° 侧倾贴面滑入，落回正视后扫描线装配"
+    },
+    {
+      "shot": "autolayout-gap-dial",
+      "category": "interaction",
+      "time": "00:44",
+      "usage": "间距读数、刻度尺、测量线与卡片位移同源同帧，推开后弹簧回弹"
+    },
+    {
+      "shot": "print-texture-transitions",
+      "category": "transition",
+      "time": "01:00",
+      "usage": "翻面段结束时纸墨圆孔洇开，露出网络拓扑"
+    },
+    {
+      "shot": "beat-step-list-theme-cycle",
+      "category": "rhythm",
+      "time": "01:45",
+      "usage": "四宫格按 0.5s 一拍轮换描边、底色和标签颜色"
+    },
+    {
+      "shot": "light-play-moves",
+      "category": "effects",
+      "time": "全片",
+      "usage": "柔光斑缓慢漂移，场景切换时三道飞线横掠"
+    },
+    {
+      "shot": "spotlight-hero-card",
+      "category": "opening",
+      "time": "00:00 / 00:48",
+      "usage": "开场聚光锁定 logo；向导中心卡被暖光点亮并扫两圈香槟轮廓"
+    }
+  ]
+}

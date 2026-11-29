@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	appVersion   = "0.6.0"
+	appVersion   = "0.7.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -832,6 +832,11 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 	}
 	if value.Web.Password != "" && len(value.Web.Password) < 6 {
 		return nil, errors.New("网页控制台密码至少 6 位；留空表示保持不变")
+	}
+	for _, rule := range s.forwardStore.List() {
+		if rule.Enabled && rule.ExternalPort == value.Web.Port {
+			return nil, fmt.Errorf("网页控制台端口 %d 已被端口转发规则「%s」占用，请先修改该规则", value.Web.Port, rule.Name)
+		}
 	}
 	previous := s.settings.Get()
 	saved, err := s.settings.Save(value)

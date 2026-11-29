@@ -1,0 +1,83 @@
+{
+  "voice": "Chinese (Mandarin)_Gentle_Senior",
+  "speed": 1.0,
+  "scenes": [
+    {
+      "id": "01-opening",
+      "category": "opening",
+      "shot": "brand-ink-open",
+      "title": "品牌开场",
+      "text": "一台 Windows 主机，如何同时管理几十台虚拟机？"
+    },
+    {
+      "id": "02-problem",
+      "category": "typography",
+      "shot": "typewriter-moves",
+      "title": "手工脚本的困境",
+      "text": "手工写 PowerShell，记 IP、查端口、等克隆；脚本越写越多，状态却越来越难追踪，出了问题只能一台一台翻日志。"
+    },
+    {
+      "id": "03-dashboard",
+      "category": "effects",
+      "shot": "scanline-assemble-flyin",
+      "title": "总览与主机状态",
+      "text": "Hyper-V 虚拟机管理助手，把创建、克隆、启停、监控和日志，全部收进一个界面，本机 Hyper-V 一眼看清。"
+    },
+    {
+      "id": "04-vm-list",
+      "category": "interaction",
+      "shot": "type-and-filter",
+      "title": "虚拟机列表与电源操作",
+      "text": "虚拟机列表支持搜索、状态筛选和一键电源操作；启动、关机、暂停、重启，都进入同一条串行任务队列，不会互相踩踏。"
+    },
+    {
+      "id": "05-create-clone",
+      "category": "ui-entrance",
+      "shot": "card-stack",
+      "title": "新建与克隆向导",
+      "text": "新建和克隆向导会根据宿主机能力，自动隐藏不支持的 TPM、安全启动、嵌套虚拟化和 SR-IOV 选项；资源不足会提前提示。"
+    },
+    {
+      "id": "06-capability-flip",
+      "category": "transition",
+      "shot": "card-flip-reveal",
+      "title": "能力门控与结果",
+      "text": "支持的能力直接展示，不支持的选项就不会出现；少一点无效配置，多一点确定性。"
+    },
+    {
+      "id": "07-network",
+      "category": "effects",
+      "shot": "glow-flyline-moves",
+      "title": "端口转发与 NAT 网络",
+      "text": "端口转发自动跟随虚拟机 IP，NAT 网络一键创建，外部访问不再手写 netsh；虚拟机重启换 IP，规则会自动更新。"
+    },
+    {
+      "id": "08-tasks",
+      "category": "data",
+      "shot": "timeline-travel",
+      "title": "任务队列与日志",
+      "text": "每个任务都有实时进度、当前步骤和完整日志；失败原因一眼可见，历史记录自动保留，排查问题不用再靠猜。"
+    },
+    {
+      "id": "09-server-web",
+      "category": "camera",
+      "shot": "cursor-flyover",
+      "title": "网页服务端与内网穿透",
+      "text": "桌面端一键启动网页服务端，桌面和浏览器共用同一个任务队列；网页登录需要服务端滑块验证，直接抓接口也无法爆破。内置内网穿透服务端，填好地址、端口和密钥，就能随时远程运维。服务端可以单独运行，也可以跟着桌面端一起启动。"
+    },
+    {
+      "id": "10-rhythm",
+      "category": "rhythm",
+      "shot": "quad-split-parallel-scenes",
+      "title": "功能蒙太奇",
+      "text": "搜索、新建、克隆、穿透，四件事可以同时发生。"
+    },
+    {
+      "id": "11-outro",
+      "category": "outro",
+      "shot": "ui-strip-away-outro",
+      "title": "收尾",
+      "text": "Hyper-V 虚拟机管理助手，让云端虚拟机管理更简单。开源、免安装，下载即可使用。"
+    }
+  ]
+}

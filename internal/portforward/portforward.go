@@ -26,11 +26,13 @@ const (
 
 // Rule 是一条端口转发规则。
 // VMName 为空时使用 InternalIPAddress（固定目标）；否则目标 IP 跟随虚拟机。
+// NetworkName 可选：多网卡虚拟机可以指定跟随哪块虚拟交换机上的网卡。
 type Rule struct {
 	ID                string `json:"id"`
 	Name              string `json:"name"`
 	Enabled           bool   `json:"enabled"`
 	VMName            string `json:"vmName,omitempty"`
+	NetworkName       string `json:"networkName,omitempty"`
 	InternalIPAddress string `json:"internalIPAddress,omitempty"`
 	Protocol          string `json:"protocol"`
 	ExternalPort      int    `json:"externalPort"`
@@ -111,6 +113,7 @@ func Normalize(rule Rule) Rule {
 	rule.ID = strings.TrimSpace(rule.ID)
 	rule.Name = strings.TrimSpace(rule.Name)
 	rule.VMName = strings.TrimSpace(rule.VMName)
+	rule.NetworkName = strings.TrimSpace(rule.NetworkName)
 	rule.InternalIPAddress = strings.TrimSpace(rule.InternalIPAddress)
 	rule.Note = strings.TrimSpace(rule.Note)
 	rule.Protocol = strings.ToUpper(strings.TrimSpace(rule.Protocol))
@@ -119,6 +122,8 @@ func Normalize(rule Rule) Rule {
 	}
 	if rule.VMName != "" {
 		rule.InternalIPAddress = ""
+	} else {
+		rule.NetworkName = ""
 	}
 	return rule
 }
