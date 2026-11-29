@@ -30,7 +30,7 @@ import (
 
 const displayName = "HyperV 内网穿透服务端"
 
-var version = "0.1.0"
+var version = "0.6.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -42,7 +42,13 @@ func main() {
 	portsFlag := flag.String("allow-ports", "", "允许分配的远程端口范围，例如 20000-30000")
 	initFlag := flag.Bool("init", false, "只生成配置文件并退出")
 	printFlag := flag.Bool("print-config", false, "打印当前生效配置并退出")
+	versionFlag := flag.Bool("version", false, "打印版本并退出")
 	flag.Parse()
+
+	if *versionFlag {
+		fmt.Printf("%s v%s\n", displayName, version)
+		return
+	}
 
 	configPath := strings.TrimSpace(*configFlag)
 	if configPath == "" {

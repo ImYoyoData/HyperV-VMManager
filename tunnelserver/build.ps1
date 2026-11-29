@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    $version = if ($env:VERSION) { $env:VERSION } else { "0.1.0" }
+    $version = if ($env:VERSION) { $env:VERSION } else { "0.6.0" }
     $out = Join-Path $root "dist\tunnelserver"
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 

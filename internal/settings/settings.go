@@ -101,13 +101,12 @@ type TunnelProfile struct {
 
 // APIKey 是供自动化脚本使用的 API Key。
 type APIKey struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Token      string   `json:"token"`
-	Permission string   `json:"permission"` // read | write | admin
-	HostIDs    []string `json:"hostIDs,omitempty"`
-	CreatedAt  string   `json:"createdAt,omitempty"`
-	LastUsedAt string   `json:"lastUsedAt,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Token      string `json:"token"`
+	Permission string `json:"permission"` // read | write | admin
+	CreatedAt  string `json:"createdAt,omitempty"`
+	LastUsedAt string `json:"lastUsedAt,omitempty"`
 }
 
 // Settings 是应用级配置，对应原 TUI 脚本的 $defaults。
@@ -316,9 +315,6 @@ func (s *Store) Get() Settings {
 	defer s.mu.RUnlock()
 	cp := s.settings
 	cp.APIKeys = append([]APIKey(nil), s.settings.APIKeys...)
-	for i := range cp.APIKeys {
-		cp.APIKeys[i].HostIDs = append([]string(nil), cp.APIKeys[i].HostIDs...)
-	}
 	cp.TunnelProfiles = cloneTunnelProfiles(s.settings.TunnelProfiles)
 	return cp
 }
@@ -389,9 +385,6 @@ func (s *Store) Update(mutate func(*Settings)) (Settings, error) {
 func (s *Store) GetLockedCopy() Settings {
 	cp := s.settings
 	cp.APIKeys = append([]APIKey(nil), s.settings.APIKeys...)
-	for i := range cp.APIKeys {
-		cp.APIKeys[i].HostIDs = append([]string(nil), cp.APIKeys[i].HostIDs...)
-	}
 	cp.TunnelProfiles = cloneTunnelProfiles(s.settings.TunnelProfiles)
 	return cp
 }
@@ -412,9 +405,6 @@ func (s *Store) TasksPath() string {
 	}
 	return filepath.Join(dir, "tasks.json")
 }
-
-// HostsPath 返回主机连接配置文件路径。
-func (s *Store) HostsPath() string { return filepath.Join(s.dataDir, "hosts.json") }
 
 func (s *Store) persist() error {
 	s.mu.Lock()
@@ -642,25 +632,10 @@ func normalize(value Settings) Settings {
 		if key.CreatedAt == "" {
 			key.CreatedAt = time.Now().Format(time.RFC3339)
 		}
-		key.HostIDs = normalizeHostIDs(key.HostIDs)
 		keys = append(keys, key)
 	}
 	value.APIKeys = keys
 	return value
-}
-
-func normalizeHostIDs(ids []string) []string {
-	seen := map[string]bool{}
-	result := make([]string, 0, len(ids))
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		result = append(result, id)
-	}
-	return result
 }
 
 func normalizeTunnelProfiles(profiles []TunnelProfile) []TunnelProfile {
@@ -821,7 +796,12 @@ func Masked(value Settings) Settings {
 	cp := value
 	cp.Web.Password = ""
 	cp.Tunnel.Token = ""
-	cp.TunnelProfiles = nil
+	// 网页端需要看到穿透配置列表，但 Token 必须隐藏；
+	// 保存时 Save 会按配置 ID 补回原来的 Token。
+	cp.TunnelProfiles = cloneTunnelProfiles(value.TunnelProfiles)
+	for i := range cp.TunnelProfiles {
+		cp.TunnelProfiles[i].Token = ""
+	}
 	cp.APIKeys = nil
 	cp.API = APIConfig{}
 	return cp

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useDialog, useMessage } from "naive-ui";
+import { Browser } from "@wailsio/runtime";
 import {
   AddCircleOutline,
   CopyOutline,
@@ -10,19 +11,17 @@ import {
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import ServerPathPicker from "../components/ServerPathPicker.vue";
+import { HyperVService, errorMessage, isBrowserMode, isWebMode } from "../api";
 import type {
   APIKey,
   APIKeyRequest,
-  HostItem,
   Settings,
 } from "../api";
 import { useAppStore } from "../stores/app";
-import { useHostsStore } from "../stores/hosts";
 import { useThemeStore, type ThemeMode } from "../stores/theme";
 
 const app = useAppStore();
-const hosts = useHostsStore();
 const themes = useThemeStore();
 const message = useMessage();
 const dialog = useDialog();
@@ -42,8 +41,6 @@ const editingKey = ref<APIKey | null>(null);
 const keyForm = reactive({
   name: "",
   permission: "read",
-  scope: "all" as "all" | "selected",
-  hostIDs: [] as string[],
 });
 
 const permissionOptions = [
@@ -51,13 +48,6 @@ const permissionOptions = [
   { label: "读写（含创建、克隆、编辑、删除、电源）", value: "write" },
   { label: "管理员（含主机与设置管理）", value: "admin" },
 ];
-
-const hostOptions = computed(() =>
-  hosts.items.map((item: HostItem) => ({
-    label: item.isLocal ? `${item.name}（本机）` : `${item.name}（${item.address}）`,
-    value: item.id,
-  }))
-);
 
 const form = reactive({
   storageRoot: "",
@@ -84,6 +74,19 @@ const form = reactive({
 
 const latestVersion = ref("");
 const checkingUpdate = ref(false);
+
+// 网页端没有系统文件对话框，用内置的目录浏览弹窗选择宿主机路径。
+const showPicker = ref(false);
+const pickerTarget = ref<"storageRoot" | "logDir">("storageRoot");
+
+function onPickerSelect(value: string) {
+  if (pickerTarget.value === "storageRoot") {
+    form.storageRoot = value;
+  } else {
+    form.logDir = value;
+  }
+  void save(false);
+}
 
 function copySettings(value: Settings): Settings {
   return {
@@ -190,6 +193,11 @@ async function save(notify = false) {
 }
 
 async function browseStorageRoot() {
+  if (isWebMode) {
+    pickerTarget.value = "storageRoot";
+    showPicker.value = true;
+    return;
+  }
   try {
     const directory = await HyperVService.PickDirectoryIn(
       "选择默认虚拟机存储目录",
@@ -202,6 +210,11 @@ async function browseStorageRoot() {
 }
 
 async function browseLogDir() {
+  if (isWebMode) {
+    pickerTarget.value = "logDir";
+    showPicker.value = true;
+    return;
+  }
   try {
     const directory = await HyperVService.PickDirectoryIn(
       "选择日志与任务历史目录",
@@ -219,6 +232,39 @@ async function openLogDir() {
   } catch (err) {
     message.error(errorMessage(err));
   }
+}
+
+const webRunning = computed(() => app.api?.running === true);
+
+function webAddress(): string {
+  const address = app.api?.address || `${form.web.listenAddress}:${form.web.port}`;
+  return address.replace("0.0.0.0", "127.0.0.1").replace("[::]", "127.0.0.1");
+}
+
+async function openWebConsole() {
+  const url = `http://${webAddress()}`;
+  try {
+    await Browser.OpenURL(url);
+  } catch {
+    window.open(url, "_blank");
+  }
+}
+
+async function toggleServer() {
+  if (!app.settings) return;
+  const enabled = !webRunning.value;
+  form.web.enabled = enabled;
+  try {
+    await app.setWebServerEnabled(enabled);
+    message.success(enabled ? "网页服务端已启动" : "网页服务端已停止");
+  } catch (err) {
+    form.web.enabled = webRunning.value;
+    message.error(errorMessage(err));
+  }
+}
+
+async function copyWebAddress() {
+  await copyText(`http://${webAddress()}`, "服务端地址");
 }
 
 async function copyText(value: string, label = "内容") {
@@ -244,7 +290,6 @@ function changeTheme(mode: ThemeMode) {
 }
 
 async function loadKeys() {
-  if (isWebMode) return;
   loadingKeys.value = true;
   try {
     keys.value = (await HyperVService.ListAPIKeys()) ?? [];
@@ -259,8 +304,6 @@ function openCreateKey() {
   editingKey.value = null;
   keyForm.name = "";
   keyForm.permission = "read";
-  keyForm.scope = "all";
-  keyForm.hostIDs = [];
   showKeyModal.value = true;
 }
 
@@ -268,8 +311,6 @@ function openEditKey(key: APIKey) {
   editingKey.value = key;
   keyForm.name = key.name;
   keyForm.permission = key.permission;
-  keyForm.scope = key.hostIDs && key.hostIDs.length > 0 ? "selected" : "all";
-  keyForm.hostIDs = [...(key.hostIDs ?? [])];
   showKeyModal.value = true;
 }
 
@@ -278,17 +319,12 @@ async function saveKey() {
     message.warning("请输入 Key 名称");
     return;
   }
-  if (keyForm.scope === "selected" && keyForm.hostIDs.length === 0) {
-    message.warning("请选择允许管理的计算机");
-    return;
-  }
   savingKey.value = true;
   try {
     const request: APIKeyRequest = {
       id: editingKey.value?.id,
       name: keyForm.name.trim(),
       permission: keyForm.permission,
-      hostIDs: keyForm.scope === "all" ? [] : keyForm.hostIDs,
     };
     if (editingKey.value) {
       await HyperVService.UpdateAPIKey(request);
@@ -360,13 +396,6 @@ function maskedToken(token: string): string {
   return `${token.slice(0, 4)}••••••••${token.slice(-4)}`;
 }
 
-function keyScopeLabel(key: APIKey): string {
-  if (!key.hostIDs || key.hostIDs.length === 0) return "全部计算机";
-  return key.hostIDs
-    .map((id) => hosts.items.find((item) => item.id === id)?.name ?? id)
-    .join("、");
-}
-
 function permissionLabel(permission: string): string {
   switch (permission) {
     case "admin":
@@ -420,7 +449,6 @@ function openRepository() {
 }
 
 onMounted(() => {
-  void hosts.fetch();
   void loadKeys();
 });
 </script>
@@ -457,7 +485,7 @@ onMounted(() => {
               placeholder="例如 D:\VMs"
               @blur="save(true)"
             />
-            <n-button size="small" :disabled="isWebMode" @click="browseStorageRoot">
+            <n-button size="small" @click="browseStorageRoot">
               <template #icon>
                 <n-icon :component="FolderOutline" />
               </template>
@@ -473,17 +501,17 @@ onMounted(() => {
               placeholder="例如 D:\HyperV-VMManager\logs"
               @blur="save(true)"
             />
-            <n-button size="small" :disabled="isWebMode" @click="browseLogDir">
+            <n-button size="small" @click="browseLogDir">
               <template #icon>
                 <n-icon :component="FolderOutline" />
               </template>
               浏览
             </n-button>
-            <n-button size="small" :disabled="isWebMode" @click="openLogDir">打开</n-button>
+            <n-button v-if="!isBrowserMode" size="small" @click="openLogDir">打开</n-button>
           </div>
         </n-form-item>
         <div class="form-hint" style="margin: -4px 0 10px">
-          应用配置与主机列表保存在系统用户目录（%AppData%\HyperV-VMManager）。
+          应用配置保存在系统用户目录（%AppData%\HyperV-VMManager）。
           日志和任务历史默认优先写入 D/E/F 等非系统盘；只有 C 盘时自动放回 AppData。
         </div>
 
@@ -539,9 +567,9 @@ onMounted(() => {
             <n-radio-button value="dark">暗色</n-radio-button>
           </n-radio-group>
         </n-form-item>
-        <n-form-item>
-          <template #label>
-            关闭窗口时
+          <n-form-item v-if="!isBrowserMode">
+            <template #label>
+              关闭窗口时
             <HelpTip>
               <p><strong>每次询问</strong>：第一次关闭时弹窗选择，选择后会记住。</p>
               <p><strong>最小化到托盘</strong>：关闭按钮只隐藏窗口，应用继续在托盘运行。</p>
@@ -557,7 +585,7 @@ onMounted(() => {
             ]"
           />
         </n-form-item>
-        <n-form-item>
+        <n-form-item v-if="!isBrowserMode">
           <template #label>
             开机自启动
             <HelpTip>
@@ -572,24 +600,38 @@ onMounted(() => {
     </div>
   </div>
 
-  <div class="panel">
+  <div v-if="!isBrowserMode" class="panel">
     <div class="panel-header">
       <div>
-        <div class="card-title">网页控制台</div>
-        <div class="card-subtitle">浏览器访问地址与登录账号，默认开启，仅监听本机</div>
+        <div class="card-title">网页服务端</div>
+        <div class="card-subtitle">
+          桌面端与网页端共用同一个任务队列和配置，可以同时打开使用
+        </div>
       </div>
       <div class="spacer"></div>
       <n-tag
         size="small"
-        :type="app.api?.running ? 'success' : app.api?.enabled ? 'warning' : 'default'"
+        :type="webRunning ? 'success' : app.api?.enabled ? 'warning' : 'default'"
         :bordered="false"
       >
-        {{ app.api?.running ? "运行中" : app.api?.enabled ? "未运行" : "已关闭" }}
+        {{ webRunning ? "运行中" : app.api?.enabled ? "未运行" : "已停止" }}
       </n-tag>
+      <n-button size="small" :loading="saving" @click="toggleServer">
+        {{ webRunning ? "停止服务端" : "启动服务端" }}
+      </n-button>
+      <n-button
+        size="small"
+        type="primary"
+        ghost
+        :disabled="!webRunning"
+        @click="openWebConsole"
+      >
+        在浏览器打开
+      </n-button>
     </div>
     <n-form label-placement="top" size="small">
         <div class="form-grid">
-          <n-form-item label="启用网页控制台">
+          <n-form-item label="启用网页服务端">
             <n-switch v-model:value="form.web.enabled" />
           </n-form-item>
           <n-form-item label="监听地址">
@@ -611,7 +653,7 @@ onMounted(() => {
               placeholder="留空表示保持当前密码不变"
               @blur="save(true)"
             />
-            <n-button size="small" @click="copyText(form.web.password, '网页控制台密码')">
+            <n-button size="small" @click="copyText(form.web.password, '网页服务端密码')">
               复制
             </n-button>
             <n-button size="small" @click="regenerateWebPassword">随机生成</n-button>
@@ -619,14 +661,16 @@ onMounted(() => {
         </n-form-item>
 
         <n-alert type="info" :show-icon="true">
-          默认只监听 127.0.0.1。若改为 0.0.0.0 暴露到局域网，请务必使用强密码；公网访问请配合
-          HTTPS、反向代理或内网穿透，不要直接暴露明文端口。
+          服务端启动后，浏览器和桌面端操作的是同一台 Hyper-V、同一个任务队列。
+          桌面端关闭服务端后网页会立即断开；网页端修改设置也会同步到桌面端。
+          默认只监听 127.0.0.1，改为 0.0.0.0 暴露到局域网时请务必使用强密码。
         </n-alert>
         <div v-if="app.api?.error" class="form-hint" style="color: var(--danger)">
           {{ app.api.error }}
         </div>
-        <div v-if="app.api?.running" class="form-hint">
-          地址：<span class="mono-text">http://{{ form.web.listenAddress }}:{{ form.web.port }}</span>
+        <div v-if="webRunning" class="form-hint" style="display: flex; align-items: center; gap: 8px">
+          <span>地址：<span class="mono-text">http://{{ webAddress() }}</span></span>
+          <n-button size="tiny" quaternary @click="copyWebAddress">复制地址</n-button>
         </div>
     </n-form>
   </div>
@@ -636,17 +680,17 @@ onMounted(() => {
       <div>
         <div class="card-title">API 访问</div>
         <div class="card-subtitle">
-          供自动化脚本使用。每个 Key 可以单独设置权限和允许管理的计算机。
+          供自动化脚本使用。每个 Key 可以单独设置只读、读写或管理员权限。
         </div>
       </div>
       <div class="spacer"></div>
-      <n-button v-if="!isWebMode" size="small" @click="loadKeys" :loading="loadingKeys">
+      <n-button size="small" @click="loadKeys" :loading="loadingKeys">
         <template #icon>
           <n-icon :component="RefreshOutline" />
         </template>
         刷新
       </n-button>
-      <n-button v-if="!isWebMode" size="small" type="primary" @click="openCreateKey">
+      <n-button size="small" type="primary" @click="openCreateKey">
         <template #icon>
           <n-icon :component="AddCircleOutline" />
         </template>
@@ -654,11 +698,7 @@ onMounted(() => {
       </n-button>
     </div>
 
-    <n-alert v-if="isWebMode" type="info" :show-icon="true">
-      网页控制台不展示 API Key。请回到桌面端“设置 → API 访问”中创建和管理 Key。
-    </n-alert>
-
-    <div v-else class="key-list">
+    <div class="key-list">
       <div v-if="keys.length === 0 && !loadingKeys" class="empty-hint">
         还没有 API Key。
       </div>
@@ -669,7 +709,6 @@ onMounted(() => {
             <n-tag size="tiny" :type="permissionType(key.permission)" :bordered="false">
               {{ permissionLabel(key.permission) }}
             </n-tag>
-            <span class="cell-muted">范围：{{ keyScopeLabel(key) }}</span>
             <span class="cell-muted" v-if="key.createdAt">创建：{{ key.createdAt }}</span>
           </div>
         </div>
@@ -699,8 +738,7 @@ onMounted(() => {
     </div>
 
     <div class="form-hint" style="margin-top: 10px">
-      权限：只读 = GET 查询；读写 = 还可创建/克隆/编辑/删除/电源；管理员 = 还可管理计算机和设置。
-      未指定计算机范围的 Key 可以访问全部计算机。
+      权限：只读 = GET 查询；读写 = 还可创建/克隆/编辑/删除/电源；管理员 = 还可修改设置和 API Key。
     </div>
   </div>
 
@@ -717,7 +755,7 @@ onMounted(() => {
         <div class="about-title">Hyper-V VM Assistant</div>
         <div class="about-desc">
           为云电脑、AI Agent 云端运行场景打造的 Hyper-V 可视化管理工具。
-          支持本机与远程 Hyper-V、虚拟机创建/克隆/编辑/删除、任务队列、网页控制台与自动化 API。
+          固定管理当前这台电脑上的 Hyper-V，支持虚拟机创建/克隆/编辑/删除、任务队列、网页控制台与自动化 API。
         </div>
         <div class="about-meta">
           <span>版本：v{{ app.appVersion || "0.1.1" }}</span>
@@ -747,28 +785,6 @@ onMounted(() => {
       <n-form-item label="权限">
         <n-select v-model:value="keyForm.permission" :options="permissionOptions" />
       </n-form-item>
-      <n-form-item>
-        <template #label>
-          允许管理的计算机
-          <HelpTip>
-            <p><strong>全部计算机</strong>：Key 可以访问任何已连接的主机。</p>
-            <p><strong>指定计算机</strong>：只能查询/操作选中的主机；创建/克隆时也必须指定该主机。</p>
-          </HelpTip>
-        </template>
-        <n-radio-group v-model:value="keyForm.scope">
-          <n-radio-button value="all">全部计算机</n-radio-button>
-          <n-radio-button value="selected">指定计算机</n-radio-button>
-        </n-radio-group>
-      </n-form-item>
-      <n-form-item v-if="keyForm.scope === 'selected'" label="选择计算机">
-        <n-select
-          v-model:value="keyForm.hostIDs"
-          :options="hostOptions"
-          multiple
-          filterable
-          placeholder="选择允许管理的计算机"
-        />
-      </n-form-item>
       <n-alert type="warning" :show-icon="true">
         Token 只在创建或重新生成时完整显示一次，请立即复制保存。列表中的 Token 默认为掩码显示。
       </n-alert>
@@ -782,6 +798,16 @@ onMounted(() => {
       </n-space>
     </template>
   </n-modal>
+
+  <ServerPathPicker
+    v-model:show="showPicker"
+    :title="pickerTarget === 'storageRoot' ? '选择默认虚拟机存储目录' : '选择日志与任务历史目录'"
+    mode="directory"
+    :initial-path="pickerTarget === 'storageRoot'
+      ? (form.storageRoot || 'C:\\\\')
+      : (form.logDir || 'C:\\\\')"
+    @select="onPickerSelect"
+  />
 
 </template>
 

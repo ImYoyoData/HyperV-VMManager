@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"embed"
+	"flag"
+	"fmt"
 	"io/fs"
 	"log"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"hypervvmmanager/internal/hosts"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/service"
 	"hypervvmmanager/internal/settings"
@@ -29,7 +34,59 @@ func init() {
 	application.RegisterEvent[tasks.Task]("task:finished")
 }
 
+// runHeadless 以纯 HTTP 服务器方式运行：不创建窗口、不依赖 Wails 运行时，
+// 浏览器访问设置里的网页控制台地址即可使用全部功能。
+func runHeadless() {
+	store, err := settings.NewStore()
+	if err != nil {
+		log.Fatalf("无法加载设置: %v", err)
+	}
+	queue, err := tasks.NewQueue(store.TasksPath())
+	if err != nil {
+		log.Fatalf("无法加载任务历史: %v", err)
+	}
+	svc := service.New(queue, store)
+	dist, err := fs.Sub(assets, "frontend/dist")
+	if err != nil {
+		log.Fatalf("无法加载前端资源: %v", err)
+	}
+	api := httpapi.New(svc, dist)
+	svc.AttachAPI(api)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	svc.StartHeadless(ctx)
+	status := api.Status()
+	if !status.Running {
+		log.Fatalf("网页控制台启动失败: %s", status.Error)
+	}
+	cfg := store.Get()
+	fmt.Println()
+	fmt.Println("============================================================")
+	fmt.Println(" Hyper-V 虚拟机管理助手 · 服务器模式")
+	fmt.Println("------------------------------------------------------------")
+	fmt.Printf(" 网页控制台: http://%s\n", status.Address)
+	fmt.Printf(" 登录用户名: %s\n", cfg.Web.Username)
+	fmt.Printf(" 登录密码:   %s\n", cfg.Web.Password)
+	fmt.Printf(" 数据目录:   %s\n", store.DataDir())
+	fmt.Println("------------------------------------------------------------")
+	fmt.Println(" 按 Ctrl+C 停止服务。")
+	fmt.Println("============================================================")
+	fmt.Println()
+
+	<-ctx.Done()
+	_ = svc.ServiceShutdown()
+}
+
 func main() {
+	headless := flag.Bool("headless", false, "只启动网页控制台 / HTTP API，不创建窗口")
+	flag.Parse()
+	if *headless || builtAsServer {
+		runHeadless()
+		return
+	}
+
 	store, err := settings.NewStore()
 	if err != nil {
 		log.Fatalf("无法加载设置: %v", err)
@@ -40,12 +97,7 @@ func main() {
 		log.Fatalf("无法加载任务历史: %v", err)
 	}
 
-	hostStore, err := hosts.NewStore(store.HostsPath())
-	if err != nil {
-		log.Fatalf("无法加载主机配置: %v", err)
-	}
-
-	svc := service.New(queue, store, hostStore)
+	svc := service.New(queue, store)
 
 	dist, err := fs.Sub(assets, "frontend/dist")
 	if err != nil {

@@ -20,17 +20,14 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import ConnectHelpModal from "../components/ConnectHelpModal.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type {
   EditRequest,
-  HostItem,
   PortForwardRule,
   VM,
   VirtualSwitch,
 } from "../api";
 import { useAppStore } from "../stores/app";
-import { useHostsStore } from "../stores/hosts";
 import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
 import {
@@ -38,6 +35,19 @@ import {
   formatMB,
   primaryIPv4,
 } from "../utils/format";
+import {
+  secureBootTemplates,
+  supportsEncryptTraffic,
+  supportsHwThreads,
+  supportsIpsec,
+  supportsNestedVirtualization,
+  supportsProcessorMigration,
+  supportsSecureBoot,
+  supportsSriov,
+  supportsTpm,
+  supportsVbs,
+  supportsVmq,
+} from "../utils/capabilities";
 
 const router = useRouter();
 const message = useMessage();
@@ -46,388 +56,26 @@ const dialog = useDialog();
 const app = useAppStore();
 const vmStore = useVMStore();
 const taskStore = useTaskStore();
-const hosts = useHostsStore();
 
 const search = ref("");
 const stateFilter = ref<string | null>(null);
 const autoRefresh = ref(true);
 const switches = ref<VirtualSwitch[]>([]);
 const portForwards = ref<PortForwardRule[]>([]);
+const caps = computed(() => app.capabilities);
+const nestedSupported = computed(() => supportsNestedVirtualization(caps.value, app.hostInfo));
 
-const hostSelectValue = ref("");
-const showHostConnect = ref(false);
-const hostConnectTarget = ref<HostItem | null>(null);
-const hostPassword = ref("");
-const hostRemember = ref(true);
-const hostConnecting = ref(false);
-const hostConnectError = ref("");
-const showHostHelp = ref(false);
-const hostSwitching = ref(false);
-
-const hostOptions = computed(() =>
-  hosts.items.map((item) => ({
-    label: `${item.name}${item.isLocal ? "（本机）" : "（" + item.address + "）"}${
-      item.connected || item.isLocal ? "" : " · 未连接"
-    }`,
-    value: item.id,
-  }))
-);
-
-const activeIsRemote = computed(() => !!app.activeHost && !app.activeHost.isLocal);
-
-watch(
-  () => app.activeHost?.id,
-  (id) => {
-    if (id) hostSelectValue.value = id;
-  },
-  { immediate: true }
-);
-
-async function afterHostSwitch() {
-  // 不同主机的虚拟机可能同名，先清空旧主机的列表与详情缓存。
-  vmStore.clear();
-  // 主机信息、交换机、NAT 与虚拟机列表互不依赖，并行加载可以明显缩短切换等待。
-  await Promise.all([
-    app.init(),
-    fetchSwitches(),
-    loadPortForwards(),
-    // 页面已有整页切换遮罩，这里用静默刷新避免表格再叠一层 loading。
-    vmStore.fetch({ silent: true, force: true }),
-  ]);
-  void taskStore.fetch();
-}
-
-async function withHostSwitching<T>(action: () => Promise<T>): Promise<T> {
-  hostSwitching.value = true;
-  try {
-    return await action();
-  } finally {
-    hostSwitching.value = false;
-  }
-}
-
-async function onHostChange(id: string) {
-  const host = hosts.items.find((item) => item.id === id);
-  if (!host || host.active) return;
-  hostConnectError.value = "";
-  if (host.isLocal) {
-    try {
-      await withHostSwitching(async () => {
-        await hosts.connect(host.id, "");
-        await afterHostSwitch();
-      });
-    } catch (err) {
-      message.error(errorMessage(err));
-      hostSelectValue.value = app.activeHost?.id ?? "";
-    }
-    return;
-  }
-  if (host.connected) {
-    try {
-      await withHostSwitching(async () => {
-        await hosts.setActive(host.id);
-        await afterHostSwitch();
-      });
-    } catch (err) {
-      message.error(errorMessage(err));
-      hostSelectValue.value = app.activeHost?.id ?? "";
-    }
-    return;
-  }
-  if (host.passwordSaved) {
-    hostConnecting.value = true;
-    try {
-      await withHostSwitching(async () => {
-        await hosts.connect(host.id, "", true);
-        await afterHostSwitch();
-      });
-    } catch (err) {
-      // 保存的凭据可能已经失效，打开密码框让用户重新输入。
-      hostConnectTarget.value = host;
-      hostPassword.value = "";
-      hostRemember.value = true;
-      hostConnectError.value = errorMessage(err);
-      showHostConnect.value = true;
-      hostSelectValue.value = app.activeHost?.id ?? "";
-    } finally {
-      hostConnecting.value = false;
-    }
-    return;
-  }
-  hostConnectTarget.value = host;
-  hostPassword.value = "";
-  hostRemember.value = true;
-  showHostConnect.value = true;
-}
-
-function cancelHostConnect() {
-  showHostConnect.value = false;
-  hostSelectValue.value = app.activeHost?.id ?? "";
-}
-
-async function doHostConnect() {
-  const host = hostConnectTarget.value;
-  if (!host) return;
-  if (host.username && !hostPassword.value) {
-    message.warning("请输入远程计算机密码");
-    return;
-  }
-  hostConnecting.value = true;
-  hostConnectError.value = "";
-  try {
-    await withHostSwitching(async () => {
-      await hosts.connect(host.id, hostPassword.value, hostRemember.value);
-      showHostConnect.value = false;
-      await afterHostSwitch();
-    });
-  } catch (err) {
-    hostConnectError.value = errorMessage(err);
-    showHostHelp.value = true;
-    hostSelectValue.value = app.activeHost?.id ?? "";
-  } finally {
-    hostConnecting.value = false;
-  }
-}
-
-// ---------- VMConnect 凭据 ----------
-
-const showConsole = ref(false);
-const consoleTarget = ref<VM | null>(null);
-const consoleUser = ref("");
-const consolePassword = ref("");
-const consoleSaveCred = ref(true);
-const consoleLoading = ref(false);
-const consoleUsersRefreshing = ref(false);
-const settingPassword = ref(false);
-
-const consoleUsers = computed(() =>
-  (app.hostInfo?.localUsers ?? []).filter((user) => user.enabled)
-);
-
-const consoleComputerName = computed(() => app.hostInfo?.computerName ?? "");
-
-const consoleUserOptions = computed(() =>
-  consoleUsers.value.map((user) => ({
-    label: user.fullName ? `${user.name}（${user.fullName}）` : user.name,
-    value: consoleComputerName.value
-      ? `${consoleComputerName.value}\\${user.name}`
-      : user.name,
-  }))
-);
-
-const selectedConsoleUser = computed(() => {
-  const value = consoleUser.value.trim();
-  const name = value.includes("\\") ? value.split("\\").pop() ?? "" : value;
-  return (
-    consoleUsers.value.find(
-      (user) => user.name.toLowerCase() === name.toLowerCase()
-    ) ?? null
-  );
-});
-
-const consoleUserHasNoPassword = computed(
-  () =>
-    !!selectedConsoleUser.value &&
-    !selectedConsoleUser.value.passwordRequired &&
-    !consolePassword.value &&
-    (consoleSaveCred.value || !app.activeHost?.passwordSaved)
-);
-
-const consoleUserIsLocal = computed(() => {
-  const source = (selectedConsoleUser.value?.principalSource ?? "").toLowerCase();
-  return source === "" || source === "local";
-});
-
-function defaultConsoleUser(): string {
-  const host = app.activeHost;
-  if (!host) return "";
-  const configured = (host.username ?? "").trim();
-  if (configured && !configured.includes("@")) {
-    if (!configured.includes("\\") && consoleComputerName.value) {
-      return `${consoleComputerName.value}\\${configured}`;
-    }
-    return configured;
-  }
-
-  const computer = consoleComputerName.value;
-  const sessionUser = app.hostInfo?.userName ?? "";
-  // 只有会话账户确实存在于远程本地账户列表时才使用，避免把本机账户名
-  // 或 WinRM 连接账户误当成远程控制台账户。
-  if (
-    computer &&
-    sessionUser &&
-    consoleUsers.value.some(
-      (user) => user.name.toLowerCase() === sessionUser.toLowerCase()
-    )
-  ) {
-    return `${computer}\\${sessionUser}`;
-  }
-  if (computer && consoleUsers.value.length === 1) {
-    return `${computer}\\${consoleUsers.value[0].name}`;
-  }
-  return configured;
-}
-
-function normalizeConsoleUser(): string {
-  let value = consoleUser.value.trim();
-  if (!value) return "";
-  if (
-    !value.includes("\\") &&
-    !value.includes("@") &&
-    consoleComputerName.value
-  ) {
-    value = `${consoleComputerName.value}\\${value}`;
-  }
-  return value;
-}
-
-async function refreshConsoleUsers() {
-  consoleUsersRefreshing.value = true;
-  try {
-    await app.refreshHostInfo();
-    if (!consoleUser.value.trim()) {
-      consoleUser.value = defaultConsoleUser();
-    }
-  } catch (err) {
-    message.error(errorMessage(err));
-  } finally {
-    consoleUsersRefreshing.value = false;
-  }
-}
-
-async function setRemotePassword() {
-  const host = app.activeHost;
-  if (!host || host.isLocal) return;
-  if (!consolePassword.value) {
-    message.warning("请先在密码框输入新密码");
-    return;
-  }
-  const username = normalizeConsoleUser();
-  if (!username) {
-    message.warning("请先选择或输入远程主机账户");
-    return;
-  }
-  if (!consoleUserIsLocal.value) {
-    message.warning(
-      "这不是远程主机上的本地账户（可能是 Microsoft 账户），请使用该账户原本的密码，不要在这里修改"
-    );
-    return;
-  }
-  const bare = username.includes("\\") ? username.split("\\").pop() ?? "" : username;
-  if (!bare) {
-    message.warning("无法识别远程本地账户名");
-    return;
-  }
-  const configured = (host.username ?? "").trim();
-  const configuredUser = configured.includes("\\")
-    ? configured.split("\\").pop() ?? ""
-    : configured;
-
-  dialog.warning({
-    title: "设置远程本地账户密码",
-    content: `将把远程主机本地账户「${bare}」的密码修改为密码框中的内容。如果应用当前就是用这个账户连接远程主机，修改后会自动尝试用新密码重连。确定继续吗？`,
-    positiveText: "设置密码",
-    negativeText: "取消",
-    onPositiveClick: async () => {
-      settingPassword.value = true;
-      try {
-        await HyperVService.SetLocalUserPassword({
-          userName: bare,
-          password: consolePassword.value,
-        });
-        message.success("远程本地账户密码已更新");
-        if (configuredUser && configuredUser.toLowerCase() === bare.toLowerCase()) {
-          try {
-            await hosts.connect(host.id, consolePassword.value, true);
-          } catch (err) {
-            message.warning(
-              `密码已修改，但自动重连失败：${errorMessage(err)}。请回到“计算机”页面用新密码重新连接`
-            );
-          }
-        }
-        await app.refreshHostInfo();
-      } catch (err) {
-        message.error(errorMessage(err));
-      } finally {
-        settingPassword.value = false;
-      }
-    },
-  });
-}
+// VMConnect 是独立的 Windows 程序，浏览器里无法启动，因此网页端直接隐藏入口。
+const consoleAvailable = computed(() => !isBrowserMode);
 
 async function openConsole(vm: VM) {
-  const host = app.activeHost;
-  if (!host || host.isLocal) {
-    try {
-      await HyperVService.ConnectVM(vm.name);
-    } catch (err) {
-      message.error(errorMessage(err));
-    }
+  if (!consoleAvailable.value) {
     return;
   }
-  consoleTarget.value = vm;
-  showConsole.value = true;
-  const initialUser = defaultConsoleUser();
-  consoleUser.value = initialUser;
-  consolePassword.value = hosts.passwords[host.id] ?? "";
-  // Windows 凭据管理器里已经有这台主机的密码时，直接打开即可，
-  // 不需要再要求输入密码；需要更新时用户可以勾选保存并输入新密码。
-  consoleSaveCred.value = !host.passwordSaved && !hosts.passwords[host.id];
-
-  // 切换主机后 app.hostInfo 可能是本机缓存，打开控制台时强制刷新一次，
-  // 否则会把本机账户误当成远程主机账户。
-  consoleUsersRefreshing.value = true;
   try {
-    await app.refreshHostInfo();
-    if (consoleUser.value === initialUser) {
-      consoleUser.value = defaultConsoleUser();
-    }
-  } catch {
-    // 读取失败时保留当前缓存，用户可以手动输入或再点“刷新账户”。
-  } finally {
-    consoleUsersRefreshing.value = false;
-  }
-}
-
-async function submitConsole() {
-  const host = app.activeHost;
-  const vm = consoleTarget.value;
-  if (!host || !vm) return;
-  const username = normalizeConsoleUser();
-  if (!username) {
-    message.warning("请输入远程主机用户名");
-    return;
-  }
-  if (consoleSaveCred.value && !consolePassword.value) {
-    message.warning("保存凭据需要填写非空密码");
-    return;
-  }
-  if (!consoleSaveCred.value && !consolePassword.value && !app.activeHost?.passwordSaved) {
-    message.warning("远程 VMConnect 需要远程主机账户密码；请填写密码后再打开");
-    return;
-  }
-  consoleLoading.value = true;
-  try {
-    if (consoleSaveCred.value) {
-      await HyperVService.SaveHostCredential(
-        host.address,
-        username,
-        consolePassword.value
-      );
-      hosts.passwords[host.id] = consolePassword.value;
-    }
-    consoleUser.value = username;
-    await HyperVService.ConnectVMWithCredential(
-      vm.name,
-      username,
-      consolePassword.value
-    );
-    showConsole.value = false;
-    message.success("已打开 VMConnect 窗口");
+    await HyperVService.ConnectVM(vm.name);
   } catch (err) {
     message.error(errorMessage(err));
-  } finally {
-    consoleLoading.value = false;
   }
 }
 
@@ -587,11 +235,7 @@ const automaticStopOptions = [
   { label: "正常关机", value: "ShutDown" },
 ];
 
-const secureBootTemplateOptions = [
-  { label: "Microsoft Windows", value: "MicrosoftWindows" },
-  { label: "Microsoft UEFI 证书颁发机构", value: "MicrosoftUEFICertificateAuthority" },
-  { label: "开源受防护 VM", value: "OpenSourceShieldedVM" },
-];
+const secureBootTemplateOptions = computed(() => secureBootTemplates(caps.value));
 
 const networkBootProtocolOptions = [
   { label: "IPv4", value: "IPv4" },
@@ -620,7 +264,7 @@ const columns: DataTableColumns<VM> = [
   {
     title: "名称",
     key: "name",
-    width: 210,
+    width: 200,
     fixed: "left",
     render: (row) =>
       h("div", null, [
@@ -640,7 +284,7 @@ const columns: DataTableColumns<VM> = [
   {
     title: "状态",
     key: "state",
-    width: 92,
+    width: 84,
     render: (row) => h(VmStateTag, { state: row.state }),
   },
   {
@@ -652,7 +296,7 @@ const columns: DataTableColumns<VM> = [
   {
     title: "内存",
     key: "memoryStartupMB",
-    width: 132,
+    width: 120,
     render: (row) =>
       h("div", null, [
         h("div", { class: "cell-strong" }, formatMB(row.memoryStartupMB)),
@@ -664,7 +308,7 @@ const columns: DataTableColumns<VM> = [
   {
     title: "网络",
     key: "networks",
-    width: 176,
+    width: 160,
     render: (row) =>
       h("div", null, [
         h("div", { class: "cell-strong" }, vmSwitch(row) || "未连接"),
@@ -674,11 +318,8 @@ const columns: DataTableColumns<VM> = [
   {
     title: "端口转发",
     key: "nat",
-    width: 160,
+    width: 150,
     render: (row) => {
-      if (isWebMode) {
-        return h("span", { class: "cell-muted" }, "—");
-      }
       const rules = vmForwardRules(row);
       if (rules.length === 0) {
         return h("span", { class: "cell-muted" }, "未配置");
@@ -697,15 +338,9 @@ const columns: DataTableColumns<VM> = [
     },
   },
   {
-    title: "运行时长",
-    key: "uptimeSeconds",
-    width: 110,
-    render: (row) => h("span", { class: "cell-muted" }, formatDuration(row.uptimeSeconds)),
-  },
-  {
     title: "操作",
     key: "actions",
-    width: 176,
+    width: 200,
     align: "right",
     fixed: "right",
     render: (row) =>
@@ -724,6 +359,32 @@ const columns: DataTableColumns<VM> = [
               { default: () => "详情" }
             ),
             h(
+              NButton,
+              {
+                size: "tiny",
+                tertiary: true,
+                type: row.state === "Running" ? "warning" : "success",
+                disabled: row.state === "Paused" || row.state === "Saved",
+                onClick: () =>
+                  submitPower(
+                    row,
+                    row.state === "Running" ? "stop" : "start"
+                  ),
+              },
+              {
+                default: () =>
+                  row.state === "Running"
+                    ? "关机"
+                    : row.state === "Off"
+                      ? "启动"
+                      : row.state === "Paused"
+                        ? "已暂停"
+                        : row.state === "Saved"
+                          ? "已保存"
+                          : "处理中",
+              }
+            ),
+            h(
               NDropdown,
               {
                 trigger: "click",
@@ -735,8 +396,8 @@ const columns: DataTableColumns<VM> = [
                 default: () =>
                   h(
                     NButton,
-                    { size: "tiny", tertiary: true },
-                    { default: () => "操作" }
+                    { size: "tiny", quaternary: true },
+                    { default: () => "更多" }
                   ),
               }
             ),
@@ -748,10 +409,9 @@ const columns: DataTableColumns<VM> = [
 
 function actionOptions(vm: VM): DropdownOption[] {
   return [
-    {
-      label: "连接控制台",
-      key: "connect",
-    },
+    ...(consoleAvailable.value
+      ? [{ label: "连接控制台", key: "connect" as const }]
+      : []),
     {
       label: "编辑配置",
       key: "edit",
@@ -999,7 +659,12 @@ function resetEditForm() {
 function editRunningWarning(): string {
   const state = editSource.value?.state ?? "";
   if (state === "Off" || !state) return "";
-  return "虚拟机正在运行：CPU 核数、嵌套虚拟化、TPM、安全启动/固件设置以及加密选项需要关机后才能修改，已暂时禁用；内存、备注、自动启动、网络适配器和集成服务可以继续在线修改。";
+  const locked: string[] = ["CPU 核数"];
+  if (nestedSupported.value) locked.push("嵌套虚拟化");
+  if (editSource.value?.generation === 2 && supportsTpm(caps.value, 2)) locked.push("TPM");
+  if (editSource.value?.generation === 2 && supportsSecureBoot(caps.value, 2)) locked.push("安全启动/固件");
+  if (supportsEncryptTraffic(caps.value)) locked.push("加密选项");
+  return `虚拟机正在运行：${locked.join("、")}需要关机后才能修改，已暂时禁用；内存、备注、自动启动、网络适配器和集成服务可以继续在线修改。`;
 }
 
 async function saveEdit() {
@@ -1245,7 +910,7 @@ async function submitEdit(vm: VM, changes: DiskChange[]) {
     request.checkpointsEnabled = editForm.checkpointsEnabled;
     changed = true;
   }
-  if (editForm.nestedVirtualization !== vm.nestedVirtualization) {
+  if (nestedSupported.value && editForm.nestedVirtualization !== vm.nestedVirtualization) {
     request.nestedVirtualization = editForm.nestedVirtualization;
     changed = true;
   }
@@ -1377,7 +1042,6 @@ async function fetchSwitches() {
 }
 
 async function loadPortForwards() {
-  if (isWebMode) return;
   try {
     portForwards.value = (await HyperVService.ListPortForwards()) ?? [];
   } catch {
@@ -1427,7 +1091,7 @@ function setupAutoRefresh() {
   if (!autoRefresh.value) return;
   const seconds = Math.max(app.settings?.autoRefreshSeconds ?? 10, 3);
   refreshTimer = setInterval(() => {
-    if (!document.hidden && !hostSwitching.value && !hostConnecting.value) {
+    if (!document.hidden) {
       // 自动刷新走轻量摘要接口，静默更新，不显示表格 loading 遮罩。
       void vmStore.fetch({ silent: true });
     }
@@ -1440,7 +1104,6 @@ watch(
 );
 
 onMounted(() => {
-  void hosts.fetch();
   void vmStore.fetch();
   void fetchSwitches();
   void loadPortForwards();
@@ -1476,11 +1139,6 @@ async function restartElevated() {
     </n-button>
   </PageHeader>
 
-  <div v-if="hostSwitching" class="page-loading-mask">
-    <n-spin size="large" />
-    <div class="page-loading-text">正在切换计算机，请稍候…</div>
-  </div>
-
   <n-alert
     v-if="vmStore.error"
     type="warning"
@@ -1489,22 +1147,13 @@ async function restartElevated() {
   >
     <div class="list-error">
       <span>{{ vmStore.error }}</span>
-      <n-button v-if="!app.isAdmin" size="tiny" type="warning" ghost @click="restartElevated">
+      <n-button v-if="!app.isAdmin && !isBrowserMode" size="tiny" type="warning" ghost @click="restartElevated">
         以管理员身份重启
       </n-button>
     </div>
   </n-alert>
 
   <div class="toolbar">
-    <span class="cell-muted host-switch-label">计算机</span>
-    <n-select
-      :value="hostSelectValue"
-      :options="hostOptions"
-      :loading="hosts.loading"
-      :disabled="hostSwitching"
-      style="width: 240px"
-      @update:value="onHostChange"
-    />
     <n-input v-model:value="search" placeholder="搜索虚拟机名称" clearable style="width: 220px">
       <template #prefix>
         <n-icon :component="SearchOutline" />
@@ -1521,7 +1170,7 @@ async function restartElevated() {
     <span v-if="vmStore.refreshing" class="cell-muted">后台更新中…</span>
     <n-switch v-model:value="autoRefresh" size="small" />
     <span class="cell-muted">自动刷新</span>
-    <n-button size="small" :loading="vmStore.loading" :disabled="hostSwitching" @click="refresh">
+    <n-button size="small" :loading="vmStore.loading" @click="refresh">
       <template #icon>
         <n-icon :component="RefreshOutline" />
       </template>
@@ -1538,11 +1187,17 @@ async function restartElevated() {
       :single-line="false"
       size="small"
       :row-key="(row: VM) => row.vmId || row.name"
-      :scroll-x="1130"
+      :scroll-x="980"
       :pagination="tablePagination"
     >
       <template #empty>
-        <div class="empty-hint">
+        <div v-if="vmStore.error" class="empty-hint">
+          <div>无法读取虚拟机列表，请先处理上方错误。</div>
+          <div class="form-hint" style="margin-top: 8px">
+            当前进程权限不足时，虚拟机读取会被 Hyper-V 拒绝。
+          </div>
+        </div>
+        <div v-else class="empty-hint">
           <div>{{ search || stateFilter ? "没有匹配的虚拟机" : "还没有虚拟机，创建一台试试。" }}</div>
           <n-button
             v-if="!search && !stateFilter"
@@ -1585,7 +1240,7 @@ async function restartElevated() {
           <n-descriptions-item label="检查点类型">
             {{ selectedVM.checkpointType || "—" }}
           </n-descriptions-item>
-          <n-descriptions-item label="嵌套虚拟化">
+          <n-descriptions-item v-if="nestedSupported" label="嵌套虚拟化">
             {{ selectedVM.nestedVirtualization ? "已开启" : "已关闭" }}
           </n-descriptions-item>
           <n-descriptions-item label="状态说明">
@@ -1644,7 +1299,7 @@ async function restartElevated() {
         </div>
       </div>
 
-      <div v-if="!isWebMode" class="detail-section">
+      <div class="detail-section">
         <div class="detail-section-title">端口转发</div>
         <div class="forward-summary">
           <div v-if="vmForwardRules(selectedVM).length > 0" class="forward-summary-list">
@@ -1701,7 +1356,9 @@ async function restartElevated() {
 
       <template #footer>
         <n-space justify="end">
-          <n-button size="small" @click="openConsole(selectedVM)">连接控制台</n-button>
+          <n-button v-if="consoleAvailable" size="small" @click="openConsole(selectedVM)">
+            连接控制台
+          </n-button>
           <n-button size="small" type="primary" @click="openEdit(selectedVM)">编辑配置</n-button>
           <n-button size="small" type="error" ghost @click="openDelete(selectedVM)">删除</n-button>
         </n-space>
@@ -1710,158 +1367,10 @@ async function restartElevated() {
   </n-drawer>
 
   <n-modal
-    v-model:show="showHostConnect"
-    preset="card"
-    :title="`连接 ${hostConnectTarget?.name || ''}`"
-    style="width: 470px"
-  >
-    <div v-if="hostConnectTarget">
-      <div class="connect-address mono-text">
-        {{ hostConnectTarget.address }}:{{ hostConnectTarget.port }}
-      </div>
-      <n-form label-placement="top" size="small" style="margin-top: 12px">
-        <n-form-item label="Windows 密码">
-          <n-input
-            v-model:value="hostPassword"
-            type="password"
-            show-password-on="click"
-            :placeholder="hostConnectTarget.username ? '输入远程主机账户密码' : '留空使用当前 Windows 凭据'"
-            @keyup.enter="doHostConnect"
-          />
-        </n-form-item>
-        <n-checkbox v-model:checked="hostRemember">
-          记住密码（保存到 Windows 凭据管理器，下次直接连接）
-        </n-checkbox>
-      </n-form>
-      <n-alert v-if="hostConnectError" type="error" :show-icon="true" style="margin-top: 12px">
-        <div class="connect-error">{{ hostConnectError }}</div>
-        <n-button
-          size="tiny"
-          type="warning"
-          ghost
-          style="margin-top: 8px"
-          @click="showHostHelp = true"
-        >
-          查看解决方案 / 一键修复
-        </n-button>
-      </n-alert>
-      <n-alert v-else type="info" :show-icon="true" style="margin-top: 12px">
-        密码加密保存在 Windows 凭据管理器，VMConnect 与 Hyper-V 管理器也能复用；
-        下次可以直接连接，不需要再次输入。
-      </n-alert>
-    </div>
-    <template #footer>
-      <n-space justify="end">
-        <n-button size="small" @click="cancelHostConnect">取消</n-button>
-        <n-button size="small" type="primary" :loading="hostConnecting" @click="doHostConnect">
-          连接
-        </n-button>
-      </n-space>
-    </template>
-  </n-modal>
-
-  <n-modal v-model:show="showConsole" preset="card" title="打开虚拟机控制台" style="width: 620px">
-    <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
-      VMConnect 这里填写的是远程 Hyper-V 主机的 Windows 账户，不是虚拟机里的账户。
-      本地账户和 Microsoft 账户都优先使用列表中的「计算机名\账户名」；如果系统明确要求
-      Microsoft 账户格式，再用「MicrosoftAccount\邮箱」。空密码账户默认不能远程登录，
-      请先在远程主机上设置密码。
-    </n-alert>
-    <n-alert
-      v-if="app.activeHost?.passwordSaved && !consoleSaveCred"
-      type="info"
-      :show-icon="true"
-      style="margin-bottom: 12px"
-    >
-      这台主机已有保存的凭据，VMConnect 会优先使用已保存的账户。要改用其他账户，
-      请填写新密码并勾选下方“保存到 Windows 凭据管理器”。
-    </n-alert>
-    <n-form label-placement="top" size="small">
-      <n-form-item label="远程主机用户名">
-        <div class="console-user-row">
-          <n-auto-complete
-            v-model:value="consoleUser"
-            :options="consoleUserOptions"
-            placeholder="计算机名\用户名"
-            clearable
-          />
-          <n-button size="small" :loading="consoleUsersRefreshing" @click="refreshConsoleUsers">
-            刷新账户
-          </n-button>
-        </div>
-        <div class="form-hint" style="margin-top: 4px">
-          账户列表来自当前活动主机。如果显示的不是远程那台电脑的账户，请先在“计算机”页面切换到该主机，再点“刷新账户”。
-        </div>
-      </n-form-item>
-      <n-form-item label="密码">
-        <div class="console-password-row">
-          <n-input
-            v-model:value="consolePassword"
-            type="password"
-            show-password-on="click"
-            placeholder="远程主机账户密码（不是 PIN）"
-            autocomplete="off"
-          />
-          <n-button
-            v-if="consoleUserIsLocal"
-            size="small"
-            :loading="settingPassword"
-            @click="setRemotePassword"
-          >
-            设为远程密码
-          </n-button>
-        </div>
-      </n-form-item>
-      <n-checkbox v-model:checked="consoleSaveCred">
-        保存到 Windows 凭据管理器（推荐，修复 VMConnect 认证失败）
-      </n-checkbox>
-    </n-form>
-    <n-alert
-      v-if="consoleUserHasNoPassword"
-      type="warning"
-      :show-icon="true"
-      style="margin-top: 10px"
-    >
-      该账户可能没有设置密码。Windows 默认禁止空密码本地账户从远程登录（包括
-      VMConnect），会出现 0x8009030e。可以在密码框输入新密码后点旁边的“设为远程密码”，
-      通过当前连接直接设置；也可以在远程主机上以管理员身份运行：
-      <pre class="console-command">net user &lt;用户名&gt; "新的强密码"
-net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
-    </n-alert>
-    <n-alert
-      v-else-if="!consolePassword && !app.activeHost?.passwordSaved"
-      type="warning"
-      :show-icon="true"
-      style="margin-top: 10px"
-    >
-      远程控制台需要远程主机账户密码用于网络身份验证。VMConnect 不使用 PIN；
-      如果远程主机使用 Microsoft 账户，请填写 Microsoft 账户密码。
-    </n-alert>
-    <div class="form-hint" style="margin-top: 8px">
-      保存后会写入 Windows 凭据管理器。打开远程控制台时，应用会用这里填写的账户启动
-      VMConnect；VMConnect 内部的 WinRM 查询使用这份凭据，而不是当前 Windows 账户。
-    </div>
-    <template #footer>
-      <n-space justify="end">
-        <n-button size="small" @click="showConsole = false">取消</n-button>
-        <n-button size="small" type="primary" :loading="consoleLoading" :disabled="consoleUsersRefreshing" @click="submitConsole">
-          打开控制台
-        </n-button>
-      </n-space>
-    </template>
-  </n-modal>
-
-  <ConnectHelpModal
-    v-model:show="showHostHelp"
-    :host="hostConnectTarget"
-    :error="hostConnectError"
-  />
-
-  <n-modal
     :show="showEdit"
     preset="card"
     title="编辑虚拟机配置"
-    style="width: 820px"
+    style="width: 960px; max-width: calc(100vw - 40px)"
     @update:show="onEditShowChange"
   >
     <div v-if="editSource" class="edit-form">
@@ -1950,7 +1459,7 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
                   style="width: 100%"
                 />
               </n-form-item>
-              <n-form-item>
+              <n-form-item v-if="nestedSupported">
                 <template #label>
                   嵌套虚拟化
                   <HelpTip>
@@ -1973,10 +1482,10 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
               <n-form-item label="相对权重">
                 <n-input-number v-model:value="editForm.processorWeight" :min="0" :max="10000" style="width: 100%" />
               </n-form-item>
-              <n-form-item label="迁移兼容模式">
+              <n-form-item v-if="supportsProcessorMigration(caps)" label="迁移兼容模式">
                 <n-switch v-model:value="editForm.processorMigration" />
               </n-form-item>
-              <n-form-item label="每核心硬件线程数">
+              <n-form-item v-if="supportsHwThreads(caps)" label="每核心硬件线程数">
                 <n-input-number
                   v-model:value="editForm.hwThreadsPerCore"
                   :min="0"
@@ -2074,24 +1583,26 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
                 <n-form-item label="设备命名">
                   <n-select v-model:value="adapter.deviceNaming" :options="onOffOptions" />
                 </n-form-item>
-                <n-form-item label="VMQ 权重">
+                <n-form-item v-if="supportsVmq(caps)" label="VMQ 权重">
                   <n-input-number v-model:value="adapter.vmqWeight" :min="0" :max="100" style="width: 100%" />
                 </n-form-item>
-                <n-form-item label="SR-IOV 权重">
+                <n-form-item v-if="supportsSriov(caps)" label="SR-IOV 权重">
                   <n-input-number v-model:value="adapter.iovWeight" :min="0" :max="100" style="width: 100%" />
                 </n-form-item>
                 <n-form-item label="广播风暴限制">
                   <n-input-number v-model:value="adapter.stormLimit" :min="0" style="width: 100%" />
                 </n-form-item>
-                <n-form-item label="IPsec 卸载">
+                <n-form-item v-if="supportsIpsec(caps)" label="IPsec 卸载">
                   <n-switch v-model:value="adapter.ipsecOffload" />
                 </n-form-item>
               </div>
             </n-form>
           </div>
           <div class="form-hint">
-            VLAN、VMQ、SR-IOV、IPsec 需要交换机和物理网卡支持；运行中的虚拟机可能拒绝修改。
-            修改交换机会影响该适配器的网络连接。
+            VLAN 需要交换机支持；修改交换机会影响该适配器的网络连接。
+            <template v-if="!supportsVmq(caps) || !supportsSriov(caps) || !supportsIpsec(caps)">
+              当前宿主机或物理网卡未检测到 VMQ、SR-IOV 或 IPsec 卸载能力，相关选项已隐藏。
+            </template>
           </div>
         </n-tab-pane>
 
@@ -2100,40 +1611,42 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
             安全启动和 TPM 仅第 2 代虚拟机支持。当前是第 {{ editSource.generation }} 代。
           </n-alert>
           <n-form label-placement="top" size="small">
-            <div class="form-grid">
-              <n-form-item label="安全启动">
+            <div v-if="editSource.generation === 2" class="form-grid">
+              <n-form-item v-if="supportsSecureBoot(caps, editSource.generation)" label="安全启动">
                 <n-switch
                   v-model:value="editForm.secureBoot"
-                  :disabled="editSource.generation !== 2 || editSource.state !== 'Off'"
+                  :disabled="editSource.state !== 'Off'"
                 />
               </n-form-item>
-              <n-form-item label="安全启动模板">
+              <n-form-item v-if="supportsSecureBoot(caps, editSource.generation)" label="安全启动模板">
                 <n-select
                   v-model:value="editForm.secureBootTemplate"
                   :options="secureBootTemplateOptions"
-                  :disabled="editSource.generation !== 2 || editSource.state !== 'Off' || !editForm.secureBoot"
+                  :disabled="editSource.state !== 'Off' || !editForm.secureBoot"
                 />
               </n-form-item>
               <n-form-item label="网络启动协议">
                 <n-select
                   v-model:value="editForm.networkBootProtocol"
                   :options="networkBootProtocolOptions"
-                  :disabled="editSource.generation !== 2 || editSource.state !== 'Off'"
+                  :disabled="editSource.state !== 'Off'"
                 />
               </n-form-item>
-              <n-form-item label="启用 TPM">
+              <n-form-item v-if="supportsTpm(caps, editSource.generation)" label="启用 TPM">
                 <n-switch
                   v-model:value="editForm.tpmEnabled"
-                  :disabled="editSource.generation !== 2 || editSource.state !== 'Off'"
+                  :disabled="editSource.state !== 'Off'"
                 />
               </n-form-item>
-              <n-form-item label="加密状态与迁移流量">
+            </div>
+            <div class="form-grid" :style="editSource.generation === 2 ? { marginTop: '14px' } : undefined">
+              <n-form-item v-if="supportsEncryptTraffic(caps)" label="加密状态与迁移流量">
                 <n-switch
                   v-model:value="editForm.encryptTraffic"
                   :disabled="editSource.state !== 'Off'"
                 />
               </n-form-item>
-              <n-form-item label="关闭基于虚拟化的安全（VBS）">
+              <n-form-item v-if="supportsVbs(caps)" label="关闭基于虚拟化的安全（VBS）">
                 <n-switch
                   v-model:value="editForm.vbsOptOut"
                   :disabled="editSource.state !== 'Off'"
@@ -2143,7 +1656,10 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
           </n-form>
           <div class="form-hint">
             加密、TPM 和安全启动通常需要虚拟机关机；启用 TPM 后建议同时启用安全启动。
-            修改失败时请先关闭虚拟机再提交。
+            当前主机不支持的项目已隐藏，避免提交后才报错。
+            <template v-if="caps?.notes?.length">
+              {{ caps.notes.join(" ") }}
+            </template>
           </div>
         </n-tab-pane>
 
@@ -2169,18 +1685,13 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
         </n-tab-pane>
 
         <n-tab-pane name="forward" tab="端口转发">
-          <div v-if="!isWebMode">
-            <n-alert type="info" :show-icon="true">
-              端口转发已经移到独立页面，可以绑定虚拟机并自动跟随 IP 变化。
-              虚拟机未运行时会显示“等待虚拟机”，启动后自动恢复。
-            </n-alert>
-            <n-button size="small" type="primary" style="margin-top: 12px" @click="openPortForward(editSource)">
-              打开端口转发
-            </n-button>
-          </div>
-          <n-alert v-else type="info" :show-icon="true">
-            端口转发和 NAT 管理需要在桌面端进行。
+          <n-alert type="info" :show-icon="true">
+            端口转发已经移到独立页面，可以绑定虚拟机并自动跟随 IP 变化。
+            虚拟机未运行时会显示“等待虚拟机”，启动后自动恢复。
           </n-alert>
+          <n-button size="small" type="primary" style="margin-top: 12px" @click="openPortForward(editSource)">
+            打开端口转发
+          </n-button>
         </n-tab-pane>
 
         <n-tab-pane name="storage" tab="存储">
@@ -2315,6 +1826,9 @@ net localgroup "Hyper-V Administrators" &lt;用户名&gt; /add</pre>
 
 .edit-form {
   position: relative;
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+  padding-right: 6px;
 }
 
 .edit-loading-mask {

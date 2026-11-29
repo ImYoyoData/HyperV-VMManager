@@ -13,7 +13,7 @@ import {
   WarningOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { EnvironmentCheck } from "../api";
 import { useSetupStore } from "../stores/setup";
 import { formatMB } from "../utils/format";
@@ -26,6 +26,12 @@ const setup = useSetupStore();
 const showBiosHelp = ref(false);
 const showUpgradeHelp = ref(false);
 const showGpuHelp = ref(false);
+
+const visibleChecks = computed(() =>
+  setup.checks.filter(
+    (check) => check.id !== "gpu" || (status.value?.gpus?.length ?? 0) > 0
+  )
+);
 
 const status = computed(() => setup.status);
 
@@ -161,8 +167,14 @@ function actionLabel(action: string): string {
   }
 }
 
-async function runAction(check: EnvironmentCheck) {
-  switch (check.action) {
+// 网页端无法启动桌面进程或弹出 UAC，这些操作直接隐藏，避免点了才报错。
+const desktopOnlyActions = new Set(["elevate", "open-features", "open-services"]);
+
+function actionVisible(action: string): boolean {
+  return !(isBrowserMode && desktopOnlyActions.has(action));
+}
+
+async function runAction(check: EnvironmentCheck) {  switch (check.action) {
     case "elevate":
       try {
         await HyperVService.RestartElevated();
@@ -332,7 +344,7 @@ onMounted(() => {
 
   <div class="check-list">
     <div
-      v-for="check in setup.checks"
+      v-for="check in visibleChecks"
       :key="check.id"
       class="check-item"
       :class="'status-' + check.status"
@@ -351,7 +363,7 @@ onMounted(() => {
       </div>
       <div class="check-actions">
         <n-button
-          v-if="check.action !== 'none' && actionLabel(check.action)"
+          v-if="check.action !== 'none' && actionLabel(check.action) && actionVisible(check.action)"
           size="tiny"
           tertiary
           @click="runAction(check)"
@@ -371,9 +383,12 @@ onMounted(() => {
       <li>安装完成后按提示重启电脑。</li>
       <li>重启后回到本页面，点击“重新检查”。</li>
     </ol>
-    <n-button size="small" type="primary" @click="openFeatures">
+    <n-button v-if="!isBrowserMode" size="small" type="primary" @click="openFeatures">
       打开“启用或关闭 Windows 功能”
     </n-button>
+    <div v-else class="form-hint">
+      请在主机上打开“启用或关闭 Windows 功能”，勾选 Hyper-V（管理工具与平台）后重启电脑。
+    </div>
   </div>
 
   <n-modal
@@ -427,7 +442,7 @@ onMounted(() => {
       {{ status?.gpuDescription || "尚未读取到 GPU 信息。" }}
     </n-alert>
 
-    <div class="card-title gpu-section-title">当前主机的显示适配器</div>
+    <div class="card-title gpu-section-title">这台电脑的显示适配器</div>
     <div v-if="status?.gpus?.length" class="gpu-list">
       <div
         v-for="gpu in status.gpus"

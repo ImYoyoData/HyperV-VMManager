@@ -12,11 +12,8 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AppShell: typeof import('./components/AppShell.vue')['default']
-    ConnectHelpModal: typeof import('./components/ConnectHelpModal.vue')['default']
     HelpTip: typeof import('./components/HelpTip.vue')['default']
-    HostConnectModal: typeof import('./components/HostConnectModal.vue')['default']
     NAlert: typeof import('naive-ui')['NAlert']
-    NAutoComplete: typeof import('naive-ui')['NAutoComplete']
     NButton: typeof import('naive-ui')['NButton']
     NCheckbox: typeof import('naive-ui')['NCheckbox']
     NCollapse: typeof import('naive-ui')['NCollapse']
@@ -53,6 +50,8 @@ declare module 'vue' {
     PageHeader: typeof import('./components/PageHeader.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    ServerPathPicker: typeof import('./components/ServerPathPicker.vue')['default']
+    SliderCaptcha: typeof import('./components/SliderCaptcha.vue')['default']
     StatCard: typeof import('./components/StatCard.vue')['default']
     TaskKindTag: typeof import('./components/TaskKindTag.vue')['default']
     TaskStatusTag: typeof import('./components/TaskStatusTag.vue')['default']

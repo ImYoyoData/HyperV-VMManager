@@ -76,7 +76,7 @@ func TestScriptSyntax(t *testing.T) {
 		"editVM":           editVMScript,
 		"deleteVM":         deleteVMScript,
 		"environment":      environmentScript,
-		"remoteWrapper":    remoteWrapperScript,
+		"capabilities":     capabilitiesScript,
 		"listNAT":          natScriptHelpers + listNATScript,
 		"createNAT":        natScriptHelpers + createNATScript,
 		"removeNAT":        natScriptHelpers + removeNATScript,

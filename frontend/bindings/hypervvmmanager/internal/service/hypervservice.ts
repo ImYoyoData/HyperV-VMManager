@@ -12,9 +12,6 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import * as hosts$0 from "../hosts/models.js";
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore: Unused imports
 import * as httpapi$0 from "../httpapi/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -35,13 +32,6 @@ import * as tunnel$0 from "../tunnel/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as $models from "./models.js";
-
-/**
- * AddHost 新增远程主机配置（不连接）。
- */
-export function AddHost(request: hosts$0.Request): $CancellablePromise<hosts$0.Item | null> {
-    return $Call.ByID(2726125507, request);
-}
 
 /**
  * AddNATStaticMapping 新增 NAT 端口转发。
@@ -72,16 +62,6 @@ export function ClearFinishedTasks(): $CancellablePromise<number> {
 }
 
 /**
- * ConnectHost 连接远程主机并设为当前主机；本机直接切换。
- * password 为空时会优先使用 Windows 凭据管理器里已保存的密码；
- * remember 为 true 时会把本次密码保存到凭据管理器，供下次直接连接和
- * VMConnect / Hyper-V 管理器复用。
- */
-export function ConnectHost(id: string, password: string, remember: boolean): $CancellablePromise<hosts$0.Item | null> {
-    return $Call.ByID(1517649602, id, password, remember);
-}
-
-/**
  * ConnectVM 打开 VMConnect 控制台。
  */
 export function ConnectVM(name: string): $CancellablePromise<void> {
@@ -89,21 +69,14 @@ export function ConnectVM(name: string): $CancellablePromise<void> {
 }
 
 /**
- * ConnectVMWithCredential 使用远程主机账户启动 VMConnect。
- * 
- * VMConnect 的 WinRM 查询使用独立进程的网络凭据，不会复用应用自己的
- * WinRM 会话；因此远程控制台必须用 LOGON_NETCREDENTIALS_ONLY 启动，
- * 让 VMConnect 内部使用这里填写的远程账户，而不是当前 Windows 登录账户。
- */
-export function ConnectVMWithCredential(name: string, username: string, password: string): $CancellablePromise<void> {
-    return $Call.ByID(485720996, name, username, password);
-}
-
-/**
  * CreateAPIKey 新建 API Key。
  */
 export function CreateAPIKey(request: $models.APIKeyRequest): $CancellablePromise<settings$0.APIKey | null> {
     return $Call.ByID(2116837465, request);
+}
+
+export function CreateAPIKeyWeb(name: string, permission: string): $CancellablePromise<settings$0.APIKey | null> {
+    return $Call.ByID(3484970765, name, permission);
 }
 
 /**
@@ -127,19 +100,8 @@ export function DeleteAPIKey(id: string): $CancellablePromise<void> {
     return $Call.ByID(3884941814, id);
 }
 
-/**
- * FixRemoteWinRM 在本机修复 WinRM 客户端配置：启动 WinRM 服务并把远程主机
- * 加入 TrustedHosts。非管理员运行时会弹出 UAC 请求提权。
- */
-export function FixRemoteWinRM(host: string): $CancellablePromise<string> {
-    return $Call.ByID(4114050778, host);
-}
-
-/**
- * ForgetHostCredential 删除远程主机在 Windows 凭据管理器中保存的密码。
- */
-export function ForgetHostCredential(id: string): $CancellablePromise<void> {
-    return $Call.ByID(521564672, id);
+export function DeleteAPIKeyWeb(id: string): $CancellablePromise<void> {
+    return $Call.ByID(4067312704, id);
 }
 
 /**
@@ -150,17 +112,18 @@ export function GetAPIStatus(): $CancellablePromise<httpapi$0.Status> {
 }
 
 /**
- * GetActiveHost 返回当前主机。
- */
-export function GetActiveHost(): $CancellablePromise<hosts$0.Item | null> {
-    return $Call.ByID(600607370);
-}
-
-/**
  * GetBootstrap 返回首屏聚合数据。
  */
 export function GetBootstrap(): $CancellablePromise<$models.Bootstrap | null> {
     return $Call.ByID(3422326172);
+}
+
+/**
+ * GetCapabilities 返回宿主机支持的高级能力，并做短时缓存。
+ * 前端用它决定显示哪些配置项，避免提交后才报“不支持”。
+ */
+export function GetCapabilities(): $CancellablePromise<hyperv$0.HostCapabilities | null> {
+    return $Call.ByID(3796251312);
 }
 
 /**
@@ -185,10 +148,10 @@ export function GetEnvironmentStatus(): $CancellablePromise<hyperv$0.Environment
 }
 
 /**
- * GetHostCapacity 汇总指定主机的 CPU / 内存 / 磁盘分配与剩余情况。
+ * GetHostCapacity 汇总本机的 CPU / 内存 / 磁盘分配与剩余情况。
  */
-export function GetHostCapacity(hostID: string): $CancellablePromise<hyperv$0.HostCapacity | null> {
-    return $Call.ByID(374996684, hostID);
+export function GetHostCapacity(): $CancellablePromise<hyperv$0.HostCapacity | null> {
+    return $Call.ByID(374996684);
 }
 
 /**
@@ -268,18 +231,15 @@ export function ListAPIKeys(): $CancellablePromise<settings$0.APIKey[] | null> {
     return $Call.ByID(2123259910);
 }
 
+export function ListAPIKeysWeb(): $CancellablePromise<settings$0.APIKey[] | null> {
+    return $Call.ByID(3637167440);
+}
+
 /**
  * ListHostNetworkAdapters 返回可用于外部交换机的物理网卡。
  */
 export function ListHostNetworkAdapters(): $CancellablePromise<hyperv$0.HostNetworkAdapter[] | null> {
     return $Call.ByID(669105498);
-}
-
-/**
- * ListHosts 返回主机配置与连接状态。
- */
-export function ListHosts(): $CancellablePromise<hosts$0.Item[] | null> {
-    return $Call.ByID(236862609);
 }
 
 /**
@@ -304,13 +264,6 @@ export function ListSwitches(): $CancellablePromise<hyperv$0.VirtualSwitch[] | n
 }
 
 /**
- * ListSwitchesForHost 返回指定主机的虚拟交换机。
- */
-export function ListSwitchesForHost(hostID: string): $CancellablePromise<hyperv$0.VirtualSwitch[] | null> {
-    return $Call.ByID(2340339471, hostID);
-}
-
-/**
  * ListTasks 返回任务列表。
  */
 export function ListTasks(limit: number): $CancellablePromise<tasks$0.Task[] | null> {
@@ -329,13 +282,6 @@ export function ListVMSummaries(): $CancellablePromise<hyperv$0.VM[] | null> {
  */
 export function ListVMs(): $CancellablePromise<hyperv$0.VM[] | null> {
     return $Call.ByID(3318166628);
-}
-
-/**
- * ListVMsForHost 返回指定主机的虚拟机列表（用于新建/克隆时选择目标计算机）。
- */
-export function ListVMsForHost(hostID: string): $CancellablePromise<hyperv$0.VM[] | null> {
-    return $Call.ByID(2282947269, hostID);
 }
 
 /**
@@ -408,11 +354,8 @@ export function RegenerateAPIKeyToken(id: string): $CancellablePromise<settings$
     return $Call.ByID(477993660, id);
 }
 
-/**
- * RemoveHost 删除远程主机配置并断开缓存。
- */
-export function RemoveHost(id: string): $CancellablePromise<void> {
-    return $Call.ByID(478222592, id);
+export function RegenerateAPIKeyTokenWeb(id: string): $CancellablePromise<settings$0.APIKey | null> {
+    return $Call.ByID(408528826, id);
 }
 
 /**
@@ -479,14 +422,6 @@ export function RestartTunnelProfile(id: string): $CancellablePromise<tunnel$0.S
 }
 
 /**
- * SaveHostCredential 把远程主机凭据写入 Windows 凭据管理器，供 VMConnect 与
- * Hyper-V 管理器复用；密码不会写入应用设置文件。
- */
-export function SaveHostCredential(host: string, username: string, password: string): $CancellablePromise<void> {
-    return $Call.ByID(762137836, host, username, password);
-}
-
-/**
  * SavePortForward 新增或更新一条端口转发规则，并立即尝试生效。
  */
 export function SavePortForward(rule: portforward$0.Rule): $CancellablePromise<portforward$0.Rule[] | null> {
@@ -517,13 +452,6 @@ export function SaveTunnelProfileProxy(profileID: string, proxy: settings$0.Tunn
 }
 
 /**
- * SetActiveHost 切换到已连接的主机。
- */
-export function SetActiveHost(id: string): $CancellablePromise<hosts$0.Item | null> {
-    return $Call.ByID(1380737782, id);
-}
-
-/**
  * SetEnhancedSession 开启或关闭增强会话。
  */
 export function SetEnhancedSession(enabled: boolean): $CancellablePromise<void> {
@@ -531,24 +459,25 @@ export function SetEnhancedSession(enabled: boolean): $CancellablePromise<void> 
 }
 
 /**
- * SetLocalUserPassword 通过当前 WinRM 连接修改远程主机本地账户密码。
+ * StartHeadless 在纯服务器模式下启动任务队列、HTTP API、内网穿透和端口转发，
+ * 不依赖 Wails 窗口或原生事件循环。
  */
-export function SetLocalUserPassword(req: hyperv$0.SetLocalUserPasswordRequest): $CancellablePromise<void> {
-    return $Call.ByID(1602329275, req);
+export function StartHeadless(): $CancellablePromise<void> {
+    return $Call.ByID(2733490685);
 }
 
 /**
- * SubmitClone 提交克隆任务；hostID 为空时使用当前主机。
+ * SubmitClone 提交克隆任务。
  */
-export function SubmitClone(hostID: string, req: hyperv$0.CloneRequest): $CancellablePromise<tasks$0.Task | null> {
-    return $Call.ByID(4050449855, hostID, req);
+export function SubmitClone(req: hyperv$0.CloneRequest): $CancellablePromise<tasks$0.Task | null> {
+    return $Call.ByID(4050449855, req);
 }
 
 /**
- * SubmitCreate 提交新建任务；hostID 为空时使用当前主机。
+ * SubmitCreate 提交新建任务。
  */
-export function SubmitCreate(hostID: string, req: hyperv$0.CreateRequest): $CancellablePromise<tasks$0.Task | null> {
-    return $Call.ByID(2606049294, hostID, req);
+export function SubmitCreate(req: hyperv$0.CreateRequest): $CancellablePromise<tasks$0.Task | null> {
+    return $Call.ByID(2606049294, req);
 }
 
 /**
@@ -580,22 +509,12 @@ export function SuggestCloneDirectory(sourceName: string): $CancellablePromise<s
 }
 
 /**
- * SuggestCloneDirectoryForHost 返回指定主机上源虚拟机的所在目录。
- */
-export function SuggestCloneDirectoryForHost(hostID: string, sourceName: string): $CancellablePromise<string> {
-    return $Call.ByID(2243868401, hostID, sourceName);
-}
-
-/**
- * UpdateAPIKey 修改名称、权限和计算机范围。
+ * UpdateAPIKey 修改名称和权限。
  */
 export function UpdateAPIKey(request: $models.APIKeyRequest): $CancellablePromise<settings$0.APIKey | null> {
     return $Call.ByID(204084592, request);
 }
 
-/**
- * UpdateHost 修改远程主机配置。
- */
-export function UpdateHost(request: hosts$0.Request): $CancellablePromise<hosts$0.Item | null> {
-    return $Call.ByID(2772663605, request);
+export function UpdateAPIKeyWeb(id: string, name: string, permission: string): $CancellablePromise<settings$0.APIKey | null> {
+    return $Call.ByID(3543057990, id, name, permission);
 }

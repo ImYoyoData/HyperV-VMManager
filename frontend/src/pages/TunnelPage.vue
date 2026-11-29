@@ -8,7 +8,7 @@ import {
   RefreshOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage } from "../api";
 import type {
   PortForwardRule,
   Settings,
@@ -92,6 +92,72 @@ const selectedForward = ref<string | null>(null);
 const webPort = ref(17890);
 const statusLoading = ref(false);
 let tunnelTimer: ReturnType<typeof setInterval> | undefined;
+
+const showDeployGuide = ref(false);
+const deployLinuxCmd = `chmod +x hv-tunnelserver-linux-amd64
+./hv-tunnelserver-linux-amd64`;
+const deployConfig = `# 首次运行自动生成 hvfrps.toml；下面是可以手动修改的字段
+bindAddr = "0.0.0.0"       # frpc 连接地址
+bindPort = 7000            # 客户端填写的连接端口
+apiAddr = "0.0.0.0"
+apiPort = 7001             # 客户端检测/随机分配端口，默认 bindPort + 1
+token = "首次启动自动生成的随机密钥"  # 客户端填写的认证密钥
+allowPorts = "20000-30000" # 允许分配的远程端口范围
+logLevel = "info"`;
+const deployInspect = `# 查看当前生效配置（包含密钥、端口和允许范围）
+./hv-tunnelserver -print-config
+
+# 只生成配置文件并退出
+./hv-tunnelserver -init
+
+# 也可以临时覆盖配置
+./hv-tunnelserver -bind-port 7000 -api-port 7001 \\
+  -allow-ports 20000-30000 -token your-secret`;
+const deployWindowsCmd = `# Windows（PowerShell / CMD）
+.\\hv-tunnelserver-windows-amd64.exe
+.\\hv-tunnelserver-windows-amd64.exe -print-config`;
+const deployFirewall = `# Linux（ufw 示例）
+ufw allow 7000/tcp
+ufw allow 7001/tcp
+ufw allow 20000:30000/tcp
+
+# 云服务器还需要在安全组放行同样的端口`;
+const deploySystemd = `# /etc/systemd/system/hv-tunnelserver.service
+[Unit]
+Description=HyperV Tunnel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hv-tunnelserver
+ExecStart=/opt/hv-tunnelserver/hv-tunnelserver -config /opt/hv-tunnelserver/hvfrps.toml
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+
+# systemctl daemon-reload && systemctl enable --now hv-tunnelserver`;
+
+function releaseAsset(name: string) {
+  const version = app.appVersion || "0.5.0";
+  return `https://github.com/ImYoyoData/HyperV-VMManager/releases/download/v${version}/${name}`;
+}
+
+function openDownload(name: string) {
+  window.open(releaseAsset(name), "_blank");
+}
+
+async function copyDeployText(value: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    message.success(`${label}已复制`);
+  } catch {
+    message.warning("无法访问剪贴板，请手动选择复制");
+  }
+}
 
 const showImport = ref(false);
 const importText = ref("");
@@ -237,7 +303,6 @@ function profileSummary(profile: TunnelProfileView): string {
 }
 
 async function loadProfileStatuses() {
-  if (isWebMode) return;
   try {
     profileStatuses.value = ((await HyperVService.GetTunnelProfileStatuses()) ??
       {}) as Record<string, TunnelStatus>;
@@ -630,7 +695,6 @@ async function parseImport() {
 }
 
 async function loadPortForwards() {
-  if (isWebMode) return;
   try {
     portForwards.value = (await HyperVService.ListPortForwards()) ?? [];
   } catch {
@@ -660,9 +724,7 @@ async function refreshStatuses() {
 onMounted(() => {
   void loadProfileStatuses();
   void loadPortForwards();
-  if (!isWebMode) {
-    tunnelTimer = setInterval(() => void loadProfileStatuses(), 5000);
-  }
+  tunnelTimer = setInterval(() => void loadProfileStatuses(), 5000);
 });
 
 onUnmounted(() => {
@@ -672,19 +734,22 @@ onUnmounted(() => {
 
 <template>
   <PageHeader title="内网穿透" subtitle="自建服务端配一次，多个端口随加随用；第三方 frpc 配置可整段粘贴">
-    <n-button v-if="!isWebMode" size="small" :loading="statusLoading" @click="refreshStatuses">
+    <n-button size="small" :loading="statusLoading" @click="refreshStatuses">
       <template #icon>
         <n-icon :component="RefreshOutline" />
       </template>
       刷新状态
     </n-button>
-    <n-button v-if="!isWebMode" size="small" @click="openImport">
+    <n-button size="small" @click="showDeployGuide = true">
+      部署向导
+    </n-button>
+    <n-button size="small" @click="openImport">
       <template #icon>
         <n-icon :component="ClipboardOutline" />
       </template>
       粘贴 frpc 配置
     </n-button>
-    <n-button v-if="!isWebMode" size="small" type="primary" @click="openCreateServer">
+    <n-button size="small" type="primary" @click="openCreateServer">
       <template #icon>
         <n-icon :component="AddCircleOutline" />
       </template>
@@ -692,13 +757,7 @@ onUnmounted(() => {
     </n-button>
   </PageHeader>
 
-  <div v-if="isWebMode" class="panel">
-    <n-alert type="warning" :show-icon="true">
-      内网穿透的配置和 frpc 客户端运行在桌面端。请在本机桌面应用中使用此页面。
-    </n-alert>
-  </div>
-
-  <div v-if="!isWebMode" class="panel usage-panel">
+  <div class="panel usage-panel">
     <div class="usage-grid">
       <div class="usage-item">
         <div class="usage-title">
@@ -723,7 +782,7 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <div v-if="!isWebMode" class="panel profile-panel">
+  <div class="panel profile-panel">
     <div class="panel-header">
       <div>
         <div class="card-title">穿透配置</div>
@@ -1038,6 +1097,92 @@ onUnmounted(() => {
       </n-space>
     </template>
   </n-modal>
+  <n-modal
+    v-model:show="showDeployGuide"
+    preset="card"
+    title="部署内网穿透服务端"
+    style="width: 860px"
+  >
+    <n-alert type="info" :show-icon="true">
+      服务端程序已经随 Release 提供，支持 Linux（amd64/arm64）和 Windows（amd64/arm64）。
+      首次运行会自动生成随机密钥和配置文件，不需要手动编译 frps。
+      服务端与客户端使用同一套 frp 版本，已通过固定端口和随机端口映射测试。
+    </n-alert>
+
+    <div class="deploy-downloads">
+      <n-button size="small" @click="openDownload('hv-tunnelserver-linux-amd64')">下载 Linux amd64</n-button>
+      <n-button size="small" @click="openDownload('hv-tunnelserver-linux-arm64')">下载 Linux arm64</n-button>
+      <n-button size="small" @click="openDownload('hv-tunnelserver-windows-amd64.exe')">下载 Windows amd64</n-button>
+      <n-button size="small" @click="openDownload('hv-tunnelserver-windows-arm64.exe')">下载 Windows arm64</n-button>
+      <n-button size="small" quaternary @click="copyDeployText(releaseAsset('hv-tunnelserver-linux-amd64'), '下载地址')">
+        复制下载地址
+      </n-button>
+    </div>
+
+    <div class="deploy-step">
+      <div class="deploy-step-title"><span class="deploy-index">1</span> 上传并首次启动</div>
+      <div class="form-hint">
+        上传到服务器后执行。第一次启动会生成 <span class="mono-text">hvfrps.toml</span>，
+        并在终端打印连接端口、检测端口、允许端口范围和随机密钥。
+      </div>
+      <pre class="deploy-code">{{ deployLinuxCmd }}</pre>
+      <n-button size="tiny" @click="copyDeployText(deployLinuxCmd, '启动命令')">复制命令</n-button>
+    </div>
+
+    <div class="deploy-step">
+      <div class="deploy-step-title"><span class="deploy-index">2</span> 配置文件与密钥</div>
+      <div class="form-hint">
+        配置文件是程序同目录的 <span class="mono-text">hvfrps.toml</span>。
+        密钥在 <span class="mono-text">token</span> 字段；客户端“认证密钥”必须和它完全一致。
+      </div>
+      <div class="deploy-kv">
+        <div><span>连接端口</span><span class="mono-text">bindPort（默认 7000）</span></div>
+        <div><span>检测端口</span><span class="mono-text">apiPort（默认 7001）</span></div>
+        <div><span>允许分配端口</span><span class="mono-text">allowPorts（默认 20000-30000）</span></div>
+        <div><span>认证密钥</span><span class="mono-text">token（首次启动自动生成）</span></div>
+        <div><span>配置文件</span><span class="mono-text">程序同目录/hvfrps.toml</span></div>
+      </div>
+      <pre class="deploy-code">{{ deployConfig }}</pre>
+      <n-button size="tiny" @click="copyDeployText(deployConfig, '配置示例')">复制配置</n-button>
+      <pre class="deploy-code">{{ deployInspect }}</pre>
+      <n-button size="tiny" @click="copyDeployText(deployInspect, '查看配置命令')">复制查看命令</n-button>
+    </div>
+
+    <div class="deploy-step">
+      <div class="deploy-step-title"><span class="deploy-index">3</span> 放行端口</div>
+      <div class="form-hint">
+        至少放行连接端口、检测端口和允许分配范围；否则客户端能检测到服务端，但端口无法从公网访问。
+      </div>
+      <pre class="deploy-code">{{ deployFirewall }}</pre>
+      <n-button size="tiny" @click="copyDeployText(deployFirewall, '防火墙命令')">复制命令</n-button>
+    </div>
+
+    <div class="deploy-step">
+      <div class="deploy-step-title"><span class="deploy-index">4</span> 在客户端连接</div>
+      <div class="form-hint">
+        回到本页点“新建自建服务器”，填写公网 IP/域名、7000、7001 和密钥。
+        点“检测服务器”确认在线后，直接“添加端口”。指定端口会先检测占用；留空会由服务端随机分配可用端口。
+      </div>
+    </div>
+
+    <n-collapse style="margin-top: 12px">
+      <n-collapse-item title="Linux systemd 常驻运行" name="systemd">
+        <pre class="deploy-code">{{ deploySystemd }}</pre>
+        <n-button size="tiny" @click="copyDeployText(deploySystemd, 'systemd 配置')">复制配置</n-button>
+      </n-collapse-item>
+      <n-collapse-item title="Windows 运行说明" name="windows">
+        <div class="form-hint">
+          直接双击 <span class="mono-text">hv-tunnelserver-windows-amd64.exe</span> 运行，
+          首次启动会在同目录生成 <span class="mono-text">hvfrps.toml</span>。
+          用 <span class="mono-text">-print-config</span> 可以随时查看密钥和端口。
+          在 Windows 防火墙中放行连接端口、检测端口和允许端口范围即可。
+        </div>
+        <pre class="deploy-code">{{ deployWindowsCmd }}</pre>
+        <n-button size="tiny" @click="copyDeployText(deployWindowsCmd, 'Windows 命令')">复制命令</n-button>
+      </n-collapse-item>
+    </n-collapse>
+  </n-modal>
+
 </template>
 
 <style scoped>
@@ -1292,4 +1437,78 @@ onUnmounted(() => {
   flex: 0 0 120px;
   color: var(--text-3);
 }
+
+.deploy-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 6px;
+}
+
+.deploy-step {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border-soft);
+}
+
+.deploy-step-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.deploy-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 999px;
+  background: var(--icon-bg);
+  color: var(--icon-fg);
+  font-size: 11px;
+}
+
+.deploy-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 6px 16px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-inset);
+  font-size: 11.5px;
+}
+
+.deploy-kv > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+}
+
+.deploy-kv .mono-text {
+  color: var(--text-2);
+  text-align: right;
+}
+
+.deploy-code {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--code-bg);
+  color: var(--text-3);
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 11.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 </style>

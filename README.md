@@ -8,12 +8,13 @@
 
 > Wails v3 + Go + Vue 3 + Naive UI
 > 仓库：<https://github.com/ImYoyoData/HyperV-VMManager>
+> 更新日志：<https://github.com/ImYoyoData/HyperV-VMManager/blob/main/CHANGELOG.md>
 
 ## 为什么做这个
 
 - 云电脑场景下，虚拟机创建/克隆是**耗时操作**，需要异步执行、排队、查询进度，而不是阻塞脚本。
 - AI Agent 和业务系统需要一套**稳定的 HTTP API**，用任务 ID 查询是否完成、失败原因和日志。
-- 宿主机可能不止一台，需要同时管理本机和多台远程 Hyper-V 服务器。
+- 固定管理运行应用的这台 Hyper-V 主机，避免远程控制台凭据委派导致的连接失败。
 - 运维人员需要 GUI，自动化脚本需要 API，两者应该共用同一个任务队列和同一套状态。
 - 网页控制台让没有安装桌面端的场景也能通过浏览器管理；配合内网穿透可用于远程运维。
 
@@ -26,14 +27,12 @@
 - 家庭版等不支持 Hyper-V 的系统会提示升级到专业版 / 专业工作站版 / 企业版 / 教育版。
 - 虚拟化未开启、组件未安装时给出图文教程、打开 Windows 功能按钮，以及可复制的 AI 求助提示词。
 
-### 计算机管理
+### 本机管理
 
-- 只有一个“添加计算机”入口，弹窗内选择“本机 / 远程计算机”；本地计算机固定唯一，已存在时自动禁用本机选项。
-- 远程主机通过 WinRM 执行 Hyper-V 命令，支持 HTTP/HTTPS、端口、用户名、Default/Negotiate/CredSSP。
-- 主机配置保存在 `hosts.json`；密码可以勾选“记住密码”，加密保存到 Windows 凭据管理器，
-  下次直接连接，也能被 VMConnect / Hyper-V 管理器复用。可以随时“忘记密码”。
-- 连接失败会自动弹出排查窗口，提供 TrustedHosts、CredSSP、HTTPS 的可复制命令，并支持一键修复本机 WinRM 设置。
-- 当前主机用于虚拟机列表、编辑、删除和电源操作；新建/克隆可以单独选择目标计算机，虚拟机列表页也可以下拉切换计算机。
+- 应用固定管理当前这台电脑上的 Hyper-V，不再提供“添加计算机 / 切换计算机 / 远程 VMConnect”入口。
+- 侧边栏底部和总览页显示本机名称、Hyper-V 状态和权限；无需先连接主机即可操作。
+- 远程 Hyper-V 管理已从界面移除；如果确实需要，请在目标主机上运行本应用，或通过本机 API/网页控制台访问目标主机上的服务。
+- 以前的远程主机配置文件 `hosts.json` 不会再被读取或写入，可以安全删除。
 
 ### 虚拟机管理
 
@@ -42,7 +41,7 @@
 - 新建向导：代数、目录、空硬盘/差异磁盘/完整复制、ISO、内存、动态内存、CPU、交换机、带宽、检查点。
 - 磁盘分配：可选择目标磁盘和独立的虚拟硬盘目录；空硬盘支持动态扩展或固定大小，并显示目标磁盘可用空间。
 - 克隆向导：完整复制或差异磁盘两种方式；完整复制可指定临时导出目录，差异磁盘创建快、占用小，但依赖源盘。
-- 嵌套虚拟化：新建、克隆、编辑时均可开启，开启后自动为虚拟网卡启用 MAC 地址欺骗，便于在虚拟机内运行 Hyper-V / WSL2 / Docker。
+- 嵌套虚拟化：在支持的主机上可于新建、克隆、编辑时开启，开启后自动为虚拟网卡启用 MAC 地址欺骗；不支持的主机会自动隐藏该选项。
 - 编辑：内存、CPU、网络、带宽、重命名、检查点、嵌套虚拟化。
 - 硬盘编辑：显示每块硬盘的虚拟容量、实际文件占用和最低安全容量，支持扩容/缩容；缩容前二次确认并提示数据丢失风险，可一键使用建议容量。
 - 资源建议：新建和克隆时显示 CPU / 内存 / 目标磁盘的“可用、总量、建议值”，用绿 / 橙 / 红区分充足、紧张和不足。
@@ -55,26 +54,29 @@
 - 任务状态：`queued` / `running` / `succeeded` / `failed` / `canceled`。
 - 进度（0-100）、当前步骤、详细日志。
 - 支持取消、清理已完成任务。
-- 任务绑定提交时的 `hostID`，切换当前主机会影响新任务，但不会改变已排队任务。
+- 所有任务固定在本机执行，按提交顺序排队。
 - 历史持久化到 `tasks.json`（最近 500 条）；应用异常退出后，中断任务会标记为失败。
 
-### 网页控制台
+### 网页服务端与网页控制台
 
 - 内置 HTTP 服务同时托管前端页面和 API，**打包进同一个二进制**，默认开启。
-- 浏览器访问 `http://127.0.0.1:17890`，使用账号密码登录（HttpOnly Cookie 会话）。
-- 设置页可以修改监听地址、端口、用户名、密码；默认用户名为 `admin`，密码随机生成并显示在桌面端设置页。
+- 桌面端标题栏右侧提供服务端开关：显示“服务端 17890”时表示正在运行，点击可启动 / 停止；旁边的按钮可直接在浏览器打开。
+- 设置页“网页服务端”提供相同的启动 / 停止按钮、监听地址、端口、账号密码和“在浏览器打开”，并说明桌面端与网页端共用同一个任务队列。
+- 浏览器访问 `http://127.0.0.1:17890`，登录时需要完成**服务端校验的滑块拼图验证**；登录接口消费一次性 token，直接抓接口无法绕过或爆破密码。
+- 网页端的目录、镜像和 ISO 选择使用内置的宿主机目录浏览弹窗，可以在浏览器里直接查看和选择这台电脑上的目录，不再要求手动输入路径。
+- 监听地址、端口、用户名和密码只在桌面端显示；浏览器访问时隐藏这组配置，避免改端口后网页服务端自身失联。
 - 默认只监听本机；如需公网访问，请配合 HTTPS、反向代理或内网穿透，不要直接暴露明文端口。
-- 网页端的 API Key 管理、文件选择、VMConnect 等桌面专属功能会明确提示不可用。
+- 端口转发、内网穿透配置和 API Key 管理在网页端与桌面端通用；VMConnect、打开本机管理工具这类必须依赖桌面进程的操作会在网页端直接隐藏。
 
 ### API Key 与自动化
 
-- 支持创建多个 API Key，每个 Key 有独立权限和计算机范围。
+- 支持创建多个 API Key，每个 Key 有独立权限。
 - 权限：
-  - `read`：查询虚拟机、任务、主机。
+  - `read`：查询虚拟机、任务和主机状态。
   - `write`：额外允许创建、克隆、编辑、删除、电源操作。
-  - `admin`：额外允许管理计算机与设置。
-- 计算机范围：全部计算机，或指定主机；受限 Key 只能操作允许的主机。
-- Key 配置通过桌面端“设置 → API 访问”的弹窗管理；网页端不展示 Key。
+  - `admin`：额外允许修改设置和管理其他 Key。
+- Key 配置在桌面端或网页端的“设置 → API 访问”中管理；Token 只在创建或重新生成时完整显示一次。
+- 应用固定管理本机，API Key 不再需要配置计算机范围。
 - 提交类接口返回 `202 Accepted` 与任务对象，用任务 ID 轮询状态与进度。
 
 ### 外观与窗口
@@ -120,6 +122,25 @@ cd frontend
 npx vue-tsc --noEmit
 ```
 
+## 纯服务器模式
+
+桌面端在标题栏提供一键启动 / 停止网页服务端，桌面和浏览器可以同时使用，共用同一个任务队列。
+
+也可以不启动桌面窗口，只运行网页服务端：
+
+```powershell
+# 任意构建都支持显式 headless
+.\hyperv-vmmanager.exe -headless
+
+# -tags server 构建的二进制默认就是 headless
+wails3 task build:server
+.\bin\hyperv-vmmanager-server.exe
+```
+
+Release 中也提供 `HyperV-VMManager-server.exe`（Windows x64，无窗口），适合服务器或没有桌面的环境。
+启动后会打印网页地址、登录用户名和密码（来自 `settings.json`）。浏览器登录需要完成服务端校验的滑块验证；
+服务端停止后网页会立即断开，重新启动后原任务历史和配置仍然保留。
+
 ## 构建
 
 ```powershell
@@ -143,8 +164,7 @@ wails3 package
 
 ```
 %AppData%\HyperV-VMManager\
-├── settings.json   # 默认硬件参数、主题、关闭行为、网页控制台、内网穿透、API Key
-└── hosts.json      # 本机 / 远程主机连接配置（不含密码）
+└── settings.json   # 默认硬件参数、主题、关闭行为、网页服务端、内网穿透、API Key
 
 D:\HyperV-VMManager\logs\          # 默认日志目录，优先使用 D/E/F 等非系统盘
 ├── tasks.json      # 最近 500 条任务历史
@@ -153,27 +173,28 @@ D:\HyperV-VMManager\logs\          # 默认日志目录，优先使用 D/E/F 等
 
 - 只有 C 盘时自动回退到 `%AppData%\HyperV-VMManager\logs`。
 - 日志与任务历史目录可以在“设置 → 日志与任务队列目录”中修改。
-- 远程密码保存在 Windows 凭据管理器（加密），不写入配置文件；可在计算机卡片上“忘记密码”。
+- 旧版本遗留的 `hosts.json` 不会再被读取或写入，可以安全删除。
 
 ## HTTP API 摘要
 
-在桌面端“设置 → 网页控制台”中查看监听地址与端口；API Key 在“设置 → API 访问”中创建。
+在桌面端“设置 → 网页服务端”中查看监听地址与端口；API Key 在“设置 → API 访问”中创建。
 
 ```
 GET    /api/v1/health                  健康检查（公开）
 GET    /api/v1/skill.md                AI 技能包（公开，Markdown）
-POST   /api/v1/auth/login              网页登录
-GET    /api/v1/hosts                   计算机列表
-GET    /api/v1/hosts/{id}              计算机详情
-GET    /api/v1/hosts/{id}/capacity     CPU / 内存 / 磁盘容量
-POST   /api/v1/hosts/{id}/connect      连接并切换计算机
-DELETE /api/v1/hosts/{id}/credential   删除已保存的密码
-GET    /api/v1/host                    当前主机信息
+POST   /api/v1/auth/captcha            获取滑块验证挑战（公开）
+POST   /api/v1/auth/captcha/verify     校验滑块位置，返回一次性登录 token（公开）
+POST   /api/v1/auth/login              网页登录（必须携带 captchaToken）
+GET    /api/v1/host                    本机信息
+GET    /api/v1/capabilities            主机能力（TPM / 安全启动 / 嵌套虚拟化等）
+GET    /api/v1/capacity                CPU / 内存 / 磁盘容量
 GET    /api/v1/switches                虚拟交换机列表
-GET    /api/v1/tunnel                  内置 frpc 状态
+GET    /api/v1/nat                     NAT 网络列表
+GET    /api/v1/fs/list?path=...        只读目录浏览（网页端选择路径用）
+GET    /api/v1/tunnel                  内网穿透状态
 GET    /api/v1/vms                     虚拟机列表
-POST   /api/v1/vms                     新建虚拟机（可 ?hostId=）
-POST   /api/v1/vms/{name}/clone         克隆虚拟机（可 ?hostId=）
+POST   /api/v1/vms                     新建虚拟机
+POST   /api/v1/vms/{name}/clone         克隆虚拟机
 PATCH  /api/v1/vms/{name}              编辑虚拟机
 DELETE /api/v1/vms/{name}?deleteFiles=true
 POST   /api/v1/vms/{name}/power        电源操作
@@ -181,6 +202,8 @@ GET    /api/v1/tasks                   任务列表
 GET    /api/v1/tasks/{id}              任务详情（状态 / 进度 / 日志）
 GET    /api/v1/tasks/stats             任务统计
 POST   /api/v1/tasks/{id}/cancel       取消任务
+GET    /api/v1/portforwards            端口转发规则
+POST   /api/v1/portforwards/reconcile   立即重算端口转发
 ```
 
 应用内“API 文档”页面还提供 **一键复制 AI 提示词** 与 **下载技能包**，也可以直接访问
@@ -247,27 +270,25 @@ curl -H "Authorization: Bearer <key>" \
 
 ```
 main.go                       Wails 装配、无边框窗口、系统托盘、关闭行为
-internal/hyperv/              Hyper-V 客户端、PowerShell/远程 WinRM 执行层、环境检测
+internal/hyperv/              Hyper-V 客户端、PowerShell 执行层、环境检测、能力探测
 internal/tasks/               单 worker 任务队列与持久化
 internal/hosts/               主机配置存储
 internal/service/             Wails 绑定门面、任务提交、API Key、设置
 internal/portforward/         端口转发规则存储（可绑定虚拟机、跟随 IP）
 internal/tunnel/              frpc 客户端封装、粘贴配置解析、自建服务端探测
-internal/httpapi/             内置网页控制台 / HTTP API / 登录会话
+internal/httpapi/             内置网页控制台 / HTTP API / 登录会话 / 滑块验证
 internal/settings/            设置读写与迁移
 tunnelserver/                 独立的内网穿透服务端（frps 封装 + 检测接口）
-frontend/src/pages/           总览、计算机、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
+frontend/src/pages/           总览、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
 docs/architecture.md          总体设计与 API
-docs/roadmap.md               多主机、端口映射、网页访问、内网穿透设计
+docs/roadmap.md               端口映射、网页访问、内网穿透设计
 ```
 
 ## 已知限制
 
-- 远程连接依赖 WinRM；失败通常是 WinRM 未启用、凭据权限不足或防火墙/TrustedHosts 配置问题。
-- 远程模式下不能浏览远程磁盘目录，镜像/ISO/存储路径需要手动输入。
-- 远程密码默认只保存在当前会话；勾选“记住密码”后会加密保存到 Windows 凭据管理器，重启应用仍可直接连接。
+- 当前版本固定管理本机，不提供远程主机切换和远程 VMConnect；网页端也不能启动 VMConnect，需要到桌面端连接控制台。- 网页端不能打开宿主机的文件选择器，镜像/ISO/存储路径需要手动输入绝对路径。
 - 克隆使用 `Export-VM` + `Import-VM`，需要足够的临时磁盘空间，耗时会随虚拟硬盘大小增加。
-- 取消运行中的任务会终止 PowerShell 进程或远程会话，可能留下部分导出/导入文件。
+- 取消运行中的任务会终止 PowerShell 进程，可能留下部分导出/导入文件。
 - 端口映射使用 Windows NAT + portproxy（仅 TCP），可绑定虚拟机并自动跟随 IP；内置 frp 穿透需要可访问的 frps 服务器或自建 `hv-tunnelserver`。
 - 请勿在家庭版 Windows 上使用；应用会提示升级到支持 Hyper-V 的版本。
 

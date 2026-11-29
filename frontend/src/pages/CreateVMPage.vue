@@ -2,44 +2,80 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useMessage } from "naive-ui";
-import { FolderOutline, AddCircleOutline, ServerOutline } from "@vicons/ionicons5";
+import { FolderOutline, AddCircleOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
-import HostConnectModal from "../components/HostConnectModal.vue";
-import { HyperVService, errorMessage } from "../api";
-import type { CreateRequest, HostCapacity, HostItem, VirtualSwitch } from "../api";
+import ServerPathPicker from "../components/ServerPathPicker.vue";
+import { HyperVService, errorMessage, isWebMode } from "../api";
+import type { CreateRequest, HostCapacity, VirtualSwitch } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
-import { useHostsStore } from "../stores/hosts";
 import { formatMB, switchTypeLabel } from "../utils/format";
+import { supportsNestedVirtualization } from "../utils/capabilities";
 
 const router = useRouter();
 const message = useMessage();
 const app = useAppStore();
 const taskStore = useTaskStore();
-const hosts = useHostsStore();
-
-const targetHostID = ref("");
-const targetHost = computed(
-  () => hosts.items.find((item) => item.id === targetHostID.value) ?? app.activeHost
-);
-const isRemote = computed(() => !!targetHost.value && !targetHost.value.isLocal);
-const hostOptions = computed(() =>
-  hosts.items.map((item) => ({
-    label: `${item.name}${item.isLocal ? "（本机）" : "（" + item.address + "）"}${item.connected ? "" : " · 未连接"}`,
-    value: item.id,
-  }))
-);
 
 const step = ref(0);
 const submitting = ref(false);
 const switches = ref<VirtualSwitch[]>([]);
 const defaultsApplied = ref(false);
-const showHostConnect = ref(false);
-const connectTarget = ref<HostItem | null>(null);
-const pendingSubmit = ref(false);
 const targetCapacity = ref<HostCapacity | null>(null);
 const capacityLoading = ref(false);
+const nestedSupported = computed(() =>
+  supportsNestedVirtualization(app.capabilities, app.hostInfo)
+);
+
+// 网页端没有操作系统文件对话框，用内置的目录浏览弹窗选择宿主机路径。
+const showPicker = ref(false);
+const pickerMode = ref<"directory" | "file">("directory");
+const pickerTitle = ref("选择目录");
+const pickerInitial = ref("");
+const pickerExtensions = ref<string[]>([]);
+const pickerTarget = ref<"directory" | "diskDirectory" | "imagePath" | "isoPath">("directory");
+
+function openServerPicker(
+  target: "directory" | "diskDirectory" | "imagePath" | "isoPath"
+) {
+  pickerTarget.value = target;
+  pickerMode.value = target === "directory" || target === "diskDirectory" ? "directory" : "file";
+  pickerExtensions.value =
+    target === "isoPath" ? [".iso"] : target === "imagePath" ? [".vhdx", ".vhd"] : [];
+  pickerTitle.value =
+    target === "directory"
+      ? "选择虚拟机存储根目录"
+      : target === "diskDirectory"
+        ? "选择虚拟硬盘存放目录"
+        : target === "imagePath"
+          ? "选择系统镜像"
+          : "选择安装 ISO";
+  pickerInitial.value =
+    (target === "directory" ? form.directory : target === "diskDirectory" ? form.diskDirectory : target === "imagePath" ? form.imagePath : form.isoPath) ||
+    form.diskDirectory ||
+    form.directory ||
+    app.settings?.storageRoot ||
+    "C:\\";
+  showPicker.value = true;
+}
+
+function onPickerSelect(value: string) {
+  switch (pickerTarget.value) {
+    case "directory":
+      form.directory = value;
+      break;
+    case "diskDirectory":
+      form.diskDirectory = value;
+      break;
+    case "imagePath":
+      form.imagePath = value;
+      break;
+    case "isoPath":
+      form.isoPath = value;
+      break;
+  }
+}
 
 const form = reactive({
   name: "",
@@ -193,14 +229,10 @@ function onDriveChange(drive: string) {
   form.directory = `${drive}\\${rest || "VMs"}`;
 }
 
-async function loadCapacity(hostID: string) {
-  if (!hostID) {
-    targetCapacity.value = null;
-    return;
-  }
+async function loadCapacity() {
   capacityLoading.value = true;
   try {
-    targetCapacity.value = await HyperVService.GetHostCapacity(hostID);
+    targetCapacity.value = await HyperVService.GetHostCapacity();
   } catch {
     targetCapacity.value = null;
   } finally {
@@ -209,8 +241,8 @@ async function loadCapacity(hostID: string) {
 }
 
 async function browseDiskDirectory() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的绝对路径");
+  if (isWebMode) {
+    openServerPicker("diskDirectory");
     return;
   }
   try {
@@ -272,8 +304,8 @@ function previous() {
 }
 
 async function browseDirectory() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的绝对路径");
+  if (isWebMode) {
+    openServerPicker("directory");
     return;
   }
   try {
@@ -288,8 +320,8 @@ async function browseDirectory() {
 }
 
 async function browseImage() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的镜像路径");
+  if (isWebMode) {
+    openServerPicker("imagePath");
     return;
   }
   try {
@@ -306,8 +338,8 @@ async function browseImage() {
 }
 
 async function browseISO() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的 ISO 路径");
+  if (isWebMode) {
+    openServerPicker("isoPath");
     return;
   }
   try {
@@ -332,17 +364,6 @@ async function submit() {
       return;
     }
   }
-  const host = hosts.items.find((item) => item.id === targetHostID.value);
-  if (!host) {
-    message.warning("请选择目标计算机");
-    return;
-  }
-  if (!host.connected) {
-    pendingSubmit.value = true;
-    await ensureHostConnected(host);
-    return;
-  }
-
   submitting.value = true;
   try {
     const request: CreateRequest = {
@@ -365,10 +386,10 @@ async function submit() {
       diskSizeGB: Number(form.diskSizeGB),
       isoPath: form.isoPath.trim(),
       disableCheckpoints: form.disableCheckpoints,
-      nestedVirtualization: form.nestedVirtualization,
+      nestedVirtualization: nestedSupported.value ? form.nestedVirtualization : false,
     };
-    const task = await HyperVService.SubmitCreate(targetHostID.value, request);
-    message.success(`新建任务已提交到 ${host.name}${task ? `（${task.id}）` : ""}`);
+    const task = await HyperVService.SubmitCreate(request);
+    message.success(`新建任务已提交到本机${task ? `（${task.id}）` : ""}`);
     void taskStore.fetch();
     void router.push("/tasks");
   } catch (err) {
@@ -379,61 +400,16 @@ async function submit() {
 }
 
 async function loadSwitches() {
-  const hostID = targetHostID.value;
-  if (!hostID) {
-    switches.value = [];
-    return;
-  }
   try {
-    switches.value = (await HyperVService.ListSwitchesForHost(hostID)) ?? [];
+    switches.value = (await HyperVService.ListSwitches()) ?? [];
   } catch {
     switches.value = [];
   }
 }
 
-async function onTargetHostChange(value: string) {
-  targetHostID.value = value;
-  form.switchName = "";
-  const host = hosts.items.find((item) => item.id === value);
-  await ensureHostConnected(host);
-  await Promise.all([loadSwitches(), loadCapacity(value)]);
-}
-
-async function ensureHostConnected(host: HostItem | undefined): Promise<boolean> {
-  if (!host) return false;
-  if (host.isLocal || host.connected) return true;
-  if (host.passwordSaved) {
-    try {
-      await hosts.connect(host.id, "");
-      message.success(`已连接 ${host.name}`);
-      await hosts.fetch();
-      return true;
-    } catch {
-      // 保存的密码失效时，继续弹出密码框让用户重新输入。
-    }
-  }
-  connectTarget.value = host;
-  showHostConnect.value = true;
-  return false;
-}
-
-async function onHostConnected(host: HostItem) {
-  await hosts.fetch();
-  await loadSwitches();
-  if (pendingSubmit.value && host.id === targetHostID.value) {
-    pendingSubmit.value = false;
-    await submit();
-  }
-}
-
 onMounted(async () => {
   applyDefaults();
-  await hosts.fetch();
-  if (!targetHostID.value) {
-    targetHostID.value =
-      app.activeHost?.id || hosts.items.find((item) => item.isLocal)?.id || hosts.items[0]?.id || "";
-  }
-  await Promise.all([loadSwitches(), loadCapacity(targetHostID.value)]);
+  await Promise.all([loadSwitches(), loadCapacity()]);
 });
 </script>
 
@@ -441,11 +417,6 @@ onMounted(async () => {
   <PageHeader title="新建虚拟机" subtitle="从镜像或空硬盘创建，硬件配置可在提交前调整">
     <n-button size="small" @click="router.push('/vms')">返回虚拟机列表</n-button>
   </PageHeader>
-
-  <n-alert v-if="isRemote" type="warning" class="inline-error" title="目标计算机是远程主机">
-    新建任务会在远程主机「{{ targetHost?.name }}」上执行。存储目录、镜像和 ISO
-    必须填写该远程主机上的绝对路径，本机文件选择器已禁用。
-  </n-alert>
 
   <n-steps :current="step" size="small" style="margin-bottom: 18px">
     <n-step title="基本信息" description="名称、代数与位置" />
@@ -477,25 +448,10 @@ onMounted(async () => {
               </n-radio-group>
             </n-form-item>
           </div>
-          <n-form-item>
-            <template #label>
-              目标计算机
-              <HelpTip>
-                <p>新建任务会提交到所选计算机上执行，不会切换当前管理主机。</p>
-                <p>只有已经连接的主机可以被选择；未连接的主机请先到“计算机”页面连接。</p>
-              </HelpTip>
-            </template>
-            <n-select
-              v-model:value="targetHostID"
-              :options="hostOptions"
-              placeholder="选择目标计算机"
-              @update:value="onTargetHostChange"
-            />
-          </n-form-item>
           <n-form-item label="存储根目录">
             <div class="input-with-button">
               <n-input v-model:value="form.directory" placeholder="例如 D:\VMs" />
-              <n-button size="small" :disabled="isRemote" @click="browseDirectory">
+              <n-button size="small" @click="browseDirectory">
                 <template #icon>
                   <n-icon :component="FolderOutline" />
                 </template>
@@ -507,7 +463,7 @@ onMounted(async () => {
             <template #label>
               目标磁盘
               <HelpTip>
-                <p>选择虚拟机文件存放在哪个磁盘。列表显示目标计算机上的固定磁盘与可用空间。</p>
+                <p>选择虚拟机文件存放在哪个磁盘。列表显示这台电脑上的固定磁盘与可用空间。</p>
                 <p>如果目标磁盘空间不足，可以换一个磁盘，或在下一步把虚拟硬盘单独放到其他磁盘。</p>
               </HelpTip>
             </template>
@@ -547,6 +503,21 @@ onMounted(async () => {
             </n-radio-group>
           </n-form-item>
 
+          <n-form-item label="虚拟硬盘目录（可选）">
+            <div class="input-with-button">
+              <n-input
+                v-model:value="form.diskDirectory"
+                placeholder="留空则与虚拟机目录相同，或单独放到其他磁盘"
+              />
+              <n-button size="small" @click="browseDiskDirectory">
+                <template #icon>
+                  <n-icon :component="FolderOutline" />
+                </template>
+                浏览
+              </n-button>
+            </div>
+          </n-form-item>
+
           <n-form-item v-if="form.diskMode === 'new'" label="空硬盘大小（GB）">
             <n-input-number v-model:value="form.diskSizeGB" :min="1" :max="65536" style="width: 220px" />
           </n-form-item>
@@ -567,9 +538,9 @@ onMounted(async () => {
           <n-form-item v-else :label="form.diskMode === 'differencing' ? '父盘镜像（.vhdx / .vhd）' : '系统镜像（.vhdx / .vhd）'">
             <div class="input-with-button">
               <n-input v-model:value="form.imagePath" placeholder="选择已有的虚拟硬盘文件" />
-              <n-button size="small" :disabled="isRemote" @click="browseImage">
+              <n-button size="small" @click="browseImage">
                 <template #icon>
-                  <n-icon :component="ServerOutline" />
+                  <n-icon :component="FolderOutline" />
                 </template>
                 浏览
               </n-button>
@@ -586,7 +557,7 @@ onMounted(async () => {
             </template>
             <div class="input-with-button">
               <n-input v-model:value="form.isoPath" placeholder="选择系统安装 ISO，留空则不挂载" />
-              <n-button size="small" :disabled="isRemote" @click="browseISO">
+              <n-button size="small" @click="browseISO">
                 <template #icon>
                   <n-icon :component="AddCircleOutline" />
                 </template>
@@ -666,7 +637,7 @@ onMounted(async () => {
               </n-button>
             </div>
           </div>
-          <n-form-item>
+          <n-form-item v-if="nestedSupported">
             <template #label>
               嵌套虚拟化
               <HelpTip>
@@ -732,8 +703,8 @@ onMounted(async () => {
     <div class="summary-card">
       <div class="summary-title">配置摘要</div>
       <div class="summary-row">
-        <span class="key">目标计算机</span>
-        <span class="value">{{ targetHost?.name || "—" }}<template v-if="isRemote">（远程）</template></span>
+        <span class="key">执行主机</span>
+        <span class="value">{{ app.hostName }}</span>
       </div>
       <div class="summary-row">
         <span class="key">名称</span>
@@ -787,7 +758,7 @@ onMounted(async () => {
         <span class="key">检查点</span>
         <span class="value">{{ form.disableCheckpoints ? "禁用" : "启用" }}</span>
       </div>
-      <div class="summary-row">
+      <div v-if="nestedSupported" class="summary-row">
         <span class="key">嵌套虚拟化</span>
         <span class="value">{{ form.nestedVirtualization ? "开启" : "关闭" }}</span>
       </div>
@@ -807,10 +778,14 @@ onMounted(async () => {
       </div>
     </div>
   </div>
-  <HostConnectModal
-    v-model:show="showHostConnect"
-    :host="connectTarget"
-    @connected="onHostConnected"
+
+  <ServerPathPicker
+    v-model:show="showPicker"
+    :title="pickerTitle"
+    :mode="pickerMode"
+    :initial-path="pickerInitial"
+    :extensions="pickerExtensions"
+    @select="onPickerSelect"
   />
 </template>
 

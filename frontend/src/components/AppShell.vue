@@ -13,13 +13,12 @@ import {
   GlobeOutline,
   GridOutline,
   ListOutline,
-  ServerOutline,
   SettingsOutline,
   ShieldCheckmarkOutline,
   SwapHorizontalOutline,
 } from "@vicons/ionicons5";
 import { TaskFinished } from "../../bindings/events";
-import { HyperVService, errorMessage, isWebMode, webLogout, webMe } from "../api";
+import { HyperVService, errorMessage, isBrowserMode, isWebMode, webLogout, webMe } from "../api";
 import type { Task } from "../api";
 import { useAppStore } from "../stores/app";
 import { useVMStore } from "../stores/vms";
@@ -58,11 +57,6 @@ const menuOptions = computed<MenuOption[]>(() => [
         label: "总览",
         key: "/",
         icon: renderIcon(GridOutline),
-      },
-      {
-        label: "计算机",
-        key: "/hosts",
-        icon: renderIcon(ServerOutline),
       },
     ],
   },
@@ -175,7 +169,6 @@ function notifyTaskFinished(task: Task) {
 }
 
 let offTaskFinished: (() => void) | undefined;
-let offHostChanged: (() => void) | undefined;
 
 function onUnauthorized() {
   if (isWebMode) {
@@ -205,16 +198,6 @@ onMounted(async () => {
         notifyTaskFinished(event.data);
       }
     });
-    offHostChanged = Events.On("host:changed", async () => {
-      // 不同主机的虚拟机同名很常见，必须丢弃上一台主机的详情缓存。
-      vmStore.clear();
-      await Promise.all([
-        app.init(),
-        vmStore.fetch({ force: true }),
-        taskStore.fetch(),
-        setup.check({ force: true }),
-      ]);
-    });
   }
   window.addEventListener("hvvm:unauthorized", onUnauthorized);
 
@@ -237,7 +220,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   offTaskFinished?.();
-  offHostChanged?.();
   taskStore.stopEvents();
   window.removeEventListener("hvvm:unauthorized", onUnauthorized);
 });
@@ -253,18 +235,18 @@ async function restartElevated() {
 
 <template>
   <div class="app-root">
-    <TitleBar v-if="!isWebMode" />
+    <TitleBar v-if="!isBrowserMode" />
     <div class="shell">
     <aside class="sidebar">
-      <div class="sidebar-brand">
+      <div v-if="isBrowserMode" class="sidebar-brand">
         <img src="/logo.svg" class="brand-mark" alt="" />
         <div class="brand-text">
-          <div class="brand-title">Hyper-V 管理助手</div>
-          <div class="brand-subtitle">{{ app.hostName }}</div>
+          <div class="brand-title">Hyper-V 虚拟机管理助手</div>
+          <div class="brand-subtitle">网页控制台</div>
         </div>
       </div>
 
-      <div class="sidebar-nav">
+      <div class="sidebar-nav" :class="{ 'no-brand': !isBrowserMode }">
         <n-menu
           :options="menuOptions"
           :value="activeKey"
@@ -275,18 +257,13 @@ async function restartElevated() {
       </div>
 
       <div class="sidebar-footer">
-        <div class="sidebar-host" @click="router.push('/hosts')">
-          <span
-            class="role-dot"
-            :class="{ admin: app.activeHost?.connected || app.activeHost?.isLocal }"
-          ></span>
+        <div class="sidebar-host">
+          <span class="role-dot" :class="{ admin: app.isAdmin }"></span>
           <div class="sidebar-host-text">
-            <div class="sidebar-host-name">{{ app.activeHost?.name || "本机" }}</div>
-            <div class="sidebar-host-address">
-              {{ app.activeHost?.isLocal ? "本地 Hyper-V" : app.activeHost?.address || "未连接" }}
-            </div>
+            <div class="sidebar-host-name">{{ app.hostName }}</div>
+            <div class="sidebar-host-address">本地 Hyper-V</div>
           </div>
-          <n-icon :component="SwapHorizontalOutline" :size="14" />
+          <n-tag size="tiny" :bordered="false">{{ app.isAdmin ? "管理员" : "受限" }}</n-tag>
         </div>
         <div class="sidebar-version">
           <span>v{{ app.appVersion || "0.1.0" }}</span>
@@ -304,7 +281,7 @@ async function restartElevated() {
           当前进程不是以管理员身份运行。查看虚拟机可能受限，启动 / 克隆 / 新建 / 删除等操作会失败。
         </span>
         <span class="spacer"></span>
-        <n-button size="tiny" type="warning" ghost @click="restartElevated">
+        <n-button v-if="!isBrowserMode" size="tiny" type="warning" ghost @click="restartElevated">
           以管理员身份重启
         </n-button>
       </div>
@@ -355,6 +332,11 @@ async function restartElevated() {
   flex: 1;
   min-height: 0;
   height: auto;
+}
+
+/* 桌面端标题栏已经展示应用名称，侧栏不再重复品牌块；网页端没有标题栏，保留品牌。 */
+.sidebar-nav.no-brand {
+  padding-top: 12px;
 }
 
 .boot-screen {

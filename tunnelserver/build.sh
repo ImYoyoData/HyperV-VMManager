@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.6.0}"
 OUT="${OUT:-dist/tunnelserver}"
 mkdir -p "$OUT"
 

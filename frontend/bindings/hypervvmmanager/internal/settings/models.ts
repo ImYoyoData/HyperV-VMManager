@@ -23,7 +23,6 @@ export interface APIKey {
      * read | write | admin
      */
     "permission": string;
-    "hostIDs"?: string[] | null;
     "createdAt"?: string;
     "lastUsedAt"?: string;
 }

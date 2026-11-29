@@ -19,8 +19,6 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"hypervvmmanager/internal/applog"
-	"hypervvmmanager/internal/credentials"
-	"hypervvmmanager/internal/hosts"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/portforward"
@@ -30,39 +28,44 @@ import (
 )
 
 const (
-	appVersion   = "0.5.0"
+	appVersion   = "0.6.0"
 	wailsVersion = "3.1.0"
+	// localHostID 是任务历史里用来标识本机的固定值。
+	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
+	localHostID = "local"
 )
 
 // Bootstrap 是前端启动时一次性获取的聚合数据。
 type Bootstrap struct {
-	Settings     settings.Settings `json:"settings"`
-	HostInfo     *hyperv.HostInfo  `json:"hostInfo,omitempty"`
-	HostError    string            `json:"hostError,omitempty"`
-	VMError      string            `json:"vmError,omitempty"`
-	VMCount      int               `json:"vmCount"`
-	RunningCount int               `json:"runningCount"`
-	IsAdmin      bool              `json:"isAdmin"`
-	DataDir      string            `json:"dataDir"`
-	API          httpapi.Status    `json:"api"`
-	Tunnel       tunnel.Status     `json:"tunnel"`
-	TaskStats    tasks.Stats       `json:"taskStats"`
-	ActiveHost   *hosts.Item       `json:"activeHost,omitempty"`
-	AppVersion   string            `json:"appVersion"`
-	WailsVersion string            `json:"wailsVersion"`
+	Settings     settings.Settings        `json:"settings"`
+	HostInfo     *hyperv.HostInfo         `json:"hostInfo,omitempty"`
+	HostError    string                   `json:"hostError,omitempty"`
+	VMError      string                   `json:"vmError,omitempty"`
+	VMCount      int                      `json:"vmCount"`
+	RunningCount int                      `json:"runningCount"`
+	IsAdmin      bool                     `json:"isAdmin"`
+	DataDir      string                   `json:"dataDir"`
+	API          httpapi.Status           `json:"api"`
+	Tunnel       tunnel.Status            `json:"tunnel"`
+	TaskStats    tasks.Stats              `json:"taskStats"`
+	Capabilities *hyperv.HostCapabilities `json:"capabilities,omitempty"`
+	AppVersion   string                   `json:"appVersion"`
+	WailsVersion string                   `json:"wailsVersion"`
 }
 
 // HyperVService 是 Wails 绑定门面，同时实现 httpapi.Backend。
 type HyperVService struct {
-	queue     *tasks.Queue
-	settings  *settings.Store
-	hostStore *hosts.Store
-	api       *httpapi.Server
-	tunnel    *tunnel.Runner
+	queue    *tasks.Queue
+	settings *settings.Store
+	api      *httpapi.Server
+	tunnel   *tunnel.Runner
+	client   *hyperv.Client
 
-	mu           sync.RWMutex
-	clients      map[string]*hyperv.Client
-	activeHostID string
+	startOnce sync.Once
+
+	capMu        sync.Mutex
+	capabilities *hyperv.HostCapabilities
+	capReadAt    time.Time
 
 	profileMu      sync.Mutex
 	profileRunners map[string]*tunnel.Runner
@@ -77,15 +80,12 @@ type HyperVService struct {
 }
 
 // New 组装服务并注册任务执行器。
-func New(queue *tasks.Queue, store *settings.Store, hostStore *hosts.Store) *HyperVService {
-	local := hyperv.NewClientForTarget(hyperv.LocalTarget())
+func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 	s := &HyperVService{
 		queue:           queue,
 		settings:        store,
-		hostStore:       hostStore,
 		tunnel:          tunnel.New(),
-		clients:         map[string]*hyperv.Client{hosts.LocalID: local},
-		activeHostID:    hosts.LocalID,
+		client:          hyperv.NewClient(),
 		profileRunners:  map[string]*tunnel.Runner{},
 		profileConfigs:  map[string]settings.TunnelProfile{},
 		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
@@ -100,356 +100,29 @@ func (s *HyperVService) AttachAPI(api *httpapi.Server) {
 	s.api = api
 }
 
+// currentClient 返回本机 Hyper-V 客户端。
 func (s *HyperVService) currentClient() *hyperv.Client {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if client := s.clients[s.activeHostID]; client != nil {
-		return client
-	}
-	return s.clients[hosts.LocalID]
+	return s.client
 }
 
-func (s *HyperVService) clientForHost(hostID string) (*hyperv.Client, error) {
-	if strings.TrimSpace(hostID) == "" {
-		hostID = hosts.LocalID
+// GetCapabilities 返回宿主机支持的高级能力，并做短时缓存。
+// 前端用它决定显示哪些配置项，避免提交后才报“不支持”。
+func (s *HyperVService) GetCapabilities() *hyperv.HostCapabilities {
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	if s.capabilities != nil && time.Since(s.capReadAt) < 2*time.Minute {
+		return s.capabilities
 	}
-	s.mu.RLock()
-	client := s.clients[hostID]
-	s.mu.RUnlock()
-	if client != nil {
-		return client, nil
-	}
-
-	// 连接缓存不存在时，尝试用 Windows 凭据管理器里保存的密码自动连接。
-	// 这样新建、克隆、编辑等操作在应用重启后仍然可以直接使用。
-	profile, err := s.hostStore.Get(hostID)
-	if err != nil {
-		return nil, err
-	}
-	if profile.Address == "" {
-		return nil, fmt.Errorf("主机尚未连接: %s", hostID)
-	}
-	username := profile.Username
-	password := ""
-	if storedUser, storedPass, ok := credentials.Load(profile.Address); ok {
-		username = storedUser
-		password = storedPass
-	} else if strings.TrimSpace(username) != "" {
-		return nil, fmt.Errorf("远程主机 %s 尚未连接，请先在“计算机”页面输入密码连接", profile.Address)
-	}
-
-	autoClient := hyperv.NewClientForTarget(hyperv.Target{
-		ID:             profile.ID,
-		Name:           profile.Name,
-		ComputerName:   profile.Address,
-		Port:           profile.Port,
-		UseSSL:         profile.UseSSL,
-		Username:       username,
-		Password:       password,
-		Authentication: profile.Authentication,
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	if _, err := autoClient.TestConnection(ctx); err != nil {
-		return nil, fmt.Errorf("自动连接远程主机 %s 失败: %w", profile.Address, err)
-	}
-
-	s.mu.Lock()
-	if s.clients[hostID] == nil {
-		s.clients[hostID] = autoClient
-	}
-	client = s.clients[hostID]
-	s.mu.Unlock()
-	return client, nil
-}
-
-func (s *HyperVService) activeHostIDValue() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.activeHostID == "" {
-		return hosts.LocalID
-	}
-	return s.activeHostID
-}
-
-func (s *HyperVService) isRemote() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	client := s.clients[s.activeHostID]
-	return client != nil && !client.Target().IsLocal()
-}
-
-func (s *HyperVService) hostItem(profile hosts.Profile) hosts.Item {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return hosts.Item{
-		ID:              profile.ID,
-		Name:            profile.Name,
-		Address:         profile.Address,
-		Port:            profile.Port,
-		UseSSL:          profile.UseSSL,
-		Username:        profile.Username,
-		Authentication:  profile.Authentication,
-		IsLocal:         profile.Address == "",
-		Connected:       s.clients[profile.ID] != nil,
-		Active:          s.activeHostID == profile.ID,
-		PasswordSaved:   profile.Address != "" && credentials.Saved(profile.Address),
-		LastConnectedAt: profile.LastConnectedAt,
-	}
-}
-
-// ListHosts 返回主机配置与连接状态。
-func (s *HyperVService) ListHosts() ([]hosts.Item, error) {
-	profiles := s.hostStore.List()
-	items := make([]hosts.Item, 0, len(profiles))
-	for _, profile := range profiles {
-		items = append(items, s.hostItem(profile))
-	}
-	return items, nil
-}
-
-// GetActiveHost 返回当前主机。
-func (s *HyperVService) GetActiveHost() (*hosts.Item, error) {
-	id := s.activeHostIDValue()
-	profile, err := s.hostStore.Get(id)
+	caps, err := s.client.Capabilities(ctx)
 	if err != nil {
-		profile, err = s.hostStore.Get(hosts.LocalID)
-		if err != nil {
-			return nil, err
-		}
+		applog.Warn("读取主机能力失败: %v", err)
+		return s.capabilities
 	}
-	item := s.hostItem(*profile)
-	return &item, nil
-}
-
-// AddHost 新增远程主机配置（不连接）。
-func (s *HyperVService) AddHost(request hosts.Request) (*hosts.Item, error) {
-	profile, err := s.hostStore.Add(request)
-	if err != nil {
-		return nil, err
-	}
-	item := s.hostItem(profile)
-	return &item, nil
-}
-
-// UpdateHost 修改远程主机配置。
-func (s *HyperVService) UpdateHost(request hosts.Request) (*hosts.Item, error) {
-	oldProfile, _ := s.hostStore.Get(request.ID)
-	profile, err := s.hostStore.Update(request)
-	if err != nil {
-		return nil, err
-	}
-	// 地址变化后旧地址保存的凭据不再适用。
-	if oldProfile != nil && oldProfile.Address != "" &&
-		!strings.EqualFold(oldProfile.Address, profile.Address) {
-		_ = credentials.Delete(oldProfile.Address)
-	}
-	// 只有连接参数变化时才丢弃已建立的会话；仅修改显示名称不应
-	// 让当前主机断开并切回本机。
-	wasActive := s.activeHostIDValue() == profile.ID
-	if oldProfile == nil || !sameConnectionProfile(*oldProfile, profile) {
-		s.mu.Lock()
-		delete(s.clients, profile.ID)
-		if s.activeHostID == profile.ID {
-			s.activeHostID = hosts.LocalID
-		}
-		s.mu.Unlock()
-	}
-	item := s.hostItem(profile)
-	// 非当前主机的配置变化不需要让所有页面重新加载。
-	if wasActive {
-		s.emitHostChanged()
-	}
-	return &item, nil
-}
-
-func sameConnectionProfile(a, b hosts.Profile) bool {
-	return strings.EqualFold(strings.TrimSpace(a.Address), strings.TrimSpace(b.Address)) &&
-		a.Port == b.Port &&
-		a.UseSSL == b.UseSSL &&
-		strings.EqualFold(strings.TrimSpace(a.Username), strings.TrimSpace(b.Username)) &&
-		normalizeAuth(a.Authentication) == normalizeAuth(b.Authentication)
-}
-
-func normalizeAuth(value string) string {
-	auth := strings.ToLower(strings.TrimSpace(value))
-	if auth == "" {
-		return "default"
-	}
-	return auth
-}
-
-// RemoveHost 删除远程主机配置并断开缓存。
-func (s *HyperVService) RemoveHost(id string) error {
-	profile, _ := s.hostStore.Get(id)
-	if err := s.hostStore.Remove(id); err != nil {
-		return err
-	}
-	if profile != nil && profile.Address != "" {
-		_ = credentials.Delete(profile.Address)
-	}
-	wasActive := s.activeHostIDValue() == id
-	s.mu.Lock()
-	delete(s.clients, id)
-	if s.activeHostID == id {
-		s.activeHostID = hosts.LocalID
-	}
-	s.mu.Unlock()
-	if wasActive {
-		s.emitHostChanged()
-	}
-	return nil
-}
-
-// ConnectHost 连接远程主机并设为当前主机；本机直接切换。
-// password 为空时会优先使用 Windows 凭据管理器里已保存的密码；
-// remember 为 true 时会把本次密码保存到凭据管理器，供下次直接连接和
-// VMConnect / Hyper-V 管理器复用。
-func (s *HyperVService) ConnectHost(id string, password string, remember bool) (*hosts.Item, error) {
-	profile, err := s.hostStore.Get(id)
-	if err != nil {
-		return nil, err
-	}
-
-	if profile.Address == "" {
-		s.mu.Lock()
-		if s.clients[hosts.LocalID] == nil {
-			s.clients[hosts.LocalID] = hyperv.NewClientForTarget(hyperv.LocalTarget())
-		}
-		s.activeHostID = hosts.LocalID
-		s.mu.Unlock()
-		item := s.hostItem(*profile)
-		s.emitHostChanged()
-		return &item, nil
-	}
-
-	// 已经连接过且没有提供新密码时，直接切换。
-	if password == "" {
-		s.mu.RLock()
-		existing := s.clients[id]
-		s.mu.RUnlock()
-		if existing != nil {
-			s.mu.Lock()
-			s.activeHostID = id
-			s.mu.Unlock()
-			item := s.hostItem(*profile)
-			s.emitHostChanged()
-			return &item, nil
-		}
-	}
-
-	providedPassword := strings.TrimSpace(password) != ""
-	username := profile.Username
-	if !providedPassword {
-		if storedUser, storedPass, ok := credentials.Load(profile.Address); ok {
-			username = storedUser
-			password = storedPass
-		}
-	}
-	if password == "" && strings.TrimSpace(username) != "" {
-		return nil, errors.New("请输入远程主机密码，或在连接时勾选“记住密码”")
-	}
-
-	target := hyperv.Target{
-		ID:             profile.ID,
-		Name:           profile.Name,
-		ComputerName:   profile.Address,
-		Port:           profile.Port,
-		UseSSL:         profile.UseSSL,
-		Username:       username,
-		Password:       password,
-		Authentication: profile.Authentication,
-	}
-	client := hyperv.NewClientForTarget(target)
-
-	applog.Info("连接主机 %s (%s)，用户 %s", profile.Name, profile.Address, username)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	info, err := client.TestConnection(ctx)
-	if err != nil {
-		applog.Error("连接主机 %s 失败: %v", profile.Address, err)
-		return nil, fmt.Errorf("连接远程主机 %s 失败: %w", profile.Address, err)
-	}
-
-	s.mu.Lock()
-	s.clients[id] = client
-	s.activeHostID = id
-	s.mu.Unlock()
-	s.hostStore.MarkConnected(id)
-	profile.LastConnectedAt = time.Now().Format(time.RFC3339)
-	applog.Info("已连接主机 %s (%s)", profile.Name, profile.Address)
-
-	switch {
-	case remember && password != "" && strings.TrimSpace(username) != "":
-		credUser := username
-		// 使用远程主机的本地账户格式，VMConnect / Hyper-V 管理器才能直接用。
-		if info != nil && info.ComputerName != "" && info.UserName != "" {
-			credUser = info.ComputerName + `\` + info.UserName
-		}
-		_ = credentials.Save(profile.Address, credUser, password)
-	case !remember && providedPassword:
-		_ = credentials.Delete(profile.Address)
-	}
-
-	item := s.hostItem(*profile)
-	s.emitHostChanged()
-	return &item, nil
-}
-
-// ForgetHostCredential 删除远程主机在 Windows 凭据管理器中保存的密码。
-func (s *HyperVService) ForgetHostCredential(id string) error {
-	profile, err := s.hostStore.Get(id)
-	if err != nil {
-		return err
-	}
-	if profile.Address == "" {
-		return nil
-	}
-	return credentials.Delete(profile.Address)
-}
-
-// FixRemoteWinRM 在本机修复 WinRM 客户端配置：启动 WinRM 服务并把远程主机
-// 加入 TrustedHosts。非管理员运行时会弹出 UAC 请求提权。
-func (s *HyperVService) FixRemoteWinRM(host string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	return hyperv.FixClientWinRM(ctx, host)
-}
-
-// SaveHostCredential 把远程主机凭据写入 Windows 凭据管理器，供 VMConnect 与
-// Hyper-V 管理器复用；密码不会写入应用设置文件。
-func (s *HyperVService) SaveHostCredential(host, username, password string) error {
-	return hyperv.SaveHostCredential(host, username, password)
-}
-
-// SetActiveHost 切换到已连接的主机。
-func (s *HyperVService) SetActiveHost(id string) (*hosts.Item, error) {
-	profile, err := s.hostStore.Get(id)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.clients[id] == nil {
-		s.mu.Unlock()
-		return nil, errors.New("该主机尚未连接，请先连接")
-	}
-	s.activeHostID = id
-	s.mu.Unlock()
-	item := s.hostItem(*profile)
-	s.emitHostChanged()
-	// 端口转发针对当前计算机，切换主机后立即重新解析虚拟机 IP 并更新。
-	go s.reconcilePortForwards(context.Background(), false)
-	return &item, nil
-}
-
-func (s *HyperVService) emitHostChanged() {
-	app := application.Get()
-	if app == nil {
-		return
-	}
-	if item, err := s.GetActiveHost(); err == nil {
-		app.Event.Emit("host:changed", item)
-	}
+	s.capabilities = caps
+	s.capReadAt = time.Now()
+	return caps
 }
 
 // ServiceStartup 由 Wails 在应用启动时调用。
@@ -470,24 +143,36 @@ func (s *HyperVService) ServiceStartup(ctx context.Context, _ application.Servic
 			}
 		})
 	}
-	s.queue.Start(ctx)
-
-	cfg := s.settings.Get()
-	_ = applog.Init(cfg.LogDir)
-	applog.Info("应用启动，版本 %s，日志目录 %s", appVersion, cfg.LogDir)
-	if s.api != nil {
-		s.api.Apply(httpapi.Config{
-			Enabled:       cfg.Web.Enabled,
-			ListenAddress: cfg.Web.ListenAddress,
-			Port:          cfg.Web.Port,
-			Username:      cfg.Web.Username,
-			Password:      cfg.Web.Password,
-			APIKeys:       cfg.APIKeys,
-		})
-	}
-	s.applyTunnelProfiles(cfg.TunnelProfiles)
-	s.startPortForwardWatcher()
+	s.startCommon(ctx)
 	return nil
+}
+
+// StartHeadless 在纯服务器模式下启动任务队列、HTTP API、内网穿透和端口转发，
+// 不依赖 Wails 窗口或原生事件循环。
+func (s *HyperVService) StartHeadless(ctx context.Context) {
+	s.startCommon(ctx)
+}
+
+func (s *HyperVService) startCommon(ctx context.Context) {
+	s.startOnce.Do(func() {
+		s.queue.Start(ctx)
+
+		cfg := s.settings.Get()
+		_ = applog.Init(cfg.LogDir)
+		applog.Info("应用启动，版本 %s，日志目录 %s", appVersion, cfg.LogDir)
+		if s.api != nil {
+			s.api.Apply(httpapi.Config{
+				Enabled:       cfg.Web.Enabled,
+				ListenAddress: cfg.Web.ListenAddress,
+				Port:          cfg.Web.Port,
+				Username:      cfg.Web.Username,
+				Password:      cfg.Web.Password,
+				APIKeys:       cfg.APIKeys,
+			})
+		}
+		s.applyTunnelProfiles(cfg.TunnelProfiles)
+		s.startPortForwardWatcher()
+	})
 }
 
 // GetDataDirectory 返回应用数据目录。
@@ -534,10 +219,7 @@ func (s *HyperVService) registerHandlers() {
 		if err := json.Unmarshal(payload, &task); err != nil {
 			return nil, fmt.Errorf("任务参数无效: %w", err)
 		}
-		client, err := s.clientForHost(task.HostID)
-		if err != nil {
-			return nil, err
-		}
+		client := s.client
 		req := task.Request
 		rep.Log("克隆源虚拟机 %s -> %s", req.SourceName, req.NewName)
 		if err := client.Clone(ctx, req, rep.Progress); err != nil {
@@ -551,10 +233,7 @@ func (s *HyperVService) registerHandlers() {
 		if err := json.Unmarshal(payload, &task); err != nil {
 			return nil, fmt.Errorf("任务参数无效: %w", err)
 		}
-		client, err := s.clientForHost(task.HostID)
-		if err != nil {
-			return nil, err
-		}
+		client := s.client
 		req := task.Request
 		rep.Log("新建虚拟机 %s（第 %d 代）", req.Name, req.Generation)
 		if err := client.Create(ctx, req, rep.Progress); err != nil {
@@ -568,10 +247,7 @@ func (s *HyperVService) registerHandlers() {
 		if err := json.Unmarshal(payload, &req); err != nil {
 			return nil, fmt.Errorf("任务参数无效: %w", err)
 		}
-		client, err := s.clientForHost(req.HostID)
-		if err != nil {
-			return nil, err
-		}
+		client := s.client
 		rep.Log("编辑虚拟机 %s", req.Name)
 		if err := client.Update(ctx, req.Name, req.Request, rep.Progress); err != nil {
 			return nil, err
@@ -584,10 +260,7 @@ func (s *HyperVService) registerHandlers() {
 		if err := json.Unmarshal(payload, &req); err != nil {
 			return nil, fmt.Errorf("任务参数无效: %w", err)
 		}
-		client, err := s.clientForHost(req.HostID)
-		if err != nil {
-			return nil, err
-		}
+		client := s.client
 		rep.Log("删除虚拟机 %s", req.Name)
 		if err := client.Delete(ctx, req.Name, req.DeleteFiles, rep.Progress); err != nil {
 			return nil, err
@@ -600,10 +273,7 @@ func (s *HyperVService) registerHandlers() {
 		if err := json.Unmarshal(payload, &req); err != nil {
 			return nil, fmt.Errorf("任务参数无效: %w", err)
 		}
-		client, err := s.clientForHost(req.HostID)
-		if err != nil {
-			return nil, err
-		}
+		client := s.client
 		action := hyperv.PowerAction(req.Action)
 		rep.Log("%s虚拟机 %s", hyperv.PowerActionLabel(action), req.Name)
 		if err := client.Power(ctx, req.Name, action); err != nil {
@@ -656,15 +326,16 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 	if s.api != nil {
 		bootstrap.API = s.api.Status()
 	}
-	if active, err := s.GetActiveHost(); err == nil {
-		bootstrap.ActiveHost = active
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		bootstrap.Capabilities = s.GetCapabilities()
+	}()
 	go func() {
 		defer wg.Done()
 		info, err := s.currentClient().HostInfo(ctx)
@@ -699,17 +370,6 @@ func (s *HyperVService) GetHostInfo() (*hyperv.HostInfo, error) {
 	return s.currentClient().HostInfo(ctx)
 }
 
-// SetLocalUserPassword 通过当前 WinRM 连接修改远程主机本地账户密码。
-func (s *HyperVService) SetLocalUserPassword(req hyperv.SetLocalUserPasswordRequest) error {
-	client := s.currentClient()
-	if client.Target().IsLocal() {
-		return errors.New("只支持修改远程主机的本地账户密码，本机账户请使用 Windows 设置或 net user")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	return client.SetLocalUserPassword(ctx, req)
-}
-
 // GetEnvironmentStatus 检查 Windows 版本、虚拟化、Hyper-V 组件与增强会话。
 func (s *HyperVService) GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -731,23 +391,9 @@ func (s *HyperVService) ListVMSummaries() ([]hyperv.VM, error) {
 	return s.currentClient().ListVMSummaries(ctx)
 }
 
-// ListVMsForHost 返回指定主机的虚拟机列表（用于新建/克隆时选择目标计算机）。
-func (s *HyperVService) ListVMsForHost(hostID string) ([]hyperv.VM, error) {
-	client, err := s.clientForHost(hostID)
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	return client.ListVMs(ctx)
-}
-
-// GetHostCapacity 汇总指定主机的 CPU / 内存 / 磁盘分配与剩余情况。
-func (s *HyperVService) GetHostCapacity(hostID string) (*hyperv.HostCapacity, error) {
-	client, err := s.clientForHost(hostID)
-	if err != nil {
-		return nil, err
-	}
+// GetHostCapacity 汇总本机的 CPU / 内存 / 磁盘分配与剩余情况。
+func (s *HyperVService) GetHostCapacity() (*hyperv.HostCapacity, error) {
+	client := s.client
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -783,9 +429,9 @@ func (s *HyperVService) GetHostCapacity(hostID string) (*hyperv.HostCapacity, er
 		return nil, vmsError
 	}
 	capacity := &hyperv.HostCapacity{
-		HostID:            hostID,
+		HostID:            localHostID,
 		Name:              info.ComputerName,
-		IsLocal:           client.Target().IsLocal(),
+		IsLocal:           true,
 		LogicalProcessors: info.LogicalProcessors,
 		TotalMemoryMB:     info.TotalMemoryMB,
 	}
@@ -809,35 +455,6 @@ func (s *HyperVService) GetHostCapacity(hostID string) (*hyperv.HostCapacity, er
 	return capacity, nil
 }
 
-// ListSwitchesForHost 返回指定主机的虚拟交换机。
-func (s *HyperVService) ListSwitchesForHost(hostID string) ([]hyperv.VirtualSwitch, error) {
-	client, err := s.clientForHost(hostID)
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	return client.ListSwitches(ctx)
-}
-
-// SuggestCloneDirectoryForHost 返回指定主机上源虚拟机的所在目录。
-func (s *HyperVService) SuggestCloneDirectoryForHost(hostID string, sourceName string) (string, error) {
-	client, err := s.clientForHost(hostID)
-	if err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	vm, err := client.GetVM(ctx, sourceName)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(vm.Path) == "" {
-		return "", errors.New("无法获取源虚拟机路径")
-	}
-	return filepath.Dir(vm.Path), nil
-}
-
 // GetVM 返回单个虚拟机详情。
 func (s *HyperVService) GetVM(name string) (*hyperv.VM, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -859,8 +476,8 @@ func (s *HyperVService) SuggestCloneDirectory(sourceName string) (string, error)
 	return filepath.Dir(vm.Path), nil
 }
 
-// SubmitClone 提交克隆任务；hostID 为空时使用当前主机。
-func (s *HyperVService) SubmitClone(hostID string, req hyperv.CloneRequest) (*tasks.Task, error) {
+// SubmitClone 提交克隆任务。
+func (s *HyperVService) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error) {
 	req.SourceName = strings.TrimSpace(req.SourceName)
 	req.NewName = strings.TrimSpace(req.NewName)
 	req.TargetDirectory = strings.TrimSpace(req.TargetDirectory)
@@ -899,18 +516,14 @@ func (s *HyperVService) SubmitClone(hostID string, req hyperv.CloneRequest) (*ta
 			return nil, fmt.Errorf("临时导出目录无效: %w", err)
 		}
 	}
-	resolvedHost, err := s.resolveHost(hostID)
-	if err != nil {
+	if err := s.ensureNoActiveTask(tasks.KindClone, req.NewName); err != nil {
 		return nil, err
 	}
-	if err := s.ensureNoActiveTask(tasks.KindClone, resolvedHost, req.NewName); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(resolvedHost, tasks.KindClone, req.NewName, cloneTaskPayload{HostID: resolvedHost, Request: req})
+	return s.queue.SubmitForHost(localHostID, tasks.KindClone, req.NewName, cloneTaskPayload{HostID: localHostID, Request: req})
 }
 
-// SubmitCreate 提交新建任务；hostID 为空时使用当前主机。
-func (s *HyperVService) SubmitCreate(hostID string, req hyperv.CreateRequest) (*tasks.Task, error) {
+// SubmitCreate 提交新建任务。
+func (s *HyperVService) SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error) {
 	req.Name = strings.TrimSpace(req.Name)
 	req.Directory = strings.TrimSpace(req.Directory)
 	req.ImagePath = strings.TrimSpace(req.ImagePath)
@@ -963,14 +576,10 @@ func (s *HyperVService) SubmitCreate(hostID string, req hyperv.CreateRequest) (*
 			return nil, fmt.Errorf("虚拟硬盘目录无效: %w", err)
 		}
 	}
-	resolvedHost, err := s.resolveHost(hostID)
-	if err != nil {
+	if err := s.ensureNoActiveTask(tasks.KindCreate, req.Name); err != nil {
 		return nil, err
 	}
-	if err := s.ensureNoActiveTask(tasks.KindCreate, resolvedHost, req.Name); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(resolvedHost, tasks.KindCreate, req.Name, createTaskPayload{HostID: resolvedHost, Request: req})
+	return s.queue.SubmitForHost(localHostID, tasks.KindCreate, req.Name, createTaskPayload{HostID: localHostID, Request: req})
 }
 
 // SubmitEdit 提交编辑任务。
@@ -1018,11 +627,10 @@ func (s *HyperVService) SubmitEdit(name string, req hyperv.EditRequest) (*tasks.
 		req.MemoryBuffer == nil && req.MemoryPriority == nil && len(req.NetworkAdapters) == 0 && req.Security == nil && len(req.IntegrationServices) == 0 {
 		return nil, errors.New("没有需要修改的内容")
 	}
-	hostID := s.activeHostIDValue()
-	if err := s.ensureNoActiveTask(tasks.KindEdit, hostID, name); err != nil {
+	if err := s.ensureNoActiveTask(tasks.KindEdit, name); err != nil {
 		return nil, err
 	}
-	return s.queue.SubmitForHost(hostID, tasks.KindEdit, name, editPayload{HostID: hostID, Name: name, Request: req})
+	return s.queue.SubmitForHost(localHostID, tasks.KindEdit, name, editPayload{HostID: localHostID, Name: name, Request: req})
 }
 
 // SubmitDelete 提交删除任务。
@@ -1031,11 +639,10 @@ func (s *HyperVService) SubmitDelete(name string, deleteFiles bool) (*tasks.Task
 	if name == "" {
 		return nil, errors.New("虚拟机名称不能为空")
 	}
-	hostID := s.activeHostIDValue()
-	if err := s.ensureNoActiveTask(tasks.KindDelete, hostID, name); err != nil {
+	if err := s.ensureNoActiveTask(tasks.KindDelete, name); err != nil {
 		return nil, err
 	}
-	return s.queue.SubmitForHost(hostID, tasks.KindDelete, name, deletePayload{HostID: hostID, Name: name, DeleteFiles: deleteFiles})
+	return s.queue.SubmitForHost(localHostID, tasks.KindDelete, name, deletePayload{HostID: localHostID, Name: name, DeleteFiles: deleteFiles})
 }
 
 // SubmitPower 提交电源任务。
@@ -1049,35 +656,17 @@ func (s *HyperVService) SubmitPower(name string, action string) (*tasks.Task, er
 	default:
 		return nil, fmt.Errorf("未知的电源操作: %s", action)
 	}
-	hostID := s.activeHostIDValue()
-	if err := s.ensureNoActiveTask(tasks.KindPower, hostID, name); err != nil {
+	if err := s.ensureNoActiveTask(tasks.KindPower, name); err != nil {
 		return nil, err
 	}
-	return s.queue.SubmitForHost(hostID, tasks.KindPower, name, powerPayload{HostID: hostID, Name: name, Action: action})
+	return s.queue.SubmitForHost(localHostID, tasks.KindPower, name, powerPayload{HostID: localHostID, Name: name, Action: action})
 }
 
-func (s *HyperVService) resolveHost(hostID string) (string, error) {
-	if strings.TrimSpace(hostID) == "" {
-		hostID = s.activeHostIDValue()
-	}
-	if _, err := s.clientForHost(hostID); err != nil {
-		return "", err
-	}
-	return hostID, nil
-}
-
-func (s *HyperVService) ensureNoActiveTask(kind string, hostID string, target string) error {
-	if strings.TrimSpace(hostID) == "" {
-		hostID = hosts.LocalID
-	}
+func (s *HyperVService) ensureNoActiveTask(kind string, target string) error {
 	for _, task := range s.queue.List(200) {
-		taskHost := task.HostID
-		if taskHost == "" {
-			taskHost = hosts.LocalID
-		}
-		if task.Kind == kind && task.Target == target && taskHost == hostID &&
+		if task.Kind == kind && task.Target == target &&
 			(task.Status == tasks.StatusQueued || task.Status == tasks.StatusRunning) {
-			return fmt.Errorf("该目标在该主机上已有未完成的同类任务（%s），请等待完成后再提交", task.ID)
+			return fmt.Errorf("该目标已有未完成的同类任务（%s），请等待完成后再提交", task.ID)
 		}
 	}
 	return nil
@@ -1195,29 +784,6 @@ func (s *HyperVService) ConnectVM(name string) error {
 	return s.currentClient().ConnectVM(name)
 }
 
-// ConnectVMWithCredential 使用远程主机账户启动 VMConnect。
-//
-// VMConnect 的 WinRM 查询使用独立进程的网络凭据，不会复用应用自己的
-// WinRM 会话；因此远程控制台必须用 LOGON_NETCREDENTIALS_ONLY 启动，
-// 让 VMConnect 内部使用这里填写的远程账户，而不是当前 Windows 登录账户。
-func (s *HyperVService) ConnectVMWithCredential(name, username, password string) error {
-	client := s.currentClient()
-	if client.Target().IsLocal() {
-		return client.ConnectVM(name)
-	}
-	username = strings.TrimSpace(username)
-	if username == "" || password == "" {
-		if storedUser, storedPass, ok := credentials.Load(client.Target().ComputerName); ok {
-			username = storedUser
-			password = storedPass
-		}
-	}
-	if username == "" || password == "" {
-		return errors.New("远程 VMConnect 需要远程宿主机的账户和密码；空密码账户默认不能远程登录，请先设置密码")
-	}
-	return client.ConnectVMWithCredential(name, username, password)
-}
-
 // IsAdmin 返回当前是否具备管理员权限。
 func (s *HyperVService) IsAdmin() bool {
 	return hyperv.IsAdmin()
@@ -1316,10 +882,9 @@ func (s *HyperVService) applyAutoStart(enabled bool) {
 
 // APIKeyRequest 是新增/编辑 API Key 的输入。
 type APIKeyRequest struct {
-	ID         string   `json:"id,omitempty"`
-	Name       string   `json:"name"`
-	Permission string   `json:"permission"`
-	HostIDs    []string `json:"hostIDs,omitempty"`
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Permission string `json:"permission"`
 }
 
 // ListAPIKeys 返回所有 API Key（包含 Token，仅桌面端使用）。
@@ -1338,7 +903,6 @@ func (s *HyperVService) CreateAPIKey(request APIKeyRequest) (*settings.APIKey, e
 		Name:       strings.TrimSpace(request.Name),
 		Token:      randomHex(16),
 		Permission: request.Permission,
-		HostIDs:    request.HostIDs,
 		CreatedAt:  time.Now().Format(time.RFC3339),
 	}
 	saved, err := s.settings.Update(func(current *settings.Settings) {
@@ -1351,7 +915,7 @@ func (s *HyperVService) CreateAPIKey(request APIKeyRequest) (*settings.APIKey, e
 	return &key, nil
 }
 
-// UpdateAPIKey 修改名称、权限和计算机范围。
+// UpdateAPIKey 修改名称和权限。
 func (s *HyperVService) UpdateAPIKey(request APIKeyRequest) (*settings.APIKey, error) {
 	if strings.TrimSpace(request.ID) == "" {
 		return nil, errors.New("API Key ID 不能为空")
@@ -1368,7 +932,6 @@ func (s *HyperVService) UpdateAPIKey(request APIKeyRequest) (*settings.APIKey, e
 			}
 			current.APIKeys[i].Name = strings.TrimSpace(request.Name)
 			current.APIKeys[i].Permission = request.Permission
-			current.APIKeys[i].HostIDs = request.HostIDs
 			updated = current.APIKeys[i]
 			found = true
 			return
@@ -1442,11 +1005,6 @@ func (s *HyperVService) validateAPIKeyRequest(request APIKeyRequest) error {
 	default:
 		return errors.New("权限必须是 read、write 或 admin")
 	}
-	for _, id := range request.HostIDs {
-		if _, err := s.hostStore.Get(id); err != nil {
-			return fmt.Errorf("API Key 允许的计算机不存在: %s", id)
-		}
-	}
 	return nil
 }
 
@@ -1511,9 +1069,6 @@ func (s *HyperVService) PickFile(title string, filterName string, filterPattern 
 
 // PickFileIn 与 PickFile 相同，但会从指定目录开始浏览。
 func (s *HyperVService) PickFileIn(title string, filterName string, filterPattern string, directory string) (string, error) {
-	if s.isRemote() {
-		return "", errors.New("当前连接的是远程主机，请在输入框中手动填写远程主机上的绝对路径")
-	}
 	app := application.Get()
 	if app == nil {
 		return "", errors.New("应用尚未启动")
@@ -1535,9 +1090,6 @@ func (s *HyperVService) PickDirectory(title string) (string, error) {
 
 // PickDirectoryIn 与 PickDirectory 相同，但会从指定目录开始浏览。
 func (s *HyperVService) PickDirectoryIn(title string, directory string) (string, error) {
-	if s.isRemote() {
-		return "", errors.New("当前连接的是远程主机，请在输入框中手动填写远程主机上的绝对路径")
-	}
 	app := application.Get()
 	if app == nil {
 		return "", errors.New("应用尚未启动")
@@ -1573,4 +1125,26 @@ func (s *HyperVService) RestartElevated() error {
 		}()
 	}
 	return nil
+}
+
+// ---------- 网页端 API Key 管理（避免 httpapi 依赖 service 的请求结构体） ----------
+
+func (s *HyperVService) ListAPIKeysWeb() ([]settings.APIKey, error) {
+	return s.ListAPIKeys()
+}
+
+func (s *HyperVService) CreateAPIKeyWeb(name, permission string) (*settings.APIKey, error) {
+	return s.CreateAPIKey(APIKeyRequest{Name: name, Permission: permission})
+}
+
+func (s *HyperVService) UpdateAPIKeyWeb(id, name, permission string) (*settings.APIKey, error) {
+	return s.UpdateAPIKey(APIKeyRequest{ID: id, Name: name, Permission: permission})
+}
+
+func (s *HyperVService) DeleteAPIKeyWeb(id string) error {
+	return s.DeleteAPIKey(id)
+}
+
+func (s *HyperVService) RegenerateAPIKeyTokenWeb(id string) (*settings.APIKey, error) {
+	return s.RegenerateAPIKeyToken(id)
 }

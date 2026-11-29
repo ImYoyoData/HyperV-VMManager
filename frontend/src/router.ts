@@ -17,9 +17,7 @@ const router = createRouter({
     },
     {
       path: "/hosts",
-      name: "hosts",
-      component: () => import("./pages/HostsPage.vue"),
-      meta: { title: "计算机" },
+      redirect: "/",
     },
     {
       path: "/vms",

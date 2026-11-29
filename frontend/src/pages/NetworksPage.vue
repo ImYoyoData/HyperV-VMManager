@@ -204,7 +204,6 @@ const natForm = reactive({
 });
 
 async function loadNAT() {
-  if (isWebMode) return;
   natLoading.value = true;
   natError.value = "";
   try {
@@ -306,7 +305,7 @@ onMounted(() => {
 
 <template>
   <PageHeader title="虚拟交换机" subtitle="管理 Hyper-V 网络交换机与外部桥接">
-    <n-button size="small" @click="openSwitchManager">
+    <n-button v-if="!isWebMode" size="small" @click="openSwitchManager">
       <template #icon>
         <n-icon :component="BuildOutline" />
       </template>
@@ -357,14 +356,20 @@ onMounted(() => {
       :scroll-x="900"
     >
       <template #empty>
-        <div class="empty-hint">
+        <div v-if="loadError" class="empty-hint">
+          <div>无法读取虚拟交换机，请先处理上方错误。</div>
+          <div class="form-hint" style="margin-top: 8px">
+            当前进程权限不足时，Hyper-V 网络信息会被拒绝读取。
+          </div>
+        </div>
+        <div v-else class="empty-hint">
           还没有虚拟交换机。新建一台外部交换机后，虚拟机才能访问外部网络。
         </div>
       </template>
     </n-data-table>
   </div>
 
-  <div v-if="!isWebMode" class="panel nat-panel">
+  <div class="panel nat-panel">
     <div class="panel-header">
       <div>
         <div class="card-title">内部网络 NAT（端口转发）</div>

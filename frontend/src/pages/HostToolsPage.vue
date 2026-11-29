@@ -12,7 +12,7 @@ import {
   SpeedometerOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { EnhancedSessionStatus } from "../api";
 import { useAppStore } from "../stores/app";
 import { formatMB } from "../utils/format";
@@ -133,7 +133,7 @@ onMounted(() => {
   <n-alert v-if="!app.isAdmin" type="warning" class="inline-error" title="需要管理员权限">
     <div class="admin-alert">
       <span>增强会话开关与部分管理工具需要管理员权限。</span>
-      <n-button size="tiny" type="warning" ghost @click="restartElevated">
+      <n-button v-if="!isBrowserMode" size="tiny" type="warning" ghost @click="restartElevated">
         以管理员身份重启
       </n-button>
     </div>
@@ -261,11 +261,11 @@ onMounted(() => {
     </div>
   </div>
 
-  <div class="panel">
+  <div v-if="!isBrowserMode" class="panel">
     <div class="panel-header">
       <div>
         <div class="card-title">管理工具</div>
-        <div class="card-subtitle">调用 Windows 原生管理器与系统工具</div>
+        <div class="card-subtitle">调用 Windows 原生管理器与系统工具（仅桌面端）</div>
       </div>
     </div>
     <div class="tool-grid">

@@ -85,10 +85,14 @@ hv-tunnelserver -config ./hvfrps.toml \
   -token your-secret
 
 hv-tunnelserver -init          # 只生成配置文件并退出
-hv-tunnelserver -print-config  # 打印当前生效配置
+hv-tunnelserver -print-config  # 打印当前生效配置（含密钥）
+hv-tunnelserver -version       # 打印版本
 ```
 
 > `-bind-port` 会同时把检测端口调整为 `bind-port+1`，除非显式指定 `-api-port`。
+
+> 服务端与桌面客户端使用同一套 frp 版本，固定端口和随机端口映射均已实际测试。
+> 如果客户端“检测服务器”提示密钥错误，请用 `-print-config` 核对 `token`，并确认客户端填写的是同一个值。
 
 ## 四、检测接口
 

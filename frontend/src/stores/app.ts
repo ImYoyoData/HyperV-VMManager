@@ -1,9 +1,9 @@
 import { defineStore } from "pinia";
 import { HyperVService, errorMessage } from "../api";
-import type { Bootstrap, HostInfo, HostItem, Settings, APIStatus } from "../api";
+import type { Bootstrap, HostInfo, HostCapabilities, Settings, APIStatus } from "../api";
 
-// 切换主机时页面和全局事件都会触发 app.init，合并成一次可以避免
-// 重复读取主机信息与虚拟机列表（远程 WinRM 下代价很高）。
+// 首屏初始化与页面切换可能同时触发 app.init，合并成一次可以避免
+// 重复读取主机信息与虚拟机列表（每次都要启动 PowerShell，代价很高）。
 let inFlightInit: Promise<void> | null = null;
 
 export const useAppStore = defineStore("app", {
@@ -14,7 +14,7 @@ export const useAppStore = defineStore("app", {
     isAdmin: false,
     dataDir: "",
     hostInfo: null as HostInfo | null,
-    activeHost: null as HostItem | null,
+    capabilities: null as HostCapabilities | null,
     hostError: "",
     vmError: "",
     vmCount: 0,
@@ -26,8 +26,6 @@ export const useAppStore = defineStore("app", {
   }),
   getters: {
     hostName: (state) => state.hostInfo?.computerName || "本机",
-    isRemote: (state) => !!state.activeHost && !state.activeHost.isLocal,
-    hostLabel: (state) => state.activeHost?.name || "本机",
     apiBaseURL: (state) =>
       state.settings && state.settings.web
         ? `http://${state.settings.web.listenAddress}:${state.settings.web.port}`
@@ -67,7 +65,7 @@ export const useAppStore = defineStore("app", {
       this.isAdmin = data.isAdmin;
       this.dataDir = data.dataDir;
       this.hostInfo = data.hostInfo ?? null;
-      this.activeHost = data.activeHost ?? null;
+      this.capabilities = data.capabilities ?? null;
       this.hostError = data.hostError ?? "";
       this.vmError = data.vmError ?? "";
       this.vmCount = data.vmCount;
@@ -86,6 +84,16 @@ export const useAppStore = defineStore("app", {
         }
       } catch (err) {
         this.hostError = errorMessage(err);
+      }
+    },
+    async refreshCapabilities() {
+      try {
+        const caps = await HyperVService.GetCapabilities();
+        if (caps) {
+          this.capabilities = caps;
+        }
+      } catch {
+        // 能力读取失败时保持旧值，由页面按“未确认”处理。
       }
     },
     async refreshAdmin() {
@@ -109,6 +117,24 @@ export const useAppStore = defineStore("app", {
       }
       this.settings = saved;
       await this.refreshAPIStatus();
+      return saved;
+    },
+    /** 启动或停止内置网页服务端；桌面端和网页端共用同一套任务队列。 */
+    async setWebServerEnabled(enabled: boolean): Promise<Settings> {
+      if (!this.settings) {
+        throw new Error("设置尚未加载");
+      }
+      const value: Settings = {
+        ...this.settings,
+        web: { ...this.settings.web, enabled },
+      };
+      const saved = await this.saveSettings(value);
+      // 服务端重启是延迟执行的，等监听状态稳定后再刷新一次。
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await this.refreshAPIStatus();
+      if (enabled && !this.api?.running) {
+        throw new Error(this.api?.error || "网页服务端启动失败，请检查端口是否被占用");
+      }
       return saved;
     },
   },

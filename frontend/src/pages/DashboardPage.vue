@@ -1,32 +1,30 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
-import { useMessage } from "naive-ui";
 import {
   AddCircleOutline,
-  BuildOutline,
   CopyOutline,
   DesktopOutline,
+  GitNetworkOutline,
+  GlobeOutline,
   GridOutline,
   LayersOutline,
   ListOutline,
   PlayCircleOutline,
   RefreshOutline,
-  ServerOutline,
+  SwapHorizontalOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import StatCard from "../components/StatCard.vue";
 import TaskKindTag from "../components/TaskKindTag.vue";
 import TaskStatusTag from "../components/TaskStatusTag.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import { HyperVService, errorMessage } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
 import { formatDuration, formatMB } from "../utils/format";
 
 const router = useRouter();
-const message = useMessage();
 
 const app = useAppStore();
 const vmStore = useVMStore();
@@ -56,14 +54,6 @@ async function refreshAll() {
   refreshing.value = true;
   await Promise.all([app.refreshHostInfo(), vmStore.fetch({ force: true }), taskStore.fetch()]);
   refreshing.value = false;
-}
-
-async function openTool(tool: string) {
-  try {
-    await HyperVService.OpenTool(tool);
-  } catch (err) {
-    message.error(errorMessage(err));
-  }
 }
 </script>
 
@@ -225,18 +215,25 @@ async function openTool(tool: string) {
             <span class="quick-hint">管理电源与配置</span>
           </span>
         </button>
-        <button class="quick-btn" @click="openTool('hyperv-manager')">
-          <span class="quick-icon"><n-icon :component="ServerOutline" /></span>
+        <button class="quick-btn" @click="router.push('/portforward')">
+          <span class="quick-icon"><n-icon :component="SwapHorizontalOutline" /></span>
           <span class="quick-text">
-            <span class="quick-label">Hyper-V 管理器</span>
-            <span class="quick-hint">打开系统原生工具</span>
+            <span class="quick-label">端口转发</span>
+            <span class="quick-hint">把宿主机端口映射到虚拟机</span>
           </span>
         </button>
-        <button class="quick-btn" @click="openTool('switch-manager')">
-          <span class="quick-icon"><n-icon :component="BuildOutline" /></span>
+        <button class="quick-btn" @click="router.push('/network')">
+          <span class="quick-icon"><n-icon :component="GitNetworkOutline" /></span>
           <span class="quick-text">
-            <span class="quick-label">虚拟交换机管理器</span>
+            <span class="quick-label">虚拟交换机</span>
             <span class="quick-hint">配置网络与桥接</span>
+          </span>
+        </button>
+        <button class="quick-btn" @click="router.push('/tunnel')">
+          <span class="quick-icon"><n-icon :component="GlobeOutline" /></span>
+          <span class="quick-text">
+            <span class="quick-label">内网穿透</span>
+            <span class="quick-hint">自建服务端或粘贴 frpc 配置</span>
           </span>
         </button>
       </div>

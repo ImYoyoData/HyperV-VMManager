@@ -12,7 +12,7 @@ import {
 } from "naive-ui";
 import { AddCircleOutline, RefreshOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage } from "../api";
 import type { PortForwardRule, PortForwardStatus, VM } from "../api";
 
 const route = useRoute();
@@ -235,7 +235,6 @@ async function loadRules() {
 }
 
 async function loadStatuses() {
-  if (isWebMode) return;
   try {
     statuses.value = (await HyperVService.GetPortForwardStatuses()) ?? {};
   } catch {
@@ -254,12 +253,10 @@ async function loadVMs() {
 async function refreshAll() {
   refreshing.value = true;
   try {
-    if (!isWebMode) {
-      try {
-        statuses.value = (await HyperVService.ReconcilePortForwards()) ?? {};
-      } catch {
-        // 立即重算失败时仍展示上一次的状态
-      }
+    try {
+      statuses.value = (await HyperVService.ReconcilePortForwards()) ?? {};
+    } catch {
+      // 网页端不支持立即重算时仍展示后台状态
     }
     await Promise.all([loadRules(), loadStatuses(), loadVMs()]);
   } finally {
@@ -406,11 +403,9 @@ onMounted(async () => {
     openCreate(vmQuery);
     void router.replace({ path: route.path, query: {} });
   }
-  if (!isWebMode) {
-    statusTimer = setInterval(() => {
-      void loadStatuses();
-    }, 5000);
-  }
+  statusTimer = setInterval(() => {
+    void loadStatuses();
+  }, 5000);
 });
 
 onUnmounted(() => {
@@ -426,17 +421,13 @@ onUnmounted(() => {
       </template>
       刷新
     </n-button>
-    <n-button v-if="!isWebMode" size="small" type="primary" @click="openCreate()">
+    <n-button size="small" type="primary" @click="openCreate()">
       <template #icon>
         <n-icon :component="AddCircleOutline" />
       </template>
       添加转发
     </n-button>
   </PageHeader>
-
-  <n-alert v-if="isWebMode" type="warning" :show-icon="true" class="inline-error">
-    端口转发需要在安装本应用的桌面端配置；网页控制台只展示规则。
-  </n-alert>
 
   <div class="panel forward-tip">
     <div class="forward-tip-title">虚拟机 IP 会自动跟随</div>
@@ -463,10 +454,12 @@ onUnmounted(() => {
       :scroll-x="1050"
     >
       <template #empty>
-        <div class="empty-hint">
+        <div v-if="loadError" class="empty-hint">
+          <div>无法读取端口转发规则，请先处理上方错误。</div>
+        </div>
+        <div v-else class="empty-hint">
           <div>还没有端口转发规则。选择虚拟机和服务端口即可创建。</div>
           <n-button
-            v-if="!isWebMode"
             size="small"
             type="primary"
             style="margin-top: 12px"

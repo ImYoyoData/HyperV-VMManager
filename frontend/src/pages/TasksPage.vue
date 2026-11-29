@@ -22,12 +22,10 @@ import TaskStatusTag from "../components/TaskStatusTag.vue";
 import { HyperVService, errorMessage } from "../api";
 import type { Task } from "../api";
 import { useTaskStore } from "../stores/tasks";
-import { useHostsStore } from "../stores/hosts";
 import { formatDateTime, formatTimeOnly, isPendingStatus } from "../utils/format";
 
 const message = useMessage();
 const taskStore = useTaskStore();
-const hosts = useHostsStore();
 
 const selectedId = ref("");
 const showDetail = ref(false);
@@ -38,11 +36,6 @@ const clearing = ref(false);
 const selectedTask = computed(
   () => taskStore.items.find((task) => task.id === selectedId.value) ?? null
 );
-
-function hostName(hostID?: string | null): string {
-  if (!hostID) return "本机";
-  return hosts.items.find((item) => item.id === hostID)?.name ?? hostID;
-}
 
 const stats = computed(() => ({
   queued: taskStore.items.filter((task) => task.status === "queued").length,
@@ -76,38 +69,32 @@ const columns: DataTableColumns<Task> = [
   {
     title: "任务 ID",
     key: "id",
-    width: 186,
+    width: 150,
     fixed: "left",
     render: (row) => h("span", { class: "mono-text" }, row.id),
   },
   {
     title: "类型",
     key: "kind",
-    width: 78,
+    width: 70,
     render: (row) => h(TaskKindTag, { kind: row.kind }),
-  },
-  {
-    title: "计算机",
-    key: "hostID",
-    width: 120,
-    render: (row) => h("span", { class: "cell-muted" }, hostName(row.hostID)),
   },
   {
     title: "目标",
     key: "target",
-    width: 150,
+    width: 130,
     render: (row) => h("span", { class: "cell-strong" }, row.target || "—"),
   },
   {
     title: "状态",
     key: "status",
-    width: 86,
+    width: 76,
     render: (row) => h(TaskStatusTag, { status: row.status }),
   },
   {
     title: "进度",
     key: "progress",
-    width: 168,
+    width: 140,
     render: (row) =>
       h(NProgress, {
         type: "line",
@@ -120,20 +107,20 @@ const columns: DataTableColumns<Task> = [
   {
     title: "当前步骤",
     key: "step",
-    width: 190,
+    width: 160,
     ellipsis: { tooltip: true },
     render: (row) => h("span", { class: "cell-muted" }, row.step || "—"),
   },
   {
     title: "创建时间",
     key: "createdAt",
-    width: 156,
+    width: 140,
     render: (row) => h("span", { class: "cell-muted" }, formatDateTime(row.createdAt)),
   },
   {
     title: "操作",
     key: "actions",
-    width: 140,
+    width: 120,
     align: "right",
     fixed: "right",
     render: (row) =>
@@ -230,7 +217,6 @@ watch(
 
 onMounted(() => {
   void taskStore.fetch();
-  void hosts.fetch();
 });
 </script>
 
@@ -273,7 +259,7 @@ onMounted(() => {
       :single-line="false"
       size="small"
       :row-key="(row: Task) => row.id"
-      :scroll-x="1280"
+      :scroll-x="980"
       :pagination="tablePagination"
     >
       <template #empty>
@@ -300,9 +286,6 @@ onMounted(() => {
         </n-descriptions-item>
         <n-descriptions-item label="目标">
           {{ selectedTask.target || "—" }}
-        </n-descriptions-item>
-        <n-descriptions-item label="计算机">
-          {{ hostName(selectedTask.hostID) }}
         </n-descriptions-item>
         <n-descriptions-item label="创建时间">
           {{ formatDateTime(selectedTask.createdAt) }}

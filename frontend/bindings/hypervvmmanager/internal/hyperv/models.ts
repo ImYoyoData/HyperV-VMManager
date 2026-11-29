@@ -229,6 +229,34 @@ export interface HardDrive {
 }
 
 /**
+ * HostCapabilities 描述当前宿主机支持的 Hyper-V 高级能力。
+ * 前端只展示值为 true 的选项，避免用户填完配置后才发现不支持。
+ */
+export interface HostCapabilities {
+    "computerName": string;
+    "buildNumber": number;
+    "installationType": string;
+    "hyperVVersion": string;
+    "isAdmin": boolean;
+    "hyperVAvailable": boolean;
+    "vmServiceStatus": string;
+    "nestedVirtualization": boolean;
+    "tpm": boolean;
+    "secureBoot": boolean;
+    "secureBootTemplates": string[] | null;
+    "vmq": boolean;
+    "sriov": boolean;
+    "ipsecOffload": boolean;
+    "dynamicMemory": boolean;
+    "processorMigration": boolean;
+    "hwThreadsPerCore": boolean;
+    "encryptTraffic": boolean;
+    "vbs": boolean;
+    "gpuPartition": boolean;
+    "notes"?: string[] | null;
+}
+
+/**
  * HostCapacity 汇总主机的 CPU / 内存 / 磁盘分配情况。
  */
 export interface HostCapacity {
@@ -264,7 +292,6 @@ export interface HostInfo {
     "termServiceStatus": string;
     "isAdmin": boolean;
     "moduleAvailable": boolean;
-    "localUsers": LocalUser[] | null;
 }
 
 /**
@@ -293,19 +320,6 @@ export interface IntegrationService {
 export interface IntegrationServiceUpdate {
     "name": string;
     "enabled": boolean;
-}
-
-/**
- * LocalUser 是主机上的本地账户，用于在远程 VMConnect 时选择正确的登录名。
- * PasswordRequired 为 false 通常表示账户没有设置密码；Windows 默认禁止
- * 空密码本地账户进行远程登录（包括远程 VMConnect）。
- */
-export interface LocalUser {
-    "name": string;
-    "fullName": string;
-    "enabled": boolean;
-    "passwordRequired": boolean;
-    "principalSource": string;
 }
 
 /**
@@ -443,14 +457,6 @@ export interface SecurityUpdate {
     "secureBoot"?: boolean | null;
     "secureBootTemplate"?: string | null;
     "preferredNetworkBootProtocol"?: string | null;
-}
-
-/**
- * SetLocalUserPasswordRequest 用于通过 WinRM 修改远程主机本地账户密码。
- */
-export interface SetLocalUserPasswordRequest {
-    "userName": string;
-    "password": string;
 }
 
 /**

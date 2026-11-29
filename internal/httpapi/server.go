@@ -11,13 +11,16 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"hypervvmmanager/internal/hosts"
+	"hypervvmmanager/internal/captcha"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/tunnel"
@@ -33,6 +36,9 @@ type Config struct {
 	Username      string
 	Password      string
 	APIKeys       []settings.APIKey
+	// CaptchaDebug 仅供测试使用：在验证码响应中附带正确偏移量。
+	// 生产配置必须保持 false，否则滑块验证会失去意义。
+	CaptchaDebug bool
 }
 
 // Status 描述 API 服务状态。
@@ -44,37 +50,53 @@ type Status struct {
 }
 
 // Backend 是 GUI、网页控制台与 HTTP API 共用的业务接口。
+// 应用固定管理本机，不再提供远程主机或计算机切换。
 type Backend interface {
 	ListVMs() ([]hyperv.VM, error)
 	ListVMSummaries() ([]hyperv.VM, error)
-	ListVMsForHost(hostID string) ([]hyperv.VM, error)
 	GetVM(name string) (*hyperv.VM, error)
 	GetHostInfo() (*hyperv.HostInfo, error)
+	GetCapabilities() *hyperv.HostCapabilities
 	ListSwitches() ([]hyperv.VirtualSwitch, error)
-	ListSwitchesForHost(hostID string) ([]hyperv.VirtualSwitch, error)
 	ListHostNetworkAdapters() ([]hyperv.HostNetworkAdapter, error)
 	CreateSwitch(req hyperv.CreateSwitchRequest) error
 	RemoveSwitch(name string) error
 	SuggestCloneDirectory(sourceName string) (string, error)
-	SuggestCloneDirectoryForHost(hostID, sourceName string) (string, error)
-
-	ListHosts() ([]hosts.Item, error)
-	GetActiveHost() (*hosts.Item, error)
-	AddHost(request hosts.Request) (*hosts.Item, error)
-	UpdateHost(request hosts.Request) (*hosts.Item, error)
-	RemoveHost(id string) error
-	ConnectHost(id string, password string, remember bool) (*hosts.Item, error)
-	ForgetHostCredential(id string) error
-	SetActiveHost(id string) (*hosts.Item, error)
+	ListNATNetworks() ([]hyperv.NATNetwork, error)
+	CreateNATNetwork(req hyperv.CreateNATRequest) error
+	RemoveNATNetwork(name string) error
+	AddNATStaticMapping(req hyperv.NATStaticMappingRequest) error
+	RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error
 
 	GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
 	GetEnhancedSessionStatus() (*hyperv.EnhancedSessionStatus, error)
 	SetEnhancedSession(enabled bool) error
-	GetHostCapacity(hostID string) (*hyperv.HostCapacity, error)
+	GetHostCapacity() (*hyperv.HostCapacity, error)
 	GetTunnelStatus() tunnel.Status
+	GetTunnelProfileStatuses() map[string]tunnel.Status
+	SaveTunnelProfile(profile settings.TunnelProfile) (*settings.Settings, error)
+	RemoveTunnelProfile(id string) (*settings.Settings, error)
+	RestartTunnelProfile(id string) (tunnel.Status, error)
+	SaveTunnelProfileProxy(profileID string, proxy settings.TunnelProfileProxy) (*settings.Settings, error)
+	RemoveTunnelProfileProxy(profileID, proxyName string) (*settings.Settings, error)
+	ParseTunnelConfig(text string) (*tunnel.ParsedConfig, error)
+	ProbeTunnelServer(profile settings.TunnelProfile) (*tunnel.ServerInfo, error)
 
-	SubmitCreate(hostID string, req hyperv.CreateRequest) (*tasks.Task, error)
-	SubmitClone(hostID string, req hyperv.CloneRequest) (*tasks.Task, error)
+	ListAPIKeysWeb() ([]settings.APIKey, error)
+	CreateAPIKeyWeb(name, permission string) (*settings.APIKey, error)
+	UpdateAPIKeyWeb(id, name, permission string) (*settings.APIKey, error)
+	DeleteAPIKeyWeb(id string) error
+	RegenerateAPIKeyTokenWeb(id string) (*settings.APIKey, error)
+
+	ListPortForwards() []portforward.Rule
+	GetPortForwardStatuses() map[string]portforward.Status
+	ReconcilePortForwards() map[string]portforward.Status
+	SavePortForward(rule portforward.Rule) ([]portforward.Rule, error)
+	RemovePortForward(id string) ([]portforward.Rule, error)
+	RestartPortForward(id string) ([]portforward.Rule, error)
+
+	SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error)
+	SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error)
 	SubmitEdit(name string, req hyperv.EditRequest) (*tasks.Task, error)
 	SubmitDelete(name string, deleteFiles bool) (*tasks.Task, error)
 	SubmitPower(name string, action string) (*tasks.Task, error)
@@ -104,6 +126,12 @@ type loginAttempt struct {
 	BlockedUntil time.Time
 }
 
+// captchaRate 限制单个 IP 每分钟申请验证码的次数，避免图片生成被滥用。
+type captchaRate struct {
+	Count int
+	Reset time.Time
+}
+
 const (
 	maxLoginFailures   = 5
 	loginBlockDuration = time.Minute
@@ -128,6 +156,8 @@ type Server struct {
 	status        Status
 	sessions      map[string]session
 	loginAttempts map[string]*loginAttempt
+	captcha       *captcha.Store
+	captchaIssued map[string]*captchaRate
 }
 
 func New(backend Backend, assets fs.FS) *Server {
@@ -137,6 +167,8 @@ func New(backend Backend, assets fs.FS) *Server {
 		status:        Status{Enabled: false},
 		sessions:      map[string]session{},
 		loginAttempts: map[string]*loginAttempt{},
+		captcha:       captcha.NewStore(),
+		captchaIssued: map[string]*captchaRate{},
 	}
 }
 
@@ -231,8 +263,13 @@ func (s *Server) UpdateAuth(cfg Config) {
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		// 静态资源、登录页与 AI 技能包需要匿名可访问。
-		if !strings.HasPrefix(path, "/api/") || path == "/api/v1/health" || path == "/api/v1/auth/login" || path == "/api/v1/skill.md" {
+		// 静态资源、登录页、滑块验证与 AI 技能包需要匿名可访问。
+		anonymous := path == "/api/v1/health" ||
+			path == "/api/v1/auth/login" ||
+			path == "/api/v1/auth/captcha" ||
+			path == "/api/v1/auth/captcha/verify" ||
+			path == "/api/v1/skill.md"
+		if !strings.HasPrefix(path, "/api/") || anonymous {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -299,6 +336,13 @@ func (s *Server) authenticate(r *http.Request) *authInfo {
 	return &authInfo{Key: matched}
 }
 
+func authFrom(r *http.Request) *authInfo {
+	if info, ok := r.Context().Value(authContextKey{}).(*authInfo); ok {
+		return info
+	}
+	return nil
+}
+
 func permissionRank(permission string) int {
 	switch permission {
 	case settings.PermissionAdmin:
@@ -331,34 +375,6 @@ func (s *Server) authorizeRequest(info *authInfo, r *http.Request) error {
 	if permissionRank(key.Permission) < permissionRank(needed) {
 		return errors.New("当前 API Key 没有执行该操作的权限")
 	}
-
-	if len(key.HostIDs) == 0 {
-		return nil
-	}
-
-	hostID := hostIDFromRequest(r)
-	if hostID != "" {
-		if !hostAllowed(key, hostID) {
-			return errors.New("当前 API Key 没有该计算机的管理权限")
-		}
-		return nil
-	}
-
-	// 修改主机配置只允许管理员，且 HostID 范围在 handler 中校验。
-	if strings.HasPrefix(r.URL.Path, "/api/v1/hosts") {
-		return nil
-	}
-
-	// 其余虚拟机相关请求作用于当前主机，必须确保当前主机在允许范围内。
-	if isHostScopedPath(r.URL.Path) {
-		active, err := s.backend.GetActiveHost()
-		if err != nil {
-			return err
-		}
-		if active != nil && !hostAllowed(key, active.ID) {
-			return errors.New("当前计算机不在该 API Key 的允许范围内，请先切换到允许的计算机")
-		}
-	}
 	return nil
 }
 
@@ -366,56 +382,18 @@ func isAdminPath(path string, method string) bool {
 	if strings.HasPrefix(path, "/api/v1/settings") {
 		return true
 	}
-	if path == "/api/v1/hosts" && method != http.MethodGet {
-		return true
-	}
-	if strings.HasPrefix(path, "/api/v1/hosts/") &&
-		method != http.MethodGet && !strings.HasSuffix(path, "/connect") {
+	if strings.HasPrefix(path, "/api/v1/apikeys") {
 		return true
 	}
 	return false
-}
-
-func isHostScopedPath(path string) bool {
-	prefixes := []string{
-		"/api/v1/vms",
-		"/api/v1/switches",
-		"/api/v1/host",
-		"/api/v1/host-network-adapters",
-		"/api/v1/environment",
-		"/api/v1/enhanced-session",
-	}
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func hostAllowed(key *settings.APIKey, hostID string) bool {
-	if key == nil || len(key.HostIDs) == 0 {
-		return true
-	}
-	for _, id := range key.HostIDs {
-		if id == hostID {
-			return true
-		}
-	}
-	return false
-}
-
-func authFrom(r *http.Request) *authInfo {
-	if info, ok := r.Context().Value(authContextKey{}).(*authInfo); ok {
-		return info
-	}
-	return nil
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 
 	// ---------- 认证 ----------
+	mux.HandleFunc("POST /api/v1/auth/captcha", s.handleCaptcha)
+	mux.HandleFunc("POST /api/v1/auth/captcha/verify", s.handleCaptchaVerify)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleMe)
@@ -440,18 +418,51 @@ func (s *Server) routes() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, info)
 	})
-	mux.HandleFunc("GET /api/v1/hosts", s.handleListHosts)
-	mux.HandleFunc("POST /api/v1/hosts", s.handleAddHost)
-	mux.HandleFunc("GET /api/v1/hosts/{id}", s.handleGetHost)
-	mux.HandleFunc("GET /api/v1/hosts/{id}/capacity", s.handleHostCapacity)
-	mux.HandleFunc("PATCH /api/v1/hosts/{id}", s.handleUpdateHost)
-	mux.HandleFunc("DELETE /api/v1/hosts/{id}", s.handleRemoveHost)
-	mux.HandleFunc("POST /api/v1/hosts/{id}/connect", s.handleConnectHost)
-	mux.HandleFunc("DELETE /api/v1/hosts/{id}/credential", s.handleForgetHostCredential)
+	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.GetCapabilities())
+	})
+	mux.HandleFunc("GET /api/v1/capacity", func(w http.ResponseWriter, r *http.Request) {
+		capacity, err := s.backend.GetHostCapacity()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, capacity)
+	})
+	// 网页端不能打开操作系统文件对话框，用只读目录浏览接口实现同样的路径选择。
+	mux.HandleFunc("GET /api/v1/fs/list", s.handleListDirectory)
 
 	// ---------- 内网穿透 / AI 接入 ----------
 	mux.HandleFunc("GET /api/v1/tunnel", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.backend.GetTunnelStatus())
+	})
+	mux.HandleFunc("GET /api/v1/tunnel/profiles/statuses", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.GetTunnelProfileStatuses())
+	})
+	mux.HandleFunc("POST /api/v1/tunnel/profiles", s.handleSaveTunnelProfile)
+	mux.HandleFunc("DELETE /api/v1/tunnel/profiles/{id}", s.handleRemoveTunnelProfile)
+	mux.HandleFunc("POST /api/v1/tunnel/profiles/{id}/restart", s.handleRestartTunnelProfile)
+	mux.HandleFunc("POST /api/v1/tunnel/profiles/{id}/proxies", s.handleSaveTunnelProxy)
+	mux.HandleFunc("DELETE /api/v1/tunnel/profiles/{id}/proxies/{name}", s.handleRemoveTunnelProxy)
+	mux.HandleFunc("POST /api/v1/tunnel/parse", s.handleParseTunnelConfig)
+	mux.HandleFunc("POST /api/v1/tunnel/probe", s.handleProbeTunnelServer)
+	mux.HandleFunc("GET /api/v1/apikeys", s.handleListAPIKeysWeb)
+	mux.HandleFunc("POST /api/v1/apikeys", s.handleCreateAPIKeyWeb)
+	mux.HandleFunc("PATCH /api/v1/apikeys/{id}", s.handleUpdateAPIKeyWeb)
+	mux.HandleFunc("DELETE /api/v1/apikeys/{id}", s.handleDeleteAPIKeyWeb)
+	mux.HandleFunc("POST /api/v1/apikeys/{id}/regenerate", s.handleRegenerateAPIKeyWeb)
+
+	mux.HandleFunc("GET /api/v1/portforwards", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.ListPortForwards())
+	})
+	mux.HandleFunc("GET /api/v1/portforwards/statuses", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.GetPortForwardStatuses())
+	})
+	mux.HandleFunc("POST /api/v1/portforwards", s.handleSavePortForward)
+	mux.HandleFunc("DELETE /api/v1/portforwards/{id}", s.handleRemovePortForward)
+	mux.HandleFunc("POST /api/v1/portforwards/{id}/restart", s.handleRestartPortForward)
+	mux.HandleFunc("POST /api/v1/portforwards/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.ReconcilePortForwards())
 	})
 	mux.HandleFunc("GET /api/v1/skill.md", s.handleSkill)
 
@@ -483,6 +494,59 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+
+	// NAT 网络与静态端口映射：桌面端和网页端共用同一套接口。
+	mux.HandleFunc("GET /api/v1/nat", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.backend.ListNATNetworks()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+	mux.HandleFunc("POST /api/v1/nat", func(w http.ResponseWriter, r *http.Request) {
+		var req hyperv.CreateNATRequest
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.backend.CreateNATNetwork(req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"name": req.Name})
+	})
+	mux.HandleFunc("DELETE /api/v1/nat/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.backend.RemoveNATNetwork(r.PathValue("name")); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/v1/nat/mappings", func(w http.ResponseWriter, r *http.Request) {
+		var req hyperv.NATStaticMappingRequest
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.backend.AddNATStaticMapping(req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, req)
+	})
+	mux.HandleFunc("DELETE /api/v1/nat/mappings", func(w http.ResponseWriter, r *http.Request) {
+		var req hyperv.RemoveNATStaticMappingRequest
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.backend.RemoveNATStaticMapping(req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	// ---------- 环境 / 增强会话 ----------
@@ -543,6 +607,86 @@ func (s *Server) routes() http.Handler {
 
 // ---------- 认证处理 ----------
 
+const maxCaptchaPerMinute = 12
+
+func (s *Server) captchaAllowed(r *http.Request) (time.Duration, bool) {
+	ip := loginClientIP(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	// 顺手清理已经过期的 IP 计数，避免长期运行时映射无限增长。
+	for addr, item := range s.captchaIssued {
+		if now.After(item.Reset) {
+			delete(s.captchaIssued, addr)
+		}
+	}
+	bucket := s.captchaIssued[ip]
+	if bucket == nil || now.After(bucket.Reset) {
+		bucket = &captchaRate{Reset: now.Add(time.Minute)}
+		s.captchaIssued[ip] = bucket
+	}
+	if bucket.Count >= maxCaptchaPerMinute {
+		return time.Until(bucket.Reset), false
+	}
+	bucket.Count++
+	return 0, true
+}
+
+func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
+	if wait, allowed := s.captchaAllowed(r); !allowed {
+		seconds := int(wait.Seconds() + 0.999)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeError(w, http.StatusTooManyRequests, fmt.Errorf("验证码请求过于频繁，请 %d 秒后再试", seconds))
+		return
+	}
+	view, targetX, err := s.captcha.NewChallenge()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.mu.Lock()
+	debug := s.cfg.CaptchaDebug
+	s.mu.Unlock()
+
+	w.Header().Set("Cache-Control", "no-store")
+	payload := map[string]any{
+		"id":         view.ID,
+		"background": view.Background,
+		"piece":      view.Piece,
+		"width":      view.Width,
+		"height":     view.Height,
+		"pieceSize":  view.PieceSize,
+		"pieceY":     view.PieceY,
+		"expiresIn":  view.ExpiresIn,
+	}
+	// 仅测试配置会返回正确偏移量，生产环境不会下发。
+	if debug {
+		payload["debugOffset"] = targetX
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleCaptchaVerify(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string `json:"id"`
+		Offset int    `json:"offset"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	token, err := s.captcha.Verify(body.ID, body.Offset)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"token": token})
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if wait, allowed := s.loginAllowed(r); !allowed {
 		seconds := int(wait.Seconds() + 0.999)
@@ -555,11 +699,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username     string `json:"username"`
+		Password     string `json:"password"`
+		CaptchaToken string `json:"captchaToken"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// 每次登录都必须携带滑块验证通过后签发的一次性 token。
+	// token 在密码校验之前消费，失败后必须重新完成滑块验证。
+	if !s.captcha.ConsumeToken(body.CaptchaToken) {
+		writeError(w, http.StatusBadRequest, errors.New("请先完成滑块验证"))
 		return
 	}
 	s.mu.Lock()
@@ -696,20 +847,20 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // ---------- 聚合数据 ----------
 
 type bootstrapResponse struct {
-	Settings     settings.Settings `json:"settings"`
-	HostInfo     *hyperv.HostInfo  `json:"hostInfo,omitempty"`
-	HostError    string            `json:"hostError,omitempty"`
-	VMError      string            `json:"vmError,omitempty"`
-	VMCount      int               `json:"vmCount"`
-	RunningCount int               `json:"runningCount"`
-	IsAdmin      bool              `json:"isAdmin"`
-	DataDir      string            `json:"dataDir"`
-	API          Status            `json:"api"`
-	Tunnel       tunnel.Status     `json:"tunnel"`
-	TaskStats    tasks.Stats       `json:"taskStats"`
-	ActiveHost   *hosts.Item       `json:"activeHost,omitempty"`
-	AppVersion   string            `json:"appVersion"`
-	WailsVersion string            `json:"wailsVersion"`
+	Settings     settings.Settings        `json:"settings"`
+	HostInfo     *hyperv.HostInfo         `json:"hostInfo,omitempty"`
+	HostError    string                   `json:"hostError,omitempty"`
+	VMError      string                   `json:"vmError,omitempty"`
+	VMCount      int                      `json:"vmCount"`
+	RunningCount int                      `json:"runningCount"`
+	IsAdmin      bool                     `json:"isAdmin"`
+	DataDir      string                   `json:"dataDir"`
+	API          Status                   `json:"api"`
+	Tunnel       tunnel.Status            `json:"tunnel"`
+	TaskStats    tasks.Stats              `json:"taskStats"`
+	Capabilities *hyperv.HostCapabilities `json:"capabilities,omitempty"`
+	AppVersion   string                   `json:"appVersion"`
+	WailsVersion string                   `json:"wailsVersion"`
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -734,9 +885,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	} else {
 		response.HostError = err.Error()
 	}
-	if active, err := s.backend.GetActiveHost(); err == nil {
-		response.ActiveHost = active
-	}
+	response.Capabilities = s.backend.GetCapabilities()
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -765,64 +914,52 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 主机 ----------
 
-func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
-	items, err := s.backend.ListHosts()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+// handleListDirectory 列出本机目录，供网页端选择虚拟机目录、镜像和 ISO。
+// 只读，不创建或删除任何文件。
+func (s *Server) handleListDirectory(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" {
 		return
 	}
-	info := authFrom(r)
-	if info != nil && info.Key != nil && len(info.Key.HostIDs) > 0 {
-		filtered := make([]hosts.Item, 0, len(items))
-		for _, item := range items {
-			if hostAllowed(info.Key, item.ID) {
-				filtered = append(filtered, item)
-			}
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if !info.IsDir() {
+		writeError(w, http.StatusBadRequest, errors.New("路径不是目录"))
+		return
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	type entry struct {
+		Name  string `json:"name"`
+		Path  string `json:"path"`
+		IsDir bool   `json:"isDir"`
+		Size  int64  `json:"size,omitempty"`
+	}
+	items := make([]entry, 0, len(entries))
+	for _, item := range entries {
+		child := filepath.Join(path, item.Name())
+		size := int64(0)
+		if childInfo, statErr := item.Info(); statErr == nil {
+			size = childInfo.Size()
 		}
-		items = filtered
+		items = append(items, entry{Name: item.Name(), Path: child, IsDir: item.IsDir(), Size: size})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-}
-
-func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !s.allowHostID(w, r, id) {
-		return
+	parent := filepath.Dir(path)
+	if parent == path {
+		parent = ""
 	}
-	items, err := s.backend.ListHosts()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	for _, item := range items {
-		if item.ID == id {
-			writeJSON(w, http.StatusOK, item)
-			return
-		}
-	}
-	writeError(w, http.StatusNotFound, errors.New("计算机不存在"))
-}
-
-func (s *Server) handleHostCapacity(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !s.allowHostID(w, r, id) {
-		return
-	}
-	capacity, err := s.backend.GetHostCapacity(id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, capacity)
-}
-
-func (s *Server) allowHostID(w http.ResponseWriter, r *http.Request, hostID string) bool {
-	info := authFrom(r)
-	if info != nil && info.Key != nil && !hostAllowed(info.Key, hostID) {
-		writeError(w, http.StatusForbidden, errors.New("当前 API Key 没有该计算机的管理权限"))
-		return false
-	}
-	return true
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    path,
+		"parent":  parent,
+		"entries": items,
+	})
 }
 
 func (s *Server) handleSkill(w http.ResponseWriter, r *http.Request) {
@@ -844,43 +981,37 @@ Content-Type: application/json
 
 ## 规则
 
+- 应用只管理运行它的这一台 Windows 主机，所有接口都作用于本机，不需要也不支持 hostId。
 - 新建、克隆、编辑、删除、电源操作都是异步任务，返回 202 和 task.id；用 GET /api/v1/tasks/{id} 轮询，status 为 queued/running/succeeded/failed/canceled。
-- 默认操作“当前主机”；可以通过 ?hostId=<id> 查询参数或 X-HyperV-Host 请求头指定目标计算机。
-- API Key 可能只允许管理部分计算机；403 表示没有该计算机权限。
-- 远程计算机上的目录、镜像、ISO 必须传该远程计算机上的绝对路径。
+- 路径参数中的虚拟机名称需要 URL 编码。
+- 目录、镜像、ISO 必须使用本机上的绝对路径。
 - 电源 action：start | stop | turnoff | save | pause | resume | restart。
 - 删除虚拟机默认只删配置；需要同时删文件时传 deleteFiles=true。
+- API Key 权限：read 只能查询；write 可以提交任务；admin 还可以修改设置和 API Key。
 
 ## 常用接口
 
 ### 查询
 - GET /api/v1/health
-- GET /api/v1/hosts
-- GET /api/v1/hosts/{id}
-- GET /api/v1/hosts/{id}/capacity
+- GET /api/v1/bootstrap
 - GET /api/v1/host
-- GET /api/v1/vms?hostId=<id>
+- GET /api/v1/capabilities
+- GET /api/v1/capacity
 - GET /api/v1/vms?summary=1              轻量列表（轮询/自动刷新用）
 - GET /api/v1/vms/{name}
 - GET /api/v1/vms/{name}/suggest-clone-path
 - GET /api/v1/switches
+- GET /api/v1/nat
+- GET /api/v1/portforwards
 - GET /api/v1/tasks?limit=100
 - GET /api/v1/tasks/{id}
-- GET /api/v1/tunnel
-
-### 连接计算机
-POST /api/v1/hosts/{id}/connect
-{"password":"<password>","remember":true}
-
-remember=true 时密码写入 Windows 凭据管理器，后续可以直接连接，
-VMConnect / Hyper-V 管理器也可以复用。
 
 ### 新建虚拟机
-POST /api/v1/vms?hostId=<hostId>
+POST /api/v1/vms
 {
   "name": "win11-test",
   "generation": 2,
-  "directory": "D:\\VMs",
+  "directory": "D:\VMs",
   "memory": {"startupMB":4096,"dynamic":false,"minimumMB":1024,"maximumMB":8192},
   "cpuCount": 4,
   "switchName": "Default Switch",
@@ -888,18 +1019,25 @@ POST /api/v1/vms?hostId=<hostId>
   "diskMode": "differencing",
   "diskType": "dynamic",
   "diskDirectory": "",
-  "imagePath": "D:\\Images\\win11.vhdx",
+  "imagePath": "D:\Images\win11.vhdx",
   "diskSizeGB": 60,
-  "isoPath": "D:\\Images\\win11.iso",
+  "isoPath": "D:\Images\win11.iso",
   "disableCheckpoints": true,
   "nestedVirtualization": false
 }
 
 ### 克隆 / 编辑 / 删除 / 电源
-- POST /api/v1/vms/{name}/clone?hostId=<hostId>
+- POST /api/v1/vms/{name}/clone
 - PATCH /api/v1/vms/{name}
 - DELETE /api/v1/vms/{name}?deleteFiles=false
 - POST /api/v1/vms/{name}/power  {"action":"start"}
+
+### 端口转发
+- GET /api/v1/portforwards
+- POST /api/v1/portforwards
+- DELETE /api/v1/portforwards/{id}
+- POST /api/v1/portforwards/{id}/restart
+- POST /api/v1/portforwards/reconcile
 
 ### 任务
 - POST /api/v1/tasks/{id}/cancel
@@ -907,100 +1045,24 @@ POST /api/v1/vms?hostId=<hostId>
 
 ## 推荐工作流
 
-1. GET /api/v1/hosts 找到目标计算机，记录 id。
-2. 如果未连接，POST /api/v1/hosts/{id}/connect。
-3. GET /api/v1/vms?hostId=<id> 确认名称不冲突，并读取虚拟机网络与磁盘信息。
-4. POST /api/v1/vms?hostId=<id> 提交新建/克隆任务。
-5. 轮询 GET /api/v1/tasks/{id}，直到 succeeded 或 failed；失败时读取 error 与 logs。
+1. GET /api/v1/vms?summary=1 确认名称不冲突，并读取虚拟机网络与磁盘信息。
+2. 需要时 GET /api/v1/capabilities 确认宿主机支持嵌套虚拟化、TPM 等高级配置。
+3. POST /api/v1/vms 或 /api/v1/vms/{name}/clone 提交任务。
+4. 轮询 GET /api/v1/tasks/{id}，直到 succeeded 或 failed；失败时读取 error 与 logs。
 `
-
-func (s *Server) handleAddHost(w http.ResponseWriter, r *http.Request) {
-	var request hosts.Request
-	if err := decodeJSON(w, r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	item, err := s.backend.AddHost(request)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, item)
-}
-
-func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
-	var request hosts.Request
-	if err := decodeJSON(w, r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	request.ID = r.PathValue("id")
-	item, err := s.backend.UpdateHost(request)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
-}
-
-func (s *Server) handleRemoveHost(w http.ResponseWriter, r *http.Request) {
-	if err := s.backend.RemoveHost(r.PathValue("id")); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleConnectHost(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if info := authFrom(r); info != nil && info.Key != nil && len(info.Key.HostIDs) > 0 {
-		if !hostAllowed(info.Key, id) {
-			writeError(w, http.StatusForbidden, errors.New("当前 API Key 没有该计算机的管理权限"))
-			return
-		}
-	}
-	var body struct {
-		Password string `json:"password"`
-		Remember bool   `json:"remember"`
-	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &body); err != nil {
-			writeError(w, http.StatusBadRequest, err)
-			return
-		}
-	}
-	item, err := s.backend.ConnectHost(id, body.Password, body.Remember)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
-}
-
-func (s *Server) handleForgetHostCredential(w http.ResponseWriter, r *http.Request) {
-	if err := s.backend.ForgetHostCredential(r.PathValue("id")); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
 
 // ---------- 虚拟机 ----------
 
 func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
-	hostID := hostIDFromRequest(r)
 	summary := r.URL.Query().Get("summary")
 	wantsSummary := summary == "1" || strings.EqualFold(summary, "true")
 	var (
 		vms []hyperv.VM
 		err error
 	)
-	switch {
-	case hostID != "":
-		vms, err = s.backend.ListVMsForHost(hostID)
-	case wantsSummary:
+	if wantsSummary {
 		vms, err = s.backend.ListVMSummaries()
-	default:
+	} else {
 		vms, err = s.backend.ListVMs()
 	}
 	if err != nil {
@@ -1011,16 +1073,7 @@ func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSuggestClonePath(w http.ResponseWriter, r *http.Request) {
-	hostID := hostIDFromRequest(r)
-	var (
-		dir string
-		err error
-	)
-	if hostID != "" {
-		dir, err = s.backend.SuggestCloneDirectoryForHost(hostID, r.PathValue("name"))
-	} else {
-		dir, err = s.backend.SuggestCloneDirectory(r.PathValue("name"))
-	}
+	dir, err := s.backend.SuggestCloneDirectory(r.PathValue("name"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -1034,7 +1087,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	task, err := s.backend.SubmitCreate(hostIDFromRequest(r), req)
+	task, err := s.backend.SubmitCreate(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -1049,7 +1102,7 @@ func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.SourceName = r.PathValue("name")
-	task, err := s.backend.SubmitClone(hostIDFromRequest(r), req)
+	task, err := s.backend.SubmitClone(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -1108,16 +1161,7 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 // ---------- 网络 ----------
 
 func (s *Server) handleListSwitches(w http.ResponseWriter, r *http.Request) {
-	hostID := hostIDFromRequest(r)
-	var (
-		switches []hyperv.VirtualSwitch
-		err      error
-	)
-	if hostID != "" {
-		switches, err = s.backend.ListSwitchesForHost(hostID)
-	} else {
-		switches, err = s.backend.ListSwitches()
-	}
+	switches, err := s.backend.ListSwitches()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -1160,35 +1204,13 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	info := authFrom(r)
-	if info != nil && info.Key != nil && len(info.Key.HostIDs) > 0 {
-		filtered := make([]tasks.Task, 0, len(items))
-		for _, task := range items {
-			if task.HostID == "" || hostAllowed(info.Key, task.HostID) {
-				filtered = append(filtered, task)
-			}
-		}
-		items = filtered
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-}
-
-func (s *Server) taskAllowed(r *http.Request, task *tasks.Task) bool {
-	info := authFrom(r)
-	if info == nil || info.Key == nil || len(info.Key.HostIDs) == 0 {
-		return true
-	}
-	return task.HostID == "" || hostAllowed(info.Key, task.HostID)
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	task, err := s.backend.GetTask(r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, err)
-		return
-	}
-	if !s.taskAllowed(r, task) {
-		writeError(w, http.StatusForbidden, errors.New("当前 API Key 没有该任务的访问权限"))
 		return
 	}
 	writeJSON(w, http.StatusOK, task)
@@ -1198,10 +1220,6 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	task, err := s.backend.GetTask(r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, err)
-		return
-	}
-	if !s.taskAllowed(r, task) {
-		writeError(w, http.StatusForbidden, errors.New("当前 API Key 没有该任务的访问权限"))
 		return
 	}
 	if err := s.backend.CancelTask(task.ID); err != nil {
@@ -1221,18 +1239,188 @@ func bearerToken(r *http.Request) string {
 	return ""
 }
 
-// hostIDFromRequest 读取显式指定的目标主机：?hostId=... 或 X-HyperV-Host 头。
-func hostIDFromRequest(r *http.Request) string {
-	if value := strings.TrimSpace(r.URL.Query().Get("hostId")); value != "" {
-		return value
-	}
-	return strings.TrimSpace(r.Header.Get("X-HyperV-Host"))
-}
-
 func randomHex(size int) string {
 	buf := make([]byte, size)
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
+}
+
+// ---------- 端口转发 / 独立穿透配置（网页端） ----------
+
+func (s *Server) handleListAPIKeysWeb(w http.ResponseWriter, r *http.Request) {
+	keys, err := s.backend.ListAPIKeysWeb()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, keys)
+}
+
+type apiKeyWebBody struct {
+	Name       string `json:"name"`
+	Permission string `json:"permission"`
+}
+
+func (s *Server) handleCreateAPIKeyWeb(w http.ResponseWriter, r *http.Request) {
+	var body apiKeyWebBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	key, err := s.backend.CreateAPIKeyWeb(body.Name, body.Permission)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, key)
+}
+
+func (s *Server) handleUpdateAPIKeyWeb(w http.ResponseWriter, r *http.Request) {
+	var body apiKeyWebBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	key, err := s.backend.UpdateAPIKeyWeb(r.PathValue("id"), body.Name, body.Permission)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, key)
+}
+
+func (s *Server) handleDeleteAPIKeyWeb(w http.ResponseWriter, r *http.Request) {
+	if err := s.backend.DeleteAPIKeyWeb(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRegenerateAPIKeyWeb(w http.ResponseWriter, r *http.Request) {
+	key, err := s.backend.RegenerateAPIKeyTokenWeb(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, key)
+}
+
+func (s *Server) handleSaveTunnelProfile(w http.ResponseWriter, r *http.Request) {
+	var profile settings.TunnelProfile
+	if err := decodeJSON(w, r, &profile); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	saved, err := s.backend.SaveTunnelProfile(profile)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings.Masked(*saved))
+}
+
+func (s *Server) handleRemoveTunnelProfile(w http.ResponseWriter, r *http.Request) {
+	saved, err := s.backend.RemoveTunnelProfile(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings.Masked(*saved))
+}
+
+func (s *Server) handleRestartTunnelProfile(w http.ResponseWriter, r *http.Request) {
+	status, err := s.backend.RestartTunnelProfile(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleSaveTunnelProxy(w http.ResponseWriter, r *http.Request) {
+	var proxy settings.TunnelProfileProxy
+	if err := decodeJSON(w, r, &proxy); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	saved, err := s.backend.SaveTunnelProfileProxy(r.PathValue("id"), proxy)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings.Masked(*saved))
+}
+
+func (s *Server) handleRemoveTunnelProxy(w http.ResponseWriter, r *http.Request) {
+	saved, err := s.backend.RemoveTunnelProfileProxy(r.PathValue("id"), r.PathValue("name"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings.Masked(*saved))
+}
+
+func (s *Server) handleParseTunnelConfig(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	parsed, err := s.backend.ParseTunnelConfig(body.Text)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, parsed)
+}
+
+func (s *Server) handleProbeTunnelServer(w http.ResponseWriter, r *http.Request) {
+	var profile settings.TunnelProfile
+	if err := decodeJSON(w, r, &profile); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	info, err := s.backend.ProbeTunnelServer(profile)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleSavePortForward(w http.ResponseWriter, r *http.Request) {
+	var rule portforward.Rule
+	if err := decodeJSON(w, r, &rule); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	saved, err := s.backend.SavePortForward(rule)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleRemovePortForward(w http.ResponseWriter, r *http.Request) {
+	saved, err := s.backend.RemovePortForward(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleRestartPortForward(w http.ResponseWriter, r *http.Request) {
+	saved, err := s.backend.RestartPortForward(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {

@@ -79,7 +79,9 @@ func NewStore(path string) *Store {
 func (s *Store) List() []Rule {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return append([]Rule(nil), s.rules...)
+	rules := make([]Rule, len(s.rules))
+	copy(rules, s.rules)
+	return rules
 }
 
 // Put 覆盖保存全部规则。

@@ -170,41 +170,23 @@ type RemoveNATStaticMappingRequest struct {
 	ExternalPort int    `json:"externalPort"`
 }
 
-// LocalUser 是主机上的本地账户，用于在远程 VMConnect 时选择正确的登录名。
-// PasswordRequired 为 false 通常表示账户没有设置密码；Windows 默认禁止
-// 空密码本地账户进行远程登录（包括远程 VMConnect）。
-type LocalUser struct {
-	Name             string `json:"name"`
-	FullName         string `json:"fullName"`
-	Enabled          bool   `json:"enabled"`
-	PasswordRequired bool   `json:"passwordRequired"`
-	PrincipalSource  string `json:"principalSource"`
-}
-
-// SetLocalUserPasswordRequest 用于通过 WinRM 修改远程主机本地账户密码。
-type SetLocalUserPasswordRequest struct {
-	UserName string `json:"userName"`
-	Password string `json:"password"`
-}
-
 // HostInfo 描述 Hyper-V 主机与增强会话状态。
 type HostInfo struct {
-	ComputerName             string      `json:"computerName"`
-	UserName                 string      `json:"userName"`
-	OSName                   string      `json:"osName"`
-	HyperVVersion            string      `json:"hyperVVersion"`
-	LogicalProcessors        int         `json:"logicalProcessors"`
-	TotalMemoryMB            int64       `json:"totalMemoryMB"`
-	VirtualMachinePath       string      `json:"virtualMachinePath"`
-	VirtualHardDiskPath      string      `json:"virtualHardDiskPath"`
-	InstallationType         string      `json:"installationType"`
-	EnhancedSessionSupported bool        `json:"enhancedSessionSupported"`
-	EnhancedSessionEnabled   bool        `json:"enhancedSessionEnabled"`
-	VMServiceStatus          string      `json:"vmServiceStatus"`
-	TermServiceStatus        string      `json:"termServiceStatus"`
-	IsAdmin                  bool        `json:"isAdmin"`
-	ModuleAvailable          bool        `json:"moduleAvailable"`
-	LocalUsers               []LocalUser `json:"localUsers"`
+	ComputerName             string `json:"computerName"`
+	UserName                 string `json:"userName"`
+	OSName                   string `json:"osName"`
+	HyperVVersion            string `json:"hyperVVersion"`
+	LogicalProcessors        int    `json:"logicalProcessors"`
+	TotalMemoryMB            int64  `json:"totalMemoryMB"`
+	VirtualMachinePath       string `json:"virtualMachinePath"`
+	VirtualHardDiskPath      string `json:"virtualHardDiskPath"`
+	InstallationType         string `json:"installationType"`
+	EnhancedSessionSupported bool   `json:"enhancedSessionSupported"`
+	EnhancedSessionEnabled   bool   `json:"enhancedSessionEnabled"`
+	VMServiceStatus          string `json:"vmServiceStatus"`
+	TermServiceStatus        string `json:"termServiceStatus"`
+	IsAdmin                  bool   `json:"isAdmin"`
+	ModuleAvailable          bool   `json:"moduleAvailable"`
 }
 
 // GPUDevice 是主机上的显示适配器。

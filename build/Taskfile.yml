@@ -271,7 +271,7 @@ tasks:
         vars:
           DEV: "true"
     cmds:
-      - '"./{{.BIN_DIR}}/{{.APP_NAME}}-server{{exeExt}}"'
+      - '"./{{.BIN_DIR}}/{{.APP_NAME}}-server{{exeExt}}" -headless'
 
   build:docker:
     summary: Builds a Docker image for server mode deployment

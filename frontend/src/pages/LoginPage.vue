@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useMessage } from "naive-ui";
 import { LockClosedOutline, PersonOutline } from "@vicons/ionicons5";
+import SliderCaptcha from "../components/SliderCaptcha.vue";
 import { errorMessage, isWebMode, webLogin, webMe } from "../api";
 
 const router = useRouter();
@@ -13,6 +14,8 @@ const form = reactive({
   password: "",
 });
 const loading = ref(false);
+const captchaToken = ref("");
+const captchaResetKey = ref(0);
 
 async function submit() {
   if (isWebMode === false) {
@@ -23,12 +26,19 @@ async function submit() {
     message.warning("请输入用户名和密码");
     return;
   }
+  if (!captchaToken.value) {
+    message.warning("请先拖动滑块完成验证");
+    return;
+  }
   loading.value = true;
   try {
-    await webLogin(form.username.trim(), form.password);
+    await webLogin(form.username.trim(), form.password, captchaToken.value);
     await router.replace("/");
   } catch (err) {
     message.error(errorMessage(err));
+    // 登录接口会消费滑块 token，失败后必须重新验证。
+    captchaToken.value = "";
+    captchaResetKey.value += 1;
   } finally {
     loading.value = false;
   }
@@ -78,11 +88,18 @@ onMounted(async () => {
         </n-form-item>
       </n-form>
 
+      <SliderCaptcha
+        v-model:token="captchaToken"
+        :reset-key="captchaResetKey"
+        :disabled="loading"
+      />
+
       <n-button
         type="primary"
         block
         size="large"
         :loading="loading"
+        :disabled="!captchaToken"
         style="margin-top: 6px"
         @click="submit"
       >
@@ -90,8 +107,9 @@ onMounted(async () => {
       </n-button>
 
       <div class="login-hint">
+        滑块验证由服务端生成和校验，未通过验证无法提交登录请求。
         默认用户名 <span class="mono-text">admin</span>，密码可在桌面端
-        “设置 → 网页控制台”中查看或修改。
+        “设置 → 网页服务端”中查看或修改。
       </div>
     </div>
   </div>

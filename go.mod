@@ -3,7 +3,6 @@ module hypervvmmanager
 go 1.26.0
 
 require (
-	github.com/danieljoos/wincred v1.2.3
 	github.com/fatedier/frp v0.72.0
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/wailsapp/wails/v3 v3.1.0

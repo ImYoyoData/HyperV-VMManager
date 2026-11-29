@@ -15,12 +15,12 @@ export type {
     EnvironmentStatus,
     GPUDevice,
     HardDrive,
+    HostCapabilities,
     HostCapacity,
     HostInfo,
     HostNetworkAdapter,
     IntegrationService,
     IntegrationServiceUpdate,
-    LocalUser,
     MemoryOptions,
     NATNetwork,
     NATStaticMapping,
@@ -30,7 +30,6 @@ export type {
     PartitionableGPU,
     RemoveNATStaticMappingRequest,
     SecurityUpdate,
-    SetLocalUserPasswordRequest,
     VM,
     VirtualSwitch
 } from "./models.js";

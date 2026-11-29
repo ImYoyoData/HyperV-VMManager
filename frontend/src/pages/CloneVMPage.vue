@@ -5,19 +5,18 @@ import { useMessage } from "naive-ui";
 import { CopyOutline, FolderOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
+import ServerPathPicker from "../components/ServerPathPicker.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import HostConnectModal from "../components/HostConnectModal.vue";
-import { HyperVService, errorMessage } from "../api";
-import type { CloneRequest, HostCapacity, HostItem, VM, VirtualSwitch } from "../api";
+import { HyperVService, errorMessage, isWebMode } from "../api";
+import type { CloneRequest, HostCapacity, VM, VirtualSwitch } from "../api";
 import { useAppStore } from "../stores/app";
-import { useHostsStore } from "../stores/hosts";
 import { useTaskStore } from "../stores/tasks";
 import { formatMB, switchTypeLabel, vmStateLabel } from "../utils/format";
+import { supportsNestedVirtualization } from "../utils/capabilities";
 
 const router = useRouter();
 const message = useMessage();
 const app = useAppStore();
-const hosts = useHostsStore();
 const taskStore = useTaskStore();
 
 const switches = ref<VirtualSwitch[]>([]);
@@ -25,23 +24,28 @@ const sourceVMs = ref<VM[]>([]);
 const submitting = ref(false);
 const loadingPath = ref(false);
 const defaultsApplied = ref(false);
-const showHostConnect = ref(false);
-const connectTarget = ref<HostItem | null>(null);
-const pendingSubmit = ref(false);
 const targetCapacity = ref<HostCapacity | null>(null);
 const capacityLoading = ref(false);
+const nestedSupported = computed(() =>
+  supportsNestedVirtualization(app.capabilities, app.hostInfo)
+);
 
-const targetHostID = ref("");
-const targetHost = computed(
-  () => hosts.items.find((item) => item.id === targetHostID.value) ?? app.activeHost
-);
-const isRemote = computed(() => !!targetHost.value && !targetHost.value.isLocal);
-const hostOptions = computed(() =>
-  hosts.items.map((item) => ({
-    label: `${item.name}${item.isLocal ? "（本机）" : "（" + item.address + "）"}${item.connected ? "" : " · 未连接"}`,
-    value: item.id,
-  }))
-);
+// 网页端使用内置目录浏览弹窗；桌面端继续使用系统文件对话框。
+const showPicker = ref(false);
+const pickerTarget = ref<"targetDirectory" | "exportDirectory">("targetDirectory");
+
+function openServerPicker(target: "targetDirectory" | "exportDirectory") {
+  pickerTarget.value = target;
+  showPicker.value = true;
+}
+
+function onPickerSelect(value: string) {
+  if (pickerTarget.value === "targetDirectory") {
+    form.targetDirectory = value;
+    return;
+  }
+  form.exportDirectory = value;
+}
 
 const form = reactive({
   sourceName: "",
@@ -153,14 +157,10 @@ function onDriveChange(drive: string) {
   form.targetDirectory = `${drive}\\${rest || "VMs"}`;
 }
 
-async function loadCapacity(hostID: string) {
-  if (!hostID) {
-    targetCapacity.value = null;
-    return;
-  }
+async function loadCapacity() {
   capacityLoading.value = true;
   try {
-    targetCapacity.value = await HyperVService.GetHostCapacity(hostID);
+    targetCapacity.value = await HyperVService.GetHostCapacity();
   } catch {
     targetCapacity.value = null;
   } finally {
@@ -169,8 +169,8 @@ async function loadCapacity(hostID: string) {
 }
 
 async function browseExportDirectory() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的绝对路径");
+  if (isWebMode) {
+    openServerPicker("exportDirectory");
     return;
   }
   try {
@@ -206,10 +206,7 @@ async function refreshSourceDirectory(name: string) {
   if (!name) return;
   loadingPath.value = true;
   try {
-    const directory = await HyperVService.SuggestCloneDirectoryForHost(
-      targetHostID.value,
-      name
-    );
+    const directory = await HyperVService.SuggestCloneDirectory(name);
     if (directory) {
       form.targetDirectory = directory;
     }
@@ -246,8 +243,8 @@ watch(
 );
 
 async function browseDirectory() {
-  if (isRemote.value) {
-    message.warning("目标主机是远程计算机，请手动输入远程主机上的目标目录");
+  if (isWebMode) {
+    openServerPicker("targetDirectory");
     return;
   }
   try {
@@ -292,17 +289,6 @@ async function submit() {
     message.warning("请选择源虚拟机");
     return;
   }
-  const host = hosts.items.find((item) => item.id === targetHostID.value);
-  if (!host) {
-    message.warning("请选择目标计算机");
-    return;
-  }
-  if (!host.connected) {
-    pendingSubmit.value = true;
-    await ensureHostConnected(host);
-    return;
-  }
-
   submitting.value = true;
   try {
     const request: CloneRequest = {
@@ -323,8 +309,8 @@ async function submit() {
       bandwidthMbps: Number(form.bandwidthMbps),
       nestedVirtualization: form.nestedVirtualization,
     };
-    const task = await HyperVService.SubmitClone(targetHostID.value, request);
-    message.success(`克隆任务已提交到 ${host.name}${task ? `（${task.id}）` : ""}`);
+    const task = await HyperVService.SubmitClone(request);
+    message.success(`克隆任务已提交到本机${task ? `（${task.id}）` : ""}`);
     void taskStore.fetch();
     void router.push("/tasks");
   } catch (err) {
@@ -335,78 +321,25 @@ async function submit() {
 }
 
 async function loadSwitches() {
-  const hostID = targetHostID.value;
-  if (!hostID) {
-    switches.value = [];
-    return;
-  }
   try {
-    switches.value = (await HyperVService.ListSwitchesForHost(hostID)) ?? [];
+    switches.value = (await HyperVService.ListSwitches()) ?? [];
   } catch {
     switches.value = [];
   }
 }
 
 async function loadSourceVMs() {
-  const hostID = targetHostID.value;
-  if (!hostID) {
-    sourceVMs.value = [];
-    return;
-  }
   try {
-    sourceVMs.value = (await HyperVService.ListVMsForHost(hostID)) ?? [];
+    sourceVMs.value = (await HyperVService.ListVMs()) ?? [];
   } catch (err) {
     sourceVMs.value = [];
-    message.warning(`读取目标计算机的虚拟机失败：${errorMessage(err)}`);
-  }
-}
-
-async function onTargetHostChange(value: string) {
-  targetHostID.value = value;
-  form.sourceName = "";
-  form.newName = "";
-  form.targetDirectory = "";
-  switches.value = [];
-  const host = hosts.items.find((item) => item.id === value);
-  await ensureHostConnected(host);
-  await Promise.all([loadSwitches(), loadSourceVMs(), loadCapacity(value)]);
-}
-
-async function ensureHostConnected(host: HostItem | undefined): Promise<boolean> {
-  if (!host) return false;
-  if (host.isLocal || host.connected) return true;
-  if (host.passwordSaved) {
-    try {
-      await hosts.connect(host.id, "");
-      message.success(`已连接 ${host.name}`);
-      await hosts.fetch();
-      return true;
-    } catch {
-      // 落回密码输入
-    }
-  }
-  connectTarget.value = host;
-  showHostConnect.value = true;
-  return false;
-}
-
-async function onHostConnected(host: HostItem) {
-  await hosts.fetch();
-  await Promise.all([loadSwitches(), loadSourceVMs()]);
-  if (pendingSubmit.value && host.id === targetHostID.value) {
-    pendingSubmit.value = false;
-    await submit();
+    message.warning(`读取虚拟机列表失败：${errorMessage(err)}`);
   }
 }
 
 onMounted(async () => {
   applyDefaults();
-  await hosts.fetch();
-  if (!targetHostID.value) {
-    targetHostID.value =
-      app.activeHost?.id || hosts.items.find((item) => item.isLocal)?.id || hosts.items[0]?.id || "";
-  }
-  await Promise.all([loadSwitches(), loadSourceVMs(), loadCapacity(targetHostID.value)]);
+  await Promise.all([loadSwitches(), loadSourceVMs(), loadCapacity()]);
 });
 </script>
 
@@ -414,11 +347,6 @@ onMounted(async () => {
   <PageHeader title="克隆虚拟机" subtitle="整台复制源虚拟机，并覆盖名称、位置与硬件配置">
     <n-button size="small" @click="router.push('/vms')">返回虚拟机列表</n-button>
   </PageHeader>
-
-  <n-alert v-if="isRemote" type="warning" class="inline-error" title="目标计算机是远程主机">
-    克隆任务会在远程主机「{{ targetHost?.name }}」上执行。目标目录必须是该远程主机上的绝对路径，
-    且需要足够的磁盘空间用于导出和导入。
-  </n-alert>
 
   <div class="wizard-layout">
     <div class="panel">
@@ -430,22 +358,6 @@ onMounted(async () => {
       </div>
 
       <n-form label-placement="top" size="small">
-        <n-form-item>
-          <template #label>
-            目标计算机
-            <HelpTip>
-              <p>克隆任务会提交到所选计算机上执行，不会切换当前管理主机。</p>
-              <p>源虚拟机列表来自目标计算机；切换目标计算机会重新读取该主机上的虚拟机。</p>
-            </HelpTip>
-          </template>
-          <n-select
-            v-model:value="targetHostID"
-            :options="hostOptions"
-            placeholder="选择目标计算机"
-            @update:value="onTargetHostChange"
-          />
-        </n-form-item>
-
         <div class="form-grid">
           <n-form-item label="源虚拟机">
             <n-select
@@ -495,7 +407,7 @@ onMounted(async () => {
           </template>
           <div class="input-with-button">
             <n-input v-model:value="form.targetDirectory" placeholder="例如 D:\VMs" />
-            <n-button size="small" :loading="loadingPath" :disabled="isRemote" @click="browseDirectory">
+            <n-button size="small" :loading="loadingPath" @click="browseDirectory">
               <template #icon>
                 <n-icon :component="FolderOutline" />
               </template>
@@ -515,7 +427,7 @@ onMounted(async () => {
           <template #label>
             目标磁盘
             <HelpTip>
-              <p>选择新虚拟机文件存放在哪个磁盘。列表显示目标计算机上的固定磁盘与可用空间。</p>
+              <p>选择新虚拟机文件存放在哪个磁盘。列表显示这台电脑上的固定磁盘与可用空间。</p>
               <p>完整复制大约需要源盘已用空间等量的空闲空间；空间不足时可以选择差异磁盘。</p>
             </HelpTip>
           </template>
@@ -555,7 +467,7 @@ onMounted(async () => {
           </template>
           <div class="input-with-button">
             <n-input v-model:value="form.exportDirectory" placeholder="留空使用目标主机临时目录" />
-            <n-button size="small" :disabled="isRemote" @click="browseExportDirectory">
+            <n-button size="small" @click="browseExportDirectory">
               <template #icon>
                 <n-icon :component="FolderOutline" />
               </template>
@@ -630,7 +542,7 @@ onMounted(async () => {
           <n-form-item label="动态内存">
             <n-switch v-model:value="form.dynamic" />
           </n-form-item>
-          <n-form-item>
+          <n-form-item v-if="nestedSupported">
             <template #label>
               嵌套虚拟化
               <HelpTip>
@@ -679,8 +591,8 @@ onMounted(async () => {
     <div class="summary-card">
       <div class="summary-title">克隆摘要</div>
       <div class="summary-row">
-        <span class="key">目标计算机</span>
-        <span class="value">{{ targetHost?.name || "—" }}<template v-if="isRemote">（远程）</template></span>
+        <span class="key">执行主机</span>
+        <span class="value">{{ app.hostName }}</span>
       </div>
       <div class="summary-row">
         <span class="key">源虚拟机</span>
@@ -723,7 +635,7 @@ onMounted(async () => {
         <span class="key">带宽</span>
         <span class="value">{{ form.bandwidthMbps > 0 ? `${form.bandwidthMbps} Mbps` : "不限" }}</span>
       </div>
-      <div class="summary-row">
+      <div v-if="nestedSupported" class="summary-row">
         <span class="key">嵌套虚拟化</span>
         <span class="value">{{ form.nestedVirtualization ? "开启" : "关闭" }}</span>
       </div>
@@ -746,10 +658,15 @@ onMounted(async () => {
       </div>
     </div>
   </div>
-  <HostConnectModal
-    v-model:show="showHostConnect"
-    :host="connectTarget"
-    @connected="onHostConnected"
+
+  <ServerPathPicker
+    v-model:show="showPicker"
+    :title="pickerTarget === 'targetDirectory' ? '选择克隆虚拟机存放目录' : '选择克隆临时导出目录'"
+    mode="directory"
+    :initial-path="pickerTarget === 'targetDirectory'
+      ? (form.targetDirectory || app.settings?.storageRoot || 'C:\\\\')
+      : (form.exportDirectory || form.targetDirectory || 'C:\\\\')"
+    @select="onPickerSelect"
   />
 </template>
 

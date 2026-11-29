@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"hypervvmmanager/internal/hosts"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/tunnel"
@@ -21,6 +21,7 @@ type fakeBackend struct {
 	lastClone       hyperv.CloneRequest
 	lastDeleteFiles bool
 	summaryCalls    int
+	lastNAT         hyperv.CreateNATRequest
 }
 
 func (f *fakeBackend) ListVMs() ([]hyperv.VM, error) {
@@ -40,29 +41,54 @@ func (f *fakeBackend) GetHostInfo() (*hyperv.HostInfo, error) {
 	return &hyperv.HostInfo{ComputerName: "TEST"}, nil
 }
 
-func (f *fakeBackend) ListHosts() ([]hosts.Item, error) {
-	return []hosts.Item{{ID: "local", Name: "本机", IsLocal: true, Connected: true, Active: true}}, nil
+func (f *fakeBackend) GetCapabilities() *hyperv.HostCapabilities {
+	return &hyperv.HostCapabilities{
+		BuildNumber:          26100,
+		NestedVirtualization: true,
+		TPM:                  true,
+		SecureBoot:           true,
+	}
 }
-
-func (f *fakeBackend) ConnectHost(id string, password string, remember bool) (*hosts.Item, error) {
-	return &hosts.Item{ID: id, Connected: true, Active: true, PasswordSaved: remember}, nil
-}
-
-func (f *fakeBackend) ForgetHostCredential(id string) error { return nil }
 
 func (f *fakeBackend) ListSwitches() ([]hyperv.VirtualSwitch, error) {
 	return []hyperv.VirtualSwitch{{Name: "Default Switch", SwitchType: "Internal"}}, nil
 }
 
+func (f *fakeBackend) ListHostNetworkAdapters() ([]hyperv.HostNetworkAdapter, error) {
+	return nil, nil
+}
+
+func (f *fakeBackend) CreateSwitch(req hyperv.CreateSwitchRequest) error { return nil }
+func (f *fakeBackend) RemoveSwitch(name string) error                    { return nil }
+
 func (f *fakeBackend) SuggestCloneDirectory(sourceName string) (string, error) {
 	return `D:\VMs`, nil
 }
 
-func (f *fakeBackend) SubmitCreate(hostID string, req hyperv.CreateRequest) (*tasks.Task, error) {
+func (f *fakeBackend) ListNATNetworks() ([]hyperv.NATNetwork, error) {
+	return []hyperv.NATNetwork{{Name: "NAT-Internal", Prefix: "192.168.100.0/24"}}, nil
+}
+
+func (f *fakeBackend) CreateNATNetwork(req hyperv.CreateNATRequest) error {
+	f.lastNAT = req
+	return nil
+}
+
+func (f *fakeBackend) RemoveNATNetwork(name string) error { return nil }
+
+func (f *fakeBackend) AddNATStaticMapping(req hyperv.NATStaticMappingRequest) error {
+	return nil
+}
+
+func (f *fakeBackend) RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error {
+	return nil
+}
+
+func (f *fakeBackend) SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error) {
 	return &tasks.Task{ID: "T-CREATE", Kind: "create", Target: req.Name, Status: "queued"}, nil
 }
 
-func (f *fakeBackend) SubmitClone(hostID string, req hyperv.CloneRequest) (*tasks.Task, error) {
+func (f *fakeBackend) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error) {
 	f.lastClone = req
 	return &tasks.Task{ID: "T-CLONE", Kind: "clone", Target: req.NewName, Status: "queued"}, nil
 }
@@ -96,57 +122,97 @@ func (f *fakeBackend) GetTask(id string) (*tasks.Task, error) {
 	return &tasks.Task{ID: id, Status: "running", Progress: 42}, nil
 }
 
-func (f *fakeBackend) CancelTask(id string) error {
-	return nil
-}
-
-func (f *fakeBackend) ListVMsForHost(hostID string) ([]hyperv.VM, error) {
-	return f.ListVMs()
-}
-
-func (f *fakeBackend) ListSwitchesForHost(hostID string) ([]hyperv.VirtualSwitch, error) {
-	return f.ListSwitches()
-}
-
-func (f *fakeBackend) ListHostNetworkAdapters() ([]hyperv.HostNetworkAdapter, error) {
-	return nil, nil
-}
-
-func (f *fakeBackend) CreateSwitch(req hyperv.CreateSwitchRequest) error { return nil }
-func (f *fakeBackend) RemoveSwitch(name string) error                    { return nil }
-
-func (f *fakeBackend) SuggestCloneDirectoryForHost(hostID, sourceName string) (string, error) {
-	return `D:\VMs`, nil
-}
-
-func (f *fakeBackend) GetActiveHost() (*hosts.Item, error) {
-	return &hosts.Item{ID: hosts.LocalID, Name: "本机", IsLocal: true, Connected: true, Active: true}, nil
-}
-
-func (f *fakeBackend) AddHost(request hosts.Request) (*hosts.Item, error) {
-	return &hosts.Item{ID: "host-new", Name: request.Name}, nil
-}
-
-func (f *fakeBackend) UpdateHost(request hosts.Request) (*hosts.Item, error) {
-	return &hosts.Item{ID: request.ID, Name: request.Name}, nil
-}
-
-func (f *fakeBackend) RemoveHost(id string) error { return nil }
-
-func (f *fakeBackend) SetActiveHost(id string) (*hosts.Item, error) {
-	return &hosts.Item{ID: id, Active: true, Connected: true}, nil
-}
+func (f *fakeBackend) CancelTask(id string) error { return nil }
 
 func (f *fakeBackend) GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
 	return &hyperv.EnvironmentStatus{Ready: true}, nil
 }
 
-func (f *fakeBackend) GetHostCapacity(hostID string) (*hyperv.HostCapacity, error) {
-	return &hyperv.HostCapacity{HostID: hostID, LogicalProcessors: 16, AvailableCPU: 12}, nil
+func (f *fakeBackend) GetHostCapacity() (*hyperv.HostCapacity, error) {
+	return &hyperv.HostCapacity{HostID: "local", LogicalProcessors: 16, AvailableCPU: 12}, nil
 }
 
 func (f *fakeBackend) GetTunnelStatus() tunnel.Status {
 	return tunnel.Status{Enabled: false}
+}
+
+func (f *fakeBackend) GetTunnelProfileStatuses() map[string]tunnel.Status {
+	return map[string]tunnel.Status{}
+}
+
+func (f *fakeBackend) SaveTunnelProfile(profile settings.TunnelProfile) (*settings.Settings, error) {
+	value := settings.Defaults()
+	value.TunnelProfiles = []settings.TunnelProfile{profile}
+	return &value, nil
+}
+
+func (f *fakeBackend) RemoveTunnelProfile(id string) (*settings.Settings, error) {
+	value := settings.Defaults()
+	return &value, nil
+}
+
+func (f *fakeBackend) RestartTunnelProfile(id string) (tunnel.Status, error) {
+	return tunnel.Status{}, nil
+}
+
+func (f *fakeBackend) SaveTunnelProfileProxy(profileID string, proxy settings.TunnelProfileProxy) (*settings.Settings, error) {
+	value := settings.Defaults()
+	return &value, nil
+}
+
+func (f *fakeBackend) RemoveTunnelProfileProxy(profileID, proxyName string) (*settings.Settings, error) {
+	value := settings.Defaults()
+	return &value, nil
+}
+
+func (f *fakeBackend) ParseTunnelConfig(text string) (*tunnel.ParsedConfig, error) {
+	return &tunnel.ParsedConfig{}, nil
+}
+
+func (f *fakeBackend) ProbeTunnelServer(profile settings.TunnelProfile) (*tunnel.ServerInfo, error) {
+	return &tunnel.ServerInfo{Reachable: true}, nil
+}
+
+func (f *fakeBackend) ListAPIKeysWeb() ([]settings.APIKey, error) {
+	return []settings.APIKey{}, nil
+}
+
+func (f *fakeBackend) CreateAPIKeyWeb(name, permission string) (*settings.APIKey, error) {
+	return &settings.APIKey{ID: "key-test", Name: name, Permission: permission}, nil
+}
+
+func (f *fakeBackend) UpdateAPIKeyWeb(id, name, permission string) (*settings.APIKey, error) {
+	return &settings.APIKey{ID: id, Name: name, Permission: permission}, nil
+}
+
+func (f *fakeBackend) DeleteAPIKeyWeb(id string) error { return nil }
+
+func (f *fakeBackend) RegenerateAPIKeyTokenWeb(id string) (*settings.APIKey, error) {
+	return &settings.APIKey{ID: id, Token: "new-token"}, nil
+}
+
+func (f *fakeBackend) ListPortForwards() []portforward.Rule {
+	return []portforward.Rule{}
+}
+
+func (f *fakeBackend) GetPortForwardStatuses() map[string]portforward.Status {
+	return map[string]portforward.Status{}
+}
+
+func (f *fakeBackend) ReconcilePortForwards() map[string]portforward.Status {
+	return map[string]portforward.Status{}
+}
+
+func (f *fakeBackend) SavePortForward(rule portforward.Rule) ([]portforward.Rule, error) {
+	return []portforward.Rule{rule}, nil
+}
+
+func (f *fakeBackend) RemovePortForward(id string) ([]portforward.Rule, error) {
+	return []portforward.Rule{}, nil
+}
+
+func (f *fakeBackend) RestartPortForward(id string) ([]portforward.Rule, error) {
+	return []portforward.Rule{}, nil
 }
 
 func (f *fakeBackend) GetEnhancedSessionStatus() (*hyperv.EnhancedSessionStatus, error) {
@@ -170,7 +236,7 @@ func (f *fakeBackend) SaveSettings(value settings.Settings) (*settings.Settings,
 
 func (f *fakeBackend) GetDataDirectory() string { return `C:\data` }
 
-func (f *fakeBackend) GetVersions() (string, string) { return "0.1.1", "3.1.0" }
+func (f *fakeBackend) GetVersions() (string, string) { return "0.6.0", "3.1.0" }
 
 func (f *fakeBackend) IsAdmin() bool { return true }
 
@@ -187,6 +253,7 @@ func startServer(t *testing.T) (*fakeBackend, string, func()) {
 		APIKeys: []settings.APIKey{{
 			ID: "key-test", Name: "test", Token: "secret-token", Permission: settings.PermissionAdmin,
 		}},
+		CaptchaDebug: true,
 	})
 	if !status.Running {
 		t.Fatalf("API 启动失败: %s", status.Error)
@@ -243,24 +310,56 @@ func TestHTTPAPIAuth(t *testing.T) {
 	}
 }
 
-func TestHTTPAPIHosts(t *testing.T) {
+func TestHTTPAPILocalCapabilities(t *testing.T) {
 	_, base, shutdown := startServer(t)
 	defer shutdown()
 
-	response, body := doRequest(t, http.MethodGet, base+"/api/v1/hosts", "secret-token", nil)
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/capabilities", "secret-token", nil)
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("主机列表应返回 200，实际 %d：%s", response.StatusCode, body)
+		t.Fatalf("能力接口应返回 200，实际 %d：%s", response.StatusCode, body)
 	}
-	if !strings.Contains(string(body), `"local"`) {
-		t.Fatalf("主机列表内容不正确: %s", body)
+	if !strings.Contains(string(body), `"nestedVirtualization":true`) {
+		t.Fatalf("能力接口内容不正确: %s", body)
 	}
 
-	response, body = doRequest(t, http.MethodPost, base+"/api/v1/hosts/host-1/connect", "secret-token", map[string]string{"password": "secret"})
+	response, body = doRequest(t, http.MethodGet, base+"/api/v1/capacity", "secret-token", nil)
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("连接主机应返回 200，实际 %d：%s", response.StatusCode, body)
+		t.Fatalf("资源接口应返回 200，实际 %d：%s", response.StatusCode, body)
 	}
-	if !strings.Contains(string(body), `"active":true`) {
-		t.Fatalf("连接结果不正确: %s", body)
+
+	response, _ = doRequest(t, http.MethodGet, base+"/api/v1/hosts", "secret-token", nil)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("主机切换接口应已移除，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPINAT(t *testing.T) {
+	backend, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/nat", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("NAT 列表应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/nat", "secret-token", map[string]any{
+		"name": "NAT-Test", "switchName": "NAT-Test", "hostIP": "192.168.120.1", "prefixLength": 24,
+	})
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("创建 NAT 应返回 201，实际 %d：%s", response.StatusCode, body)
+	}
+	if backend.lastNAT.Name != "NAT-Test" {
+		t.Fatalf("NAT 请求未传给后端: %+v", backend.lastNAT)
+	}
+}
+
+func TestHTTPAPIPortForwardReconcile(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/portforwards/reconcile", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("重算端口转发应返回 200，实际 %d：%s", response.StatusCode, body)
 	}
 }
 
@@ -413,18 +512,106 @@ func TestHTTPAPILoginRateLimit(t *testing.T) {
 	_, base, shutdown := startServer(t)
 	defer shutdown()
 
-	bad := map[string]string{"username": "admin", "password": "wrong"}
+	bad := func() map[string]string {
+		return map[string]string{
+			"username":     "admin",
+			"password":     "wrong",
+			"captchaToken": solveCaptcha(t, base),
+		}
+	}
 	for i := 0; i < 5; i++ {
-		response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", bad)
+		response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", bad())
 		if response.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("第 %d 次错误密码应返回 401，实际 %d：%s", i+1, response.StatusCode, body)
 		}
 	}
-	response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", bad)
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", bad())
 	if response.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("连续失败后应返回 429，实际 %d：%s", response.StatusCode, body)
 	}
 	if response.Header.Get("Retry-After") == "" {
 		t.Fatal("429 响应应包含 Retry-After")
+	}
+}
+
+// solveCaptcha 在测试模式下读取 debugOffset 并完成一次滑块验证。
+func solveCaptcha(t *testing.T, base string) string {
+	t.Helper()
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/captcha", "", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("获取验证码失败: %d %s", response.StatusCode, body)
+	}
+	var challenge struct {
+		ID          string `json:"id"`
+		DebugOffset int    `json:"debugOffset"`
+	}
+	if err := json.Unmarshal(body, &challenge); err != nil || challenge.ID == "" {
+		t.Fatalf("验证码响应不正确: %v %s", err, body)
+	}
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/auth/captcha/verify", "", map[string]any{
+		"id": challenge.ID, "offset": challenge.DebugOffset,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("滑块验证失败: %d %s", response.StatusCode, body)
+	}
+	var result struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil || result.Token == "" {
+		t.Fatalf("验证 token 不正确: %v %s", err, body)
+	}
+	return result.Token
+}
+
+func TestHTTPAPICaptchaRequired(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 不带滑块 token 的登录必须被拒绝。
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", map[string]string{
+		"username": "admin", "password": "secret",
+	})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("缺少滑块验证应返回 400，实际 %d：%s", response.StatusCode, body)
+	}
+
+	// 错误位置会消耗挑战，不能重复尝试。
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/auth/captcha", "", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("获取验证码失败: %d %s", response.StatusCode, body)
+	}
+	var challenge struct {
+		ID          string `json:"id"`
+		DebugOffset int    `json:"debugOffset"`
+	}
+	if err := json.Unmarshal(body, &challenge); err != nil {
+		t.Fatal(err)
+	}
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/auth/captcha/verify", "", map[string]any{
+		"id": challenge.ID, "offset": challenge.DebugOffset + 80,
+	})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("错误位置应返回 400，实际 %d", response.StatusCode)
+	}
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/auth/captcha/verify", "", map[string]any{
+		"id": challenge.ID, "offset": challenge.DebugOffset,
+	})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("挑战应只能尝试一次，实际 %d", response.StatusCode)
+	}
+
+	// 正确完成后可以登录，token 只能使用一次。
+	token := solveCaptcha(t, base)
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", map[string]string{
+		"username": "admin", "password": "secret", "captchaToken": token,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("完成滑块后登录应成功，实际 %d：%s", response.StatusCode, body)
+	}
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", map[string]string{
+		"username": "admin", "password": "secret", "captchaToken": token,
+	})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replay 的滑块 token 应被拒绝，实际 %d", response.StatusCode)
 	}
 }

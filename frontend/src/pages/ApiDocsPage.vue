@@ -37,7 +37,7 @@ interface ApiGroup {
 const groups: ApiGroup[] = [
   {
     title: "基础信息",
-    description: "鉴权、主机与网络信息查询。所有请求都需要 Bearer Token。",
+    description: "鉴权、本机能力与网络信息查询。所有请求都需要 Bearer Token。",
     endpoints: [
       {
         method: "GET",
@@ -48,37 +48,19 @@ const groups: ApiGroup[] = [
       },
       {
         method: "GET",
-        path: "/api/v1/hosts",
-        title: "计算机列表",
+        path: "/api/v1/host",
+        title: "本机信息",
         description:
-          "返回已配置的本机与远程 Hyper-V 主机、连接状态、当前主机。远程主机需要先成功连接。",
-        response: `{"items":[{"id":"local","name":"本机","isLocal":true,"connected":true,"active":true},{"id":"host-7f3a","name":"实验室 Hyper-V","address":"192.168.1.20","connected":false,"active":false}]}`,
-      },
-      {
-        method: "POST",
-        path: "/api/v1/hosts/{id}/connect",
-        title: "连接并切换计算机",
-        description:
-          "建立 WinRM 会话并验证 Get-VMHost 权限，成功后把该主机设为当前主机。密码仅本次请求使用，不写入磁盘。之后所有提交类接口都作用于当前主机。",
-        params: [
-          { name: "id", type: "string（路径）", required: "是", description: "计算机 ID（local 表示本机）" },
-        ],
-        body: [
-          { name: "password", type: "string", required: "条件", description: "远程 Windows 账户密码；用户名为空或使用当前凭据时可省略" },
-        ],
-        response: `200 OK，返回连接后的主机对象，active=true`,
-        example: `curl -X POST "http://127.0.0.1:17890/api/v1/hosts/host-7f3a/connect" \\
-  -H "Authorization: Bearer <token>" \\
-  -H "Content-Type: application/json" \\
-  -d '{"password":"<password>"}'`,
+          "返回本机名称、操作系统、Hyper-V 版本、CPU、内存、默认虚拟机目录与增强会话状态。",
+        response: `{"computerName":"YOYO","osName":"Windows 11 Pro 10.0.26100","hyperVVersion":"2.0.0.0","logicalProcessors":16,"totalMemoryMB":32768,"enhancedSessionEnabled":true,...}`,
       },
       {
         method: "GET",
-        path: "/api/v1/host",
-        title: "当前主机信息",
+        path: "/api/v1/capabilities",
+        title: "主机能力",
         description:
-          "返回当前主机名、操作系统、Hyper-V 版本、CPU、内存、默认虚拟机目录与增强会话状态。",
-        response: `{"computerName":"YOYO","osName":"Windows 11 Pro 10.0.26100","hyperVVersion":"2.0.0.0","logicalProcessors":16,"totalMemoryMB":32768,"enhancedSessionEnabled":true,...}`,
+          "返回当前宿主机支持的高级配置：嵌套虚拟化、TPM、安全启动、VMQ、SR-IOV、IPsec 卸载、VBS 等。前端据此隐藏不支持的选项。",
+        response: `{"buildNumber":26100,"nestedVirtualization":true,"tpm":true,"secureBoot":true,"secureBootTemplates":["MicrosoftWindows","MicrosoftUEFICertificateAuthority"],"vmq":true,"sriov":false,"ipsecOffload":false,"vbs":true}`,
       },
       {
         method: "GET",
@@ -89,12 +71,18 @@ const groups: ApiGroup[] = [
       },
       {
         method: "GET",
-        path: "/api/v1/hosts/{id}/capacity",
-        title: "计算机容量",
+        path: "/api/v1/capacity",
+        title: "本机容量",
         description:
-          "汇总指定计算机的 CPU、内存、磁盘总量与已分配/剩余情况，用于新建虚拟机前判断资源是否足够。",
-        params: [{ name: "id", type: "string（路径）", required: "是", description: "计算机 ID" }],
+          "汇总本机的 CPU、内存、磁盘总量与已分配/剩余情况，用于新建虚拟机前判断资源是否足够。",
         response: `{"hostID":"local","logicalProcessors":16,"allocatedCPU":4,"availableCPU":12,"totalMemoryMB":32768,"allocatedMemoryMB":8192,"availableMemoryMB":20160,"disks":[...]}`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/nat",
+        title: "NAT 网络列表",
+        description: "返回本机的 Windows NAT 实例、内部交换机、主机 IP 与静态端口映射。",
+        response: `{"items":[{"name":"NAT-Internal","prefix":"192.168.100.0/24","hostIP":"192.168.100.1","switchName":"NAT-Internal","active":true}]}`,
       },
       {
         method: "GET",
@@ -174,15 +162,7 @@ const groups: ApiGroup[] = [
         path: "/api/v1/vms",
         title: "新建虚拟机",
         description:
-          "从空硬盘、差异磁盘或完整复制创建虚拟机。任务会先创建虚拟硬盘，再创建虚拟机并应用硬件配置。可用 hostId 指定目标计算机。",
-        params: [
-          {
-            name: "hostId",
-            type: "string（查询参数）",
-            required: "否",
-            description: "目标计算机 ID；省略时使用当前主机。也可以放在 X-HyperV-Host 请求头中",
-          },
-        ],
+          "从空硬盘、差异磁盘或完整复制创建虚拟机。任务会先创建虚拟硬盘，再创建虚拟机并应用硬件配置。",
         body: [
           { name: "name", type: "string", required: "是", description: "新虚拟机名称，不能包含 \\ / : * ? \" < > |" },
           { name: "generation", type: "number", required: "是", description: "代数：1（BIOS）或 2（UEFI）" },
@@ -238,15 +218,9 @@ const groups: ApiGroup[] = [
         path: "/api/v1/vms/{name}/clone",
         title: "克隆虚拟机",
         description:
-          "克隆源虚拟机并应用内存/CPU/网络/带宽。diskMode=copy 使用导出/导入生成独立磁盘；diskMode=differencing 使用差异磁盘，速度快、占用小，但依赖源盘。可用 hostId 指定目标计算机。",
+          "克隆源虚拟机并应用内存/CPU/网络/带宽。diskMode=copy 使用导出/导入生成独立磁盘；diskMode=differencing 使用差异磁盘，速度快、占用小，但依赖源盘。",
         params: [
           { name: "name", type: "string（路径）", required: "是", description: "源虚拟机名称" },
-          {
-            name: "hostId",
-            type: "string（查询参数）",
-            required: "否",
-            description: "目标计算机 ID；省略时使用当前主机。也可以放在 X-HyperV-Host 请求头中",
-          },
         ],
         body: [
           { name: "newName", type: "string", required: "是", description: "新虚拟机名称" },
@@ -352,7 +326,7 @@ const token = computed(() => app.settings?.apiKeys?.[0]?.token || "<token>");
 const taskFields: ApiParam[] = [
   { name: "id", type: "string", description: "任务 ID，用于后续查询" },
   { name: "kind", type: "string", description: "clone | create | edit | delete | power" },
-  { name: "hostID", type: "string", description: "提交任务时绑定的主机 ID（local 表示本机）" },
+  { name: "hostID", type: "string", description: "固定为 local（应用只管理本机）" },
   { name: "target", type: "string", description: "目标虚拟机名称" },
   { name: "status", type: "string", description: "queued | running | succeeded | failed | canceled" },
   { name: "progress", type: "number", description: "进度百分比 0-100" },
@@ -380,24 +354,23 @@ Base URL: ${baseURL.value}
 Content-Type: application/json
 
 ## 规则
-1. 新建、克隆、编辑、删除、电源操作都是异步任务，返回 202 和 task.id；用 GET /api/v1/tasks/{id} 轮询，status 为 queued/running/succeeded/failed/canceled。
-2. 默认操作“当前主机”；可以用 ?hostId=<id> 查询参数或 X-HyperV-Host 请求头指定目标计算机。
-3. API Key 可能只允许管理部分计算机；403 表示没有该计算机权限。
-4. 远程计算机上的目录、镜像、ISO 必须传该远程计算机上的绝对路径。
-5. 电源 action：start | stop | turnoff | save | pause | resume | restart。
-6. 删除虚拟机默认只删除配置；需要同时删除文件时传 deleteFiles=true。
+1. 应用只管理运行它的这一台 Windows 主机，所有接口都作用于本机，不需要也不支持 hostId。
+2. 新建、克隆、编辑、删除、电源操作都是异步任务，返回 202 和 task.id；用 GET /api/v1/tasks/{id} 轮询，status 为 queued/running/succeeded/failed/canceled。
+3. 目录、镜像、ISO 必须使用本机上的绝对路径。
+4. 电源 action：start | stop | turnoff | save | pause | resume | restart。
+5. 删除虚拟机默认只删除配置；需要同时删除文件时传 deleteFiles=true。
+6. API Key 权限：read 只能查询；write 可以提交任务；admin 还可以修改设置和 API Key。
 
 ## 常用接口
 - GET /api/v1/health
-- GET /api/v1/hosts
-- GET /api/v1/hosts/{id}
-- GET /api/v1/hosts/{id}/capacity
-- POST /api/v1/hosts/{id}/connect        {"password":"...","remember":true}
-- GET /api/v1/vms?hostId=<hostId>
+- GET /api/v1/bootstrap
+- GET /api/v1/host
+- GET /api/v1/capabilities
+- GET /api/v1/capacity
 - GET /api/v1/vms?summary=1              轻量列表（轮询/自动刷新用）
 - GET /api/v1/vms/{name}
-- POST /api/v1/vms?hostId=<hostId>      新建虚拟机
-- POST /api/v1/vms/{name}/clone?hostId=<hostId>
+- POST /api/v1/vms                      新建虚拟机
+- POST /api/v1/vms/{name}/clone
 - PATCH /api/v1/vms/{name}
 - DELETE /api/v1/vms/{name}?deleteFiles=false
 - POST /api/v1/vms/{name}/power          {"action":"start"}
@@ -406,32 +379,33 @@ Content-Type: application/json
 - POST /api/v1/tasks/{id}/cancel
 - GET /api/v1/tasks/stats
 - GET /api/v1/switches
-- GET /api/v1/host
+- GET /api/v1/nat
+- GET /api/v1/portforwards
+- POST /api/v1/portforwards/reconcile
 - GET /api/v1/tunnel
 
 ## 新建虚拟机示例
-POST /api/v1/vms?hostId=<hostId>
+POST /api/v1/vms
 {
   "name": "win11-test",
   "generation": 2,
-  "directory": "D:\\\\VMs",
+  "directory": "D:\\VMs",
   "memory": {"startupMB":4096,"dynamic":false,"minimumMB":1024,"maximumMB":8192},
   "cpuCount": 4,
   "switchName": "Default Switch",
   "bandwidthMbps": 100,
   "diskMode": "differencing",
-  "imagePath": "D:\\\\Images\\\\win11.vhdx",
+  "imagePath": "D:\\Images\\win11.vhdx",
   "diskSizeGB": 60,
-  "isoPath": "D:\\\\Images\\\\win11.iso",
+  "isoPath": "D:\\Images\\win11.iso",
   "disableCheckpoints": true
 }
 
 ## 推荐工作流
-1. GET /hosts 找到目标计算机，记录 id。
-2. 未连接时 POST /hosts/{id}/connect。
-3. GET /vms?hostId=<id> 确认名称不冲突，并读取网络与磁盘信息。
-4. POST /vms?hostId=<id> 提交新建/克隆任务。
-5. 轮询 GET /tasks/{id}，直到 succeeded 或 failed；失败时读取 error 与 logs。
+1. GET /vms?summary=1 确认名称不冲突，并读取网络与磁盘信息。
+2. 需要时 GET /capabilities 确认宿主机支持嵌套虚拟化、TPM 等高级配置。
+3. POST /vms 或 /vms/{name}/clone 提交任务。
+4. 轮询 GET /tasks/{id}，直到 succeeded 或 failed；失败时读取 error 与 logs。
 `);
 
 function downloadSkillPack() {
@@ -543,15 +517,11 @@ function downloadSkillPack() {
       提交任务时如果同一目标已有未完成的同类任务，会返回 400。
     </n-alert>
     <n-alert type="info" :show-icon="true" style="margin-top: 12px">
-      当前 API 操作的是“当前主机”。先通过 <span class="mono-text">GET /api/v1/hosts</span> 查看计算机，
-      再用 <span class="mono-text">POST /api/v1/hosts/{id}/connect</span> 连接并切换；
-      新建和克隆接口也可以通过 <span class="mono-text">?hostId=</span> 或
-      <span class="mono-text">X-HyperV-Host</span> 显式指定目标计算机，而不切换当前主机。
-      远程主机需要启用 WinRM，并且账户具备 Hyper-V 管理权限。
+      所有接口固定操作运行本应用的这台电脑，不需要先连接主机，也没有计算机切换或 hostId 参数。
+      新建、克隆和编辑时，虚拟机目录、镜像与 ISO 必须填写本机上的绝对路径。
     </n-alert>
     <n-alert type="warning" :show-icon="true" style="margin-top: 10px">
-      连接远程主机时，虚拟机目录、镜像和 ISO 必须填写远程主机上的绝对路径；本机文件选择器不可用。
-      远程密码只保存在应用进程内存中，不会写入磁盘。
+      需要管理另一台 Hyper-V 主机时，请在那台主机上运行本应用，再通过它的网页控制台或 API 访问。
     </n-alert>
   </div>
 

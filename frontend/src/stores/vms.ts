@@ -9,11 +9,11 @@ interface FetchOptions {
   force?: boolean;
 }
 
-// 同一时间只允许一个列表请求。切换主机、任务完成和定时刷新可能同时触发，
+// 同一时间只允许一个列表请求。任务完成和定时刷新可能同时触发，
 // 合并成一次调用可以避免重复启动 PowerShell，明显降低 CPU 与内存占用。
 let inFlightFetch: Promise<void> | null = null;
 let lastFetchAt = 0;
-// 切换主机时递增，用来丢弃旧主机仍在途的请求结果。
+// 清空缓存时递增，用来丢弃仍在途的旧请求结果。
 let fetchGeneration = 0;
 // 静默刷新在这个时间窗口内复用上一次结果，避免同一秒内的重复请求。
 const SILENT_DEDUPE_MS = 1500;

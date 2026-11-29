@@ -33,7 +33,7 @@ type ApplyPortProxyRequest struct {
 }
 
 // portProxyFunctions 定义 portproxy 的读取与写入函数，供 NAT 与端口转发共用。
-// 端口转发直接使用 netsh，不依赖 Hyper-V 模块，远程主机通过 WinRM 同样可执行。
+// 端口转发直接使用 netsh，不依赖 Hyper-V 模块。
 const portProxyFunctions = `
 function Get-HvPortProxyRules {
   $items = @()
