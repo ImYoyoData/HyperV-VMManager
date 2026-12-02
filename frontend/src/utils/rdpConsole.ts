@@ -128,7 +128,14 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     })();
   });
 
-  const session = await builder.connect();
+  let session: Session;
+  try {
+    session = await builder.connect();
+  } catch (err) {
+    // WASM 抛出的 IronError 没有 message 字段，直接展示会变成
+    // {"__wbg_ptr":123456} 这种无意义内容，这里翻译成可读原因。
+    throw new Error(describeIronError(err));
+  }
   connectedSession = session;
   const size = session.desktopSize();
   canvas.width = size.width;
@@ -158,6 +165,61 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
       }
     },
   };
+}
+
+/** 把 WASM IronError 的 kind()/backtrace() 翻译成用户能看懂的中文。 */
+function describeIronError(err: unknown): string {
+  const record = err as { kind?: () => number; backtrace?: () => string };
+  let kind: number | undefined;
+  let backtrace = "";
+  try {
+    kind = typeof record?.kind === "function" ? record.kind() : undefined;
+  } catch {
+    kind = undefined;
+  }
+  try {
+    backtrace = typeof record?.backtrace === "function" ? record.backtrace() : "";
+  } catch {
+    backtrace = "";
+  }
+
+  switch (kind) {
+    case 1: // WrongPassword
+      return "用户名或密码错误。请确认虚拟机里的 Windows 账号和密码（本地账号的域可以留空）。";
+    case 2: // LogonFailure
+      return "登录被拒绝。可能是账号被锁定、密码过期，或该账号不允许远程登录。";
+    case 3: // AccessDenied
+      return "该账号没有远程桌面登录权限。请在虚拟机里把账号加入「Remote Desktop Users」组，或使用管理员账号。";
+    case 4: // RDCleanPath
+      return "远程桌面中转握手失败，请确认管理服务仍在运行，并检查虚拟机的 RDP 服务。";
+    case 5: // ProxyConnect
+      return "无法通过管理服务建立远程桌面通道，请确认服务端仍在运行、网络没有被中断。";
+    default:
+      break;
+  }
+
+  // 兜底：从 backtrace 里挑出最有信息量的一行。
+  const hint = backtrace
+    .split(/[\r\n]+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .pop();
+  if (hint) {
+    if (/tls|handshake/i.test(hint)) {
+      return "与虚拟机的 TLS 握手失败，请确认虚拟机内已开启远程桌面并允许网络级身份验证。";
+    }
+    if (/closed|disconnect|eof/i.test(hint)) {
+      return "远程桌面连接被关闭。虚拟机可能已关机、重启，或会话被其他用户接管。";
+    }
+    if (/timeout|unreachable|refused/i.test(hint)) {
+      return "无法连接到虚拟机的 3389 端口，请确认虚拟机正在运行且已获取 IP。";
+    }
+    if (/credssp|nla|logon/i.test(hint)) {
+      return "远程登录认证失败，请检查账号密码，或在虚拟机中调整远程桌面的身份验证要求。";
+    }
+    return `远程桌面连接失败：${hint}`;
+  }
+  return "远程桌面连接失败，请检查虚拟机状态、账号密码和远程桌面设置。";
 }
 
 /** PS/2 Set 1 扫描码映射，用于把浏览器键盘事件送进 RDP。 */

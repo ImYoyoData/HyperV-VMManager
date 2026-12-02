@@ -142,7 +142,14 @@ async function save(notify = false) {
     message.warning("设置尚未加载");
     return;
   }
-  if (!form.storageRoot.trim() || !form.logDir.trim() || !form.web.username.trim()) {
+  const missing: string[] = [];
+  if (!form.storageRoot.trim()) missing.push("存储目录");
+  if (!form.logDir.trim()) missing.push("日志目录");
+  if (!form.web.username.trim()) missing.push("登录用户名");
+  if (missing.length > 0) {
+    // 之前这里静默返回，用户以为已保存但实际没写入。
+    saveError.value = `${missing.join("、")}不能为空，设置未保存`;
+    if (notify) message.warning(saveError.value);
     return;
   }
   const snapshot = draftSnapshot();
@@ -276,12 +283,61 @@ async function copyText(value: string, label = "内容") {
   }
 }
 
-function regenerateWebPassword() {
-  const bytes = new Uint8Array(8);
+// ---------- 修改网页密码 ----------
+const showPasswordDialog = ref(false);
+const newPassword = ref("");
+const confirmPassword = ref("");
+const passwordBusy = ref(false);
+/** 输入框显示的掩码文本，只是视觉占位，不暴露真实密码。 */
+const passwordMaskText = computed(() => (form.web.username ? "••••••••" : ""));
+
+/** 监听地址是否暴露到本机以外的网络。 */
+const listenOnAllInterfaces = computed(() => {
+  const addr = String(form.web.listenAddress ?? "").trim().toLowerCase();
+  return addr === "0.0.0.0" || addr === "[::]" || addr === "::" || addr === "*";
+});
+
+function openPasswordDialog() {
+  newPassword.value = "";
+  confirmPassword.value = "";
+  showPasswordDialog.value = true;
+}
+
+function generatePassword() {
+  const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
-  form.web.password = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  message.info("已生成新密码，正在自动保存");
-  void save(false);
+  const value = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  newPassword.value = value;
+  confirmPassword.value = value;
+}
+
+const passwordValid = computed(
+  () =>
+    newPassword.value.length >= 6 &&
+    newPassword.value === confirmPassword.value
+);
+
+const passwordHint = computed(() => {
+  if (!newPassword.value) return "";
+  if (newPassword.value.length < 6) return "密码至少 6 位";
+  if (confirmPassword.value && newPassword.value !== confirmPassword.value)
+    return "两次输入的密码不一致";
+  return "";
+});
+
+async function submitPassword() {
+  if (!passwordValid.value) return;
+  passwordBusy.value = true;
+  try {
+    form.web.password = newPassword.value;
+    await save(false);
+    showPasswordDialog.value = false;
+    message.success("密码已更新，所有浏览器会话已退出，请用新密码重新登录");
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    passwordBusy.value = false;
+  }
 }
 
 function changeTheme(mode: ThemeMode) {
@@ -488,6 +544,64 @@ onMounted(() => {
             <n-button size="small" @click="browseStorageRoot">
               <template #icon>
                 <n-icon :component="FolderOutline" />
+  <n-modal
+    v-model:show="showPasswordDialog"
+    preset="card"
+    title="修改网页登录密码"
+    style="width: 460px"
+    :mask-closable="!passwordBusy"
+  >
+    <n-alert type="warning" :show-icon="true" style="margin-bottom: 14px">
+      修改后所有已登录的浏览器会话会立即退出，需要重新用新密码登录。
+      桌面端不受影响。
+    </n-alert>
+    <n-form label-placement="top" size="small">
+      <n-form-item label="新密码">
+        <n-input
+          v-model:value="newPassword"
+          type="password"
+          show-password-on="click"
+          placeholder="至少 6 位"
+        />
+      </n-form-item>
+      <n-form-item label="确认新密码">
+        <n-input
+          v-model:value="confirmPassword"
+          type="password"
+          show-password-on="click"
+          placeholder="再输入一次"
+          @keyup.enter="submitPassword"
+        />
+      </n-form-item>
+    </n-form>
+    <div v-if="passwordHint" class="form-hint" style="color: var(--danger)">
+      {{ passwordHint }}
+    </div>
+    <div class="form-hint">
+      建议使用 12 位以上的随机字符；暴露到局域网时尤其重要。
+    </div>
+    <template #footer>
+      <n-space justify="space-between" style="width: 100%">
+        <n-button size="small" quaternary @click="generatePassword">随机生成</n-button>
+        <n-space>
+          <n-button size="small" :disabled="passwordBusy" @click="showPasswordDialog = false">
+            取消
+          </n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="passwordBusy"
+            :disabled="!passwordValid"
+            @click="submitPassword"
+          >
+            保存新密码
+          </n-button>
+        </n-space>
+      </n-space>
+    </template>
+  </n-modal>
+
+
               </template>
               浏览
             </n-button>
@@ -600,7 +714,7 @@ onMounted(() => {
     </div>
   </div>
 
-  <div v-if="!isBrowserMode" class="panel">
+  <div class="panel">
     <div class="panel-header">
       <div>
         <div class="card-title">网页服务端</div>
@@ -616,10 +730,12 @@ onMounted(() => {
       >
         {{ webRunning ? "运行中" : app.api?.enabled ? "未运行" : "已停止" }}
       </n-tag>
-      <n-button size="small" :loading="saving" @click="toggleServer">
+      <!-- 启停服务端只能在桌面端做：浏览器里停掉服务端会把自己断线。 -->
+      <n-button v-if="!isBrowserMode" size="small" :loading="saving" @click="toggleServer">
         {{ webRunning ? "停止服务端" : "启动服务端" }}
       </n-button>
       <n-button
+        v-if="!isBrowserMode"
         size="small"
         type="primary"
         ghost
@@ -647,23 +763,33 @@ onMounted(() => {
         <n-form-item label="登录密码">
           <div class="input-with-button">
             <n-input
-              v-model:value="form.web.password"
+              :value="passwordMaskText"
+              readonly
               type="password"
               show-password-on="click"
-              placeholder="留空表示保持当前密码不变"
-              @blur="save(true)"
             />
-            <n-button size="small" @click="copyText(form.web.password, '网页服务端密码')">
-              复制
+            <n-button size="small" type="primary" ghost @click="openPasswordDialog">
+              修改密码
             </n-button>
-            <n-button size="small" @click="regenerateWebPassword">随机生成</n-button>
+          </div>
+          <div class="form-hint">
+            出于安全考虑不直接显示当前密码。修改密码后，所有已登录的浏览器会话会立即失效。
           </div>
         </n-form-item>
 
-        <n-alert type="info" :show-icon="true">
-          服务端启动后，浏览器和桌面端操作的是同一台 Hyper-V、同一个任务队列。
-          桌面端关闭服务端后网页会立即断开；网页端修改设置也会同步到桌面端。
-          默认只监听 127.0.0.1，改为 0.0.0.0 暴露到局域网时请务必使用强密码。
+        <n-alert
+          :type="listenOnAllInterfaces ? 'warning' : 'info'"
+          :show-icon="true"
+        >
+          <template v-if="listenOnAllInterfaces">
+            <strong>当前监听 {{ form.web.listenAddress }}，局域网内任何设备都能访问。</strong>
+            网页控制台是明文 HTTP，同一网络里的人可以嗅探到密码和桌面画面。
+            仅建议在可信内网使用；暴露到公网请配合 HTTPS 反向代理或内网穿透，并使用强密码。
+          </template>
+          <template v-else>
+            浏览器和桌面端共用同一台 Hyper-V 与同一个任务队列；网页端修改设置也会同步到桌面端。
+            默认只监听 127.0.0.1，只有改成 0.0.0.0 或 [::] 才允许手机、平板等其他设备访问。
+          </template>
         </n-alert>
         <div v-if="app.api?.error" class="form-hint" style="color: var(--danger)">
           {{ app.api.error }}

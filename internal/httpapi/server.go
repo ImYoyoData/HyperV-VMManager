@@ -106,6 +106,8 @@ type Backend interface {
 	SubmitEdit(name string, req hyperv.EditRequest) (*tasks.Task, error)
 	SubmitDelete(name string, deleteFiles bool) (*tasks.Task, error)
 	SubmitPower(name string, action string) (*tasks.Task, error)
+	SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Task, error)
+	ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error)
 
 	ListTasks(limit int) ([]tasks.Task, error)
 	GetTask(id string) (*tasks.Task, error)
@@ -571,6 +573,16 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/vms/{name}", s.handleEditVM)
 	mux.HandleFunc("DELETE /api/v1/vms/{name}", s.handleDeleteVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/power", s.handlePower)
+	// 快照：列表是只读，创建/恢复/删除进任务队列。
+	mux.HandleFunc("GET /api/v1/vms/{name}/checkpoints", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.backend.ListCheckpoints(r.PathValue("name"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{name}/checkpoints", s.handleCheckpoint)
 
 	// ---------- 网络 ----------
 	mux.HandleFunc("GET /api/v1/switches", s.handleListSwitches)
@@ -1288,6 +1300,30 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 	writeAccepted(w, task)
 }
 
+// handleCheckpoint 提交快照任务：创建、恢复或删除。
+func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action      string `json:"action"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	task, err := s.backend.SubmitCheckpoint(hyperv.CheckpointRequest{
+		VMName:      r.PathValue("name"),
+		Action:      body.Action,
+		Name:        body.Name,
+		Description: body.Description,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeAccepted(w, task)
+}
+
 // handleVMConsole 把浏览器的 WebSocket 变成虚拟机 RDP 的字节流通道。
 //
 // 连接前先解析虚拟机当前 IPv4，固定连接 3389 端口，避免该接口被当作
@@ -1611,11 +1647,154 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
-	message := strings.TrimSpace(err.Error())
+	message := humanizeError(err)
 	if message == "" {
 		message = "未知错误"
 	}
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// extractQuotedOrWord 从 PowerShell 错误里取出被引用的命令名。
+// 兼容中文引号“”和英文引号""、''。
+func extractQuotedOrWord(text, after string) string {
+	idx := strings.Index(text, after)
+	if idx < 0 {
+		idx = 0
+	}
+	segment := []rune(text[idx:])
+
+	// 依次尝试全角引号与半角引号；取最先出现且内容像命令名的那个。
+	bestStart := -1
+	bestName := ""
+	for _, pair := range [][2]rune{
+		{'“', '”'},
+		{'"', '"'},
+	} {
+		open := -1
+		for i, r := range segment {
+			if r == pair[0] {
+				open = i
+				break
+			}
+		}
+		if open < 0 || open+1 >= len(segment) {
+			continue
+		}
+		close := -1
+		for i := open + 1; i < len(segment); i++ {
+			if segment[i] == pair[1] {
+				close = i
+				break
+			}
+		}
+		if close <= open+1 {
+			continue
+		}
+		name := strings.TrimSpace(string(segment[open+1 : close]))
+		if name == "" || len(name) > 60 || !looksLikeCmdlet(name) {
+			continue
+		}
+		if bestStart < 0 || open < bestStart {
+			bestStart = open
+			bestName = name
+		}
+	}
+	return bestName
+}
+
+// looksLikeCmdlet 判断字符串是否像 PowerShell 命令名，
+// 避免把中文说明文字误当成命令。
+func looksLikeCmdlet(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
+// 这里只负责对外文案。
+// humanizeError 把底层实现细节（os / PowerShell / JSON 解析）翻译成
+// 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
+// 这里只负责对外文案。
+func humanizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	if raw == "" {
+		return ""
+	}
+
+	// 文件系统错误：权限和路径是最常见的两类。
+	switch {
+	case errors.Is(err, os.ErrPermission) ||
+		strings.Contains(raw, "Access is denied") ||
+		strings.Contains(raw, "拒绝访问"):
+		return "没有访问权限。请确认文件或目录可读写，或用管理员身份运行后再试。"
+	case errors.Is(err, os.ErrNotExist) ||
+		strings.Contains(raw, "系统找不到指定的"):
+		return "文件或目录不存在，请检查路径是否正确。"
+	}
+
+	// PowerShell 执行失败：区分"命令不存在/模块缺失"和一般执行失败，
+	// 这两种情况下用户的处理方式完全不同。
+	switch {
+	case strings.Contains(raw, "无法将") && strings.Contains(raw, "项识别为"):
+		// 例如：无法将“Get-VMNetworkAdapter”项识别为 cmdlet、函数、脚本文件...
+		cmd := extractQuotedOrWord(raw, "无法将")
+		if cmd != "" {
+			return fmt.Sprintf(
+				"当前系统缺少 Hyper-V 命令「%s」，通常是 Hyper-V 组件未安装（家庭版不支持），或服务端不是管理员权限。请先在“环境检查”页按提示完成安装并重启。",
+				cmd,
+			)
+		}
+		return "当前系统缺少必要的 Hyper-V 命令。通常是 Hyper-V 组件未安装，或服务端不是管理员权限。请在“环境检查”页按提示处理。"
+	case strings.Contains(raw, "Hyper-V 组件") || strings.Contains(raw, "Microsoft-Hyper-V"):
+		return "Hyper-V 组件未安装或未启用。请在“环境检查”页按提示启用，然后重启电脑。"
+	}
+
+	// PowerShell 执行失败的原始退出码对用户没有意义。
+	if strings.Contains(raw, "PowerShell 执行失败") || strings.Contains(raw, "exit status") {
+		return "Hyper-V 命令执行失败。请确认 Hyper-V 服务正常运行、当前进程拥有管理员权限，然后重试。"
+	}
+	if strings.Contains(raw, "无法解析 PowerShell 输出") || strings.Contains(raw, "无法解析") && strings.Contains(raw, "base64") {
+		return "Hyper-V 返回了无法识别的数据。请重启 Hyper-V 管理服务（vmms）后重试。"
+	}
+
+	// 请求体解析错误暴露的是 Go 的结构体细节。
+	if strings.Contains(raw, "json: unknown field") {
+		field := raw[strings.Index(raw, "unknown field")+len("unknown field"):]
+		field = strings.Trim(field, " \t\"")
+		if field != "" {
+			return fmt.Sprintf("请求包含无法识别的字段「%s」。请刷新页面后重试；如果仍失败，说明前端与后端版本不一致。", field)
+		}
+		return "请求包含无法识别的字段，请刷新页面后重试。"
+	}
+	if strings.Contains(raw, "invalid character") || strings.Contains(raw, "unexpected EOF") ||
+		strings.Contains(raw, "cannot unmarshal") {
+		return "请求格式不正确，请刷新页面后重试。"
+	}
+	if strings.Contains(raw, "http: request body too large") {
+		return "提交的内容过大，请减少参数后再试。"
+	}
+
+	// 网络类错误。
+	if strings.Contains(raw, "i/o timeout") || strings.Contains(raw, "context deadline exceeded") {
+		return "操作超时。宿主机可能负载较高，请稍后重试。"
+	}
+	if strings.Contains(raw, "connection refused") || strings.Contains(raw, "no route to host") {
+		return "无法连接到目标，请确认目标服务正在运行。"
+	}
+
+	return raw
 }
 
 func writeAccepted(w http.ResponseWriter, task *tasks.Task) {

@@ -535,7 +535,10 @@ onMounted(async () => {
             </n-button>
           </div>
 
-          <n-form-item v-else :label="form.diskMode === 'differencing' ? '父盘镜像（.vhdx / .vhd）' : '系统镜像（.vhdx / .vhd）'">
+          <n-form-item
+            v-if="form.diskMode !== 'new'"
+            :label="form.diskMode === 'differencing' ? '父盘镜像（.vhdx / .vhd）' : '系统镜像（.vhdx / .vhd）'"
+          >
             <div class="input-with-button">
               <n-input v-model:value="form.imagePath" placeholder="选择已有的虚拟硬盘文件" />
               <n-button size="small" @click="browseImage">

@@ -82,7 +82,8 @@ func TestQueueRunsTaskAndPersists(t *testing.T) {
 	}
 }
 
-func TestQueueRunsSerially(t *testing.T) {
+// 同一虚拟机的任务必须按提交顺序串行执行，避免配置互相踩踏。
+func TestQueueRunsSeriallyPerTarget(t *testing.T) {
 	queue, err := tasks.NewQueue(filepath.Join(t.TempDir(), "tasks.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -97,8 +98,9 @@ func TestQueueRunsSerially(t *testing.T) {
 	queue.Start(context.Background())
 	defer queue.Stop()
 
-	first, _ := queue.Submit("serial", "a", "a")
-	second, _ := queue.Submit("serial", "b", "b")
+	// 同一个目标（vm-a）的两个任务。
+	first, _ := queue.Submit("serial", "vm-a", "a1")
+	second, _ := queue.Submit("serial", "vm-a", "a2")
 	waitStatus(t, queue, first.ID, tasks.StatusSucceeded, 5*time.Second)
 	waitStatus(t, queue, second.ID, tasks.StatusSucceeded, 5*time.Second)
 
@@ -107,8 +109,8 @@ func TestQueueRunsSerially(t *testing.T) {
 	for value := range order {
 		received = append(received, value)
 	}
-	if len(received) != 2 || received[0] != "a" || received[1] != "b" {
-		t.Fatalf("任务未按 FIFO 串行执行: %v", received)
+	if len(received) != 2 || received[0] != "a1" || received[1] != "a2" {
+		t.Fatalf("同一虚拟机的任务未按 FIFO 串行执行: %v", received)
 	}
 }
 
@@ -157,10 +159,15 @@ func TestQueueCancelQueuedTask(t *testing.T) {
 	queue.Start(context.Background())
 	defer queue.Stop()
 
-	first, _ := queue.Submit("block", "first", map[string]string{})
-	second, _ := queue.Submit("block", "second", map[string]string{})
+	// 同一台虚拟机的两个任务：第二个会排队等待第一个完成，
+	// 因此可以在它开始前取消。
+	first, _ := queue.Submit("block", "vm-a", map[string]string{})
+	second, _ := queue.Submit("block", "vm-a", map[string]string{})
 
 	waitStatus(t, queue, first.ID, tasks.StatusRunning, 3*time.Second)
+	if second.Status != tasks.StatusQueued {
+		t.Fatalf("同目标的第二个任务应处于排队状态，实际 %s", second.Status)
+	}
 	if err := queue.Cancel(second.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -240,4 +247,86 @@ func TestQueueListTrimsLogs(t *testing.T) {
 	if len(full.Logs) < 40 {
 		t.Fatalf("任务详情应保留完整日志，实际 %d", len(full.Logs))
 	}
+}
+
+// 不同虚拟机的任务必须并行执行：10 台机器关机不应该等第 1 台做完。
+func TestQueueRunsDifferentTargetsInParallel(t *testing.T) {
+	queue, err := tasks.NewQueue(filepath.Join(t.TempDir(), "tasks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.MaxParallel = 10
+
+	const total = 6
+	release := make(chan struct{})
+	started := make(chan struct{}, total)
+	queue.Register("parallel", func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		started <- struct{}{}
+		<-release
+		return nil, nil
+	})
+	queue.Start(context.Background())
+	defer queue.Stop()
+
+	ids := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		task, err := queue.Submit("parallel", "vm-"+string(rune('a'+i)), "payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, task.ID)
+	}
+
+	// 串行调度时最多只能收到 1 个 started，随后超时失败。
+	for i := 0; i < total; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("只有 %d 个任务同时开始，不同虚拟机未并行执行", i)
+		}
+	}
+	close(release)
+
+	for _, id := range ids {
+		waitStatus(t, queue, id, tasks.StatusSucceeded, 5*time.Second)
+	}
+}
+
+// 并发上限生效：超过 MaxParallel 的任务必须等待。
+func TestQueueRespectsMaxParallel(t *testing.T) {
+	queue, err := tasks.NewQueue(filepath.Join(t.TempDir(), "tasks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.MaxParallel = 2
+
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	queue.Register("limited", func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		started <- struct{}{}
+		<-release
+		return nil, nil
+	})
+	queue.Start(context.Background())
+	defer queue.Stop()
+
+	for i := 0; i < 4; i++ {
+		if _, err := queue.Submit("limited", "vm-"+string(rune('a'+i)), "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("第 %d 个任务未启动", i+1)
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("超过 MaxParallel 的任务不应启动")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
 }

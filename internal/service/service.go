@@ -281,6 +281,30 @@ func (s *HyperVService) registerHandlers() {
 		}
 		return map[string]any{"name": req.Name, "action": req.Action, "host": req.HostID}, nil
 	})
+
+	s.queue.Register(tasks.KindCheckpoint, func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		var task checkpointPayload
+		if err := json.Unmarshal(payload, &task); err != nil {
+			return nil, fmt.Errorf("任务参数无效: %w", err)
+		}
+		req := task.Request
+		switch req.Action {
+		case "create":
+			rep.Log("为 %s 创建快照「%s」", req.VMName, req.Name)
+		case "restore":
+			rep.Log("把 %s 恢复到快照「%s」", req.VMName, req.Name)
+		case "delete":
+			rep.Log("删除 %s 的快照「%s」", req.VMName, req.Name)
+		}
+		if err := s.client.ApplyCheckpoint(ctx, req); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"name":   req.VMName,
+			"action": req.Action,
+			"snapshot": req.Name,
+		}, nil
+	})
 }
 
 type cloneTaskPayload struct {
@@ -309,6 +333,10 @@ type powerPayload struct {
 	HostID string `json:"hostID"`
 	Name   string `json:"name"`
 	Action string `json:"action"`
+}
+
+type checkpointPayload struct {
+	Request hyperv.CheckpointRequest `json:"request"`
 }
 
 // GetBootstrap 返回首屏聚合数据。
@@ -622,7 +650,7 @@ func (s *HyperVService) SubmitEdit(name string, req hyperv.EditRequest) (*tasks.
 		}
 	}
 	if req.NewName == "" && req.Memory == nil && req.CPUCount == nil && req.SwitchName == nil && req.BandwidthMbps == nil && req.CheckpointsEnabled == nil && req.NestedVirtualization == nil && len(req.Disks) == 0 &&
-		req.Notes == nil && req.AutomaticStartAction == nil && req.AutomaticStartDelay == nil && req.AutomaticStopAction == nil && req.AutomaticCheckpoints == nil &&
+		req.ISOPath == nil && req.Notes == nil && req.AutomaticStartAction == nil && req.AutomaticStartDelay == nil && req.AutomaticStopAction == nil && req.AutomaticCheckpoints == nil &&
 		req.ProcessorReserve == nil && req.ProcessorMaximum == nil && req.ProcessorWeight == nil && req.ProcessorMigration == nil && req.HwThreadsPerCore == nil &&
 		req.MemoryBuffer == nil && req.MemoryPriority == nil && len(req.NetworkAdapters) == 0 && req.Security == nil && len(req.IntegrationServices) == 0 {
 		return nil, errors.New("没有需要修改的内容")
@@ -660,6 +688,46 @@ func (s *HyperVService) SubmitPower(name string, action string) (*tasks.Task, er
 		return nil, err
 	}
 	return s.queue.SubmitForHost(localHostID, tasks.KindPower, name, powerPayload{HostID: localHostID, Name: name, Action: action})
+}
+
+// SubmitCheckpoint 提交快照任务（创建 / 恢复 / 删除）。
+func (s *HyperVService) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Task, error) {
+	req.VMName = strings.TrimSpace(req.VMName)
+	req.Name = strings.TrimSpace(req.Name)
+	req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+	if req.VMName == "" {
+		return nil, errors.New("虚拟机名称不能为空")
+	}
+	switch req.Action {
+	case "create":
+		if req.Name == "" {
+			return nil, errors.New("快照名称不能为空")
+		}
+		if len(req.Name) > 100 {
+			return nil, errors.New("快照名称不能超过 100 个字符")
+		}
+	case "restore", "delete":
+		if req.Name == "" {
+			return nil, errors.New("请选择要操作的快照")
+		}
+	default:
+		return nil, fmt.Errorf("未知的快照操作: %s", req.Action)
+	}
+	// 快照操作会改动虚拟机磁盘状态，与同机的其他写操作串行执行即可，
+	// 这里只挡住同目标正在执行的快照任务，避免两个恢复操作互相覆盖。
+	if err := s.ensureNoActiveTask(tasks.KindCheckpoint, req.VMName); err != nil {
+		return nil, err
+	}
+	return s.queue.SubmitForHost(localHostID, tasks.KindCheckpoint, req.VMName, checkpointPayload{
+		Request: req,
+	})
+}
+
+// ListCheckpoints 返回虚拟机的全部快照。
+func (s *HyperVService) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	return s.currentClient().ListCheckpoints(ctx, vmName)
 }
 
 func (s *HyperVService) ensureNoActiveTask(kind string, target string) error {

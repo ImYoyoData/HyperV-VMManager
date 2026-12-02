@@ -66,6 +66,8 @@ const connected = ref(false);
 const statusText = ref("未连接");
 const connectError = ref("");
 let unbindInput: (() => void) | null = null;
+let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+let resizeObserver: ResizeObserver | undefined;
 
 const username = ref("");
 const password = ref("");
@@ -83,6 +85,10 @@ onMounted(async () => {
   restoreCredentials();
   await loadVM();
   loading.value = false;
+  window.addEventListener("resize", onViewportResize);
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  resizeObserver = new ResizeObserver(onViewportResize);
+  if (stageWrap.value) resizeObserver.observe(stageWrap.value);
 });
 
 // 从选择器切换虚拟机时重新加载状态。
@@ -94,6 +100,10 @@ watch(vmName, async (value) => {
 
 onBeforeUnmount(() => {
   disconnect();
+  if (resizeTimer) clearTimeout(resizeTimer);
+  window.removeEventListener("resize", onViewportResize);
+  document.removeEventListener("fullscreenchange", onFullscreenChange);
+  resizeObserver?.disconnect();
 });
 
 watch(connected, () => {
@@ -155,8 +165,18 @@ const canConnect = computed(
 const stateHint = computed(() => {
   if (!vm.value) return "";
   if (vm.value.state === "Running") return "";
-  return `虚拟机当前是「${vm.value.state}」，需要先启动并登录系统。`;
+  return `虚拟机当前是「${stateLabel(vm.value.state)}」，需要先启动并登录系统。`;
 });
+
+/** 按画布实际可用区域决定分辨率，而不是固定 70% 窗口宽度。 */
+const stageWrap = ref<HTMLElement | null>(null);
+
+function preferredDesktopSize(): { width: number; height: number } {
+  const box = stageWrap.value?.getBoundingClientRect();
+  const width = Math.max(1024, Math.round(box?.width || window.innerWidth * 0.8));
+  const height = Math.max(640, Math.round(box?.height || window.innerHeight * 0.7));
+  return { width, height };
+}
 
 async function connect() {
   if (!canvas.value || !vm.value) return;
@@ -172,8 +192,7 @@ async function connect() {
     // 关机的虚拟机需要在这里给出明确原因。
     await HyperVService.CheckVMConsole(vm.value.name, effectiveNetwork.value);
 
-    const width = Math.max(1024, Math.floor(window.innerWidth * 0.7));
-    const height = Math.max(640, Math.floor(width * 0.5625));
+    const { width, height } = preferredDesktopSize();
     const handle = await connectRdp({
       vmName: vm.value.name,
       destination: `${vm.value.name}:3389`,
@@ -200,13 +219,16 @@ async function connect() {
     handle.session
       .run()
       .then(() => {
-        statusText.value = "会话已结束";
+        // 用户主动断开时状态已由 disconnect() 设置，不要覆盖。
+        if (sessionRef.value === handle) statusText.value = "会话已结束";
       })
       .catch((err: unknown) => {
+        if (sessionRef.value !== handle) return;
         statusText.value = "会话异常结束";
-        connectError.value = errorMessage(err);
+        connectError.value = describeRdpError(err);
       })
       .finally(() => {
+        if (sessionRef.value !== handle) return;
         connected.value = false;
         sessionRef.value = null;
         unbindInput?.();
@@ -220,6 +242,35 @@ async function connect() {
   } finally {
     connecting.value = false;
   }
+}
+
+/** 会话结束后一键重连，不用回到表单重新填写。 */
+async function reconnect() {
+  disconnect();
+  await connect();
+}
+
+// 全屏或窗口尺寸变化时同步远端分辨率，避免把画面硬拉伸成模糊的大图。
+function onViewportResize() {
+  const handle = sessionRef.value;
+  if (!handle) return;
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    const { width, height } = preferredDesktopSize();
+    if (width < 640 || height < 400) return;
+    handle.resize(width, height);
+    void nextTick(() => {
+      const size = handle.session.desktopSize();
+      if (canvas.value && size.width > 0 && size.height > 0) {
+        canvas.value.width = size.width;
+        canvas.value.height = size.height;
+      }
+    });
+  }, 260);
+}
+
+function onFullscreenChange() {
+  onViewportResize();
 }
 
 function describeRdpError(err: unknown): string {
@@ -304,10 +355,19 @@ function backToList() {
       </div>
       <n-select
         filterable
-        placeholder="搜索并选择虚拟机"
+        :loading="vmStore.loading"
         :options="pickerOptions"
+        placeholder="搜索并选择虚拟机"
         @update:value="pickVM"
       />
+      <div v-if="vmStore.error" class="form-error">读取虚拟机列表失败：{{ vmStore.error }}</div>
+      <div v-else-if="!vmStore.loading && pickerOptions.length === 0" class="form-hint">
+        还没有虚拟机。可以先去
+        <n-button text type="primary" size="tiny" @click="router.push('/create')">
+          新建一台
+        </n-button>
+        。
+      </div>
     </div>
 
     <div v-if="!connected && vmName" class="console-form card">
@@ -327,15 +387,18 @@ function backToList() {
             />
           </n-form-item>
           <n-form-item label="域（可选）">
-            <n-input v-model:value="domain" placeholder="WORKGROUP 或域名称" />
+            <n-input v-model:value="domain" placeholder="本地账号留空；域账号填域名称" />
           </n-form-item>
           <n-form-item label="记住用户名">
-            <n-switch v-model:value="remember" />
+            <div class="remember-row">
+              <n-switch v-model:value="remember" />
+              <span class="form-hint">只保存用户名与域，不保存密码</span>
+            </div>
           </n-form-item>
         </div>
       </n-form>
       <div class="form-hint">
-        密码只用于这一次 RDP 登录，不会保存到服务器；勾选“记住用户名”只会记住用户名和域。
+        密码只用于这一次 RDP 登录，不会保存到服务器。
       </div>
       <div class="form-actions">
         <n-button
@@ -364,7 +427,11 @@ function backToList() {
       <div class="console-toolbar">
         <span class="console-status">{{ statusText }}</span>
         <div class="console-tools">
-          <n-button size="tiny" :disabled="!connected" @click="pushClipboard">
+          <n-button v-if="!connected" size="tiny" :disabled="connecting" @click="reconnect">
+            <template #icon><RefreshOutline /></template>
+            重新连接
+          </n-button>
+          <n-button v-if="connected" size="tiny" @click="pushClipboard">
             <template #icon><SendOutline /></template>
             发送剪贴板
           </n-button>
@@ -372,9 +439,13 @@ function backToList() {
             <template #icon><ExpandOutline /></template>
             全屏
           </n-button>
+          <n-button v-if="connected" size="tiny" @click="disconnect">
+            <template #icon><LogOutOutline /></template>
+            断开
+          </n-button>
         </div>
       </div>
-      <div v-show="connected" class="canvas-wrap">
+      <div v-show="connected" ref="stageWrap" class="canvas-wrap">
         <canvas ref="canvas" class="rdp-canvas"></canvas>
       </div>
       <div v-if="!connected" class="canvas-placeholder">
@@ -420,6 +491,18 @@ function backToList() {
   display: flex;
   gap: 10px;
   margin-top: 12px;
+}
+
+.form-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.remember-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .console-stage {

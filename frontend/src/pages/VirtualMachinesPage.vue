@@ -13,6 +13,7 @@ import {
 } from "naive-ui";
 import {
   AddCircleOutline,
+  FolderOutline,
   CopyOutline,
   RefreshOutline,
   SearchOutline,
@@ -22,6 +23,7 @@ import HelpTip from "../components/HelpTip.vue";
 import VmStateTag from "../components/VmStateTag.vue";
 import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type {
+  Checkpoint,
   EditRequest,
   PortForwardRule,
   VM,
@@ -31,10 +33,18 @@ import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
 import {
+  formatDateTime,
   formatDuration,
   formatMB,
   primaryIPv4,
 } from "../utils/format";
+import {
+  adaptColumns,
+  pageSizeForView,
+  responsive,
+  tableScrollX,
+  useViewport,
+} from "../utils/responsive";
 import {
   secureBootTemplates,
   supportsEncryptTraffic,
@@ -106,11 +116,7 @@ const filteredVMs = computed(() => {
 });
 
 // 虚拟机较多时只渲染当前页，降低表格布局与 DOM 开销；用户可切换每页数量。
-const tablePagination = {
-  pageSize: 20,
-  showSizePicker: true,
-  pageSizes: [10, 20, 30, 50, 100],
-};
+// 具体每页数量按断点决定（见下方 displayColumns / pagination）。
 
 // 队列中正在执行或等待执行的目标名称，用于在列表里标记“任务中”。
 const pendingNames = computed(() => {
@@ -196,6 +202,10 @@ const editForm = reactive({
   tpmEnabled: false,
   encryptTraffic: false,
   vbsOptOut: false,
+  /** 光驱里的 ISO 路径；空字符串表示卸载。 */
+  isoPath: "",
+  /** 原始 ISO 路径，用于判断是否改动。 */
+  isoPathOriginal: "",
   networkAdapters: [] as NetworkAdapterForm[],
   integrationServices: [] as { name: string; displayName: string; enabled: boolean }[],
 });
@@ -296,24 +306,34 @@ const columns: DataTableColumns<VM> = [
     width: 84,
     render: (row) => h(VmStateTag, { state: row.state }),
   },
-  {
-    title: "CPU",
-    key: "processorCount",
-    width: 68,
-    render: (row) => h("span", { class: "cell-strong" }, `${row.processorCount} 核`),
-  },
-  {
-    title: "内存",
-    key: "memoryStartupMB",
-    width: 120,
-    render: (row) =>
-      h("div", null, [
-        h("div", { class: "cell-strong" }, formatMB(row.memoryStartupMB)),
-        row.dynamicMemoryEnabled
-          ? h("div", { class: "vm-sub" }, `动态 ${formatMB(row.memoryMinimumMB)} - ${formatMB(row.memoryMaximumMB)}`)
-          : null,
-      ]),
-  },
+  responsive(
+    {
+      title: "CPU",
+      key: "processorCount",
+      width: 68,
+      render: (row) => h("span", { class: "cell-strong" }, `${row.processorCount} 核`),
+    },
+    { hideOnMobile: true }
+  ),
+  responsive(
+    {
+      title: "内存",
+      key: "memoryStartupMB",
+      width: 120,
+      render: (row) =>
+        h("div", null, [
+          h("div", { class: "cell-strong" }, formatMB(row.memoryStartupMB)),
+          row.dynamicMemoryEnabled
+            ? h(
+                "div",
+                { class: "vm-sub" },
+                `动态 ${formatMB(row.memoryMinimumMB)} - ${formatMB(row.memoryMaximumMB)}`
+              )
+            : null,
+        ]),
+    },
+    { hideOnMobile: true }
+  ),
   {
     title: "网络",
     key: "networks",
@@ -324,36 +344,44 @@ const columns: DataTableColumns<VM> = [
         h("div", { class: "vm-sub" }, vmIPv4(row) || "无 IP"),
       ]),
   },
-  {
-    title: "端口转发",
-    key: "nat",
-    width: 150,
-    render: (row) => {
-      const rules = vmForwardRules(row);
-      if (rules.length === 0) {
-        return h("span", { class: "cell-muted" }, "未配置");
-      }
-      const lines = rules.slice(0, 2).map((item) =>
-        h(
-          "div",
-          { class: "vm-sub" },
-          `宿主 ${item.externalPort} → ${item.internalPort}`
-        )
-      );
-      if (rules.length > 2) {
-        lines.push(h("div", { class: "vm-sub" }, `还有 ${rules.length - 2} 条`));
-      }
-      return h("div", null, lines);
+  responsive(
+    {
+      title: "端口转发",
+      key: "nat",
+      width: 150,
+      render: (row) => {
+        const rules = vmForwardRules(row);
+        if (rules.length === 0) {
+          return h("span", { class: "cell-muted" }, "未配置");
+        }
+        const lines = rules.slice(0, 2).map((item) =>
+          h(
+            "div",
+            { class: "vm-sub" },
+            `宿主 ${item.externalPort} → ${item.internalPort}`
+          )
+        );
+        if (rules.length > 2) {
+          lines.push(h("div", { class: "vm-sub" }, `还有 ${rules.length - 2} 条`));
+        }
+        return h("div", null, lines);
+      },
     },
-  },
+    { hideOnTablet: true }
+  ),
   {
     title: "操作",
     key: "actions",
     width: 200,
     align: "right",
     fixed: "right",
-    render: (row) =>
-      h(
+    render: (row) => {
+      // 过渡状态（启动中/停止中/保存中/暂停中/恢复中）不能提交电源操作，
+      // 否则会把一个“正在启动”当成“已关机”再发一次启动。
+      const transitioning = TRANSITIONAL_STATES.has(row.state);
+      const pending = submittingNames.value.has(row.name);
+      const action = powerActionFor(row.state);
+      return h(
         NSpace,
         { justify: "end", size: 6, wrap: false },
         {
@@ -363,6 +391,7 @@ const columns: DataTableColumns<VM> = [
               {
                 size: "tiny",
                 quaternary: true,
+                disabled: pending,
                 onClick: () => openDetail(row),
               },
               { default: () => "详情" }
@@ -372,25 +401,20 @@ const columns: DataTableColumns<VM> = [
               {
                 size: "tiny",
                 tertiary: true,
-                type: row.state === "Running" ? "warning" : "success",
-                disabled: row.state === "Paused" || row.state === "Saved",
-                onClick: () =>
-                  submitPower(
-                    row,
-                    row.state === "Running" ? "stop" : "start"
-                  ),
+                type: action === "stop" ? "warning" : "success",
+                loading: pending,
+                disabled: transitioning || pending || action === null,
+                onClick: () => action && submitPower(row, action),
               },
               {
                 default: () =>
-                  row.state === "Running"
-                    ? "关机"
-                    : row.state === "Off"
-                      ? "启动"
-                      : row.state === "Paused"
-                        ? "已暂停"
-                        : row.state === "Saved"
-                          ? "已保存"
-                          : "处理中",
+                  transitioning
+                    ? "处理中"
+                    : action === "stop"
+                      ? "关机"
+                      : action === "start"
+                        ? "启动"
+                        : "恢复",
               }
             ),
             h(
@@ -412,9 +436,221 @@ const columns: DataTableColumns<VM> = [
             ),
           ],
         }
-      ),
+      );
+    },
   },
-];
+] as DataTableColumns<VM>;
+
+// ---------- 快照 ----------
+const checkpoints = ref<Checkpoint[]>([]);
+const checkpointsLoading = ref(false);
+const checkpointsError = ref("");
+const checkpointBusy = ref(false);
+
+async function loadCheckpoints(vmName: string) {
+  checkpointsLoading.value = true;
+  checkpointsError.value = "";
+  try {
+    checkpoints.value = (await HyperVService.ListCheckpoints(vmName)) ?? [];
+  } catch (err) {
+    checkpointsError.value = errorMessage(err);
+  } finally {
+    checkpointsLoading.value = false;
+  }
+}
+
+function openCreateCheckpoint(vm: VM) {
+  const defaultName = `快照-${new Date()
+    .toLocaleString("zh-CN", { hour12: false })
+    .replace(/[/:\s]/g, "")
+    .slice(0, 12)}`;
+  let name = defaultName;
+  let description = "";
+  const d = dialog.success({
+    title: "创建快照",
+    content: () =>
+      h("div", { class: "checkpoint-form" }, [
+        h("div", { class: "form-hint" }, `为「${vm.name}」创建一个可恢复的状态点。`),
+        h("input", {
+          class: "n-input checkpoint-input",
+          value: name,
+          placeholder: "快照名称",
+          onInput: (e: Event) => {
+            name = (e.target as HTMLInputElement).value;
+          },
+        }),
+        h("input", {
+          class: "n-input checkpoint-input",
+          value: "",
+          placeholder: "说明（可选）",
+          onInput: (e: Event) => {
+            description = (e.target as HTMLInputElement).value;
+          },
+        }),
+      ]),
+    positiveText: "创建",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      if (!name.trim()) {
+        message.warning("请填写快照名称");
+        return false;
+      }
+      checkpointBusy.value = true;
+      try {
+        await HyperVService.SubmitCheckpoint(vm.name, {
+          action: "create",
+          name: name.trim(),
+          description: description.trim(),
+        });
+        message.success(`快照「${name.trim()}」创建任务已提交`);
+        void taskStore.fetch();
+        // 任务完成后再刷新列表。
+        setTimeout(() => void loadCheckpoints(vm.name), 4000);
+      } catch (err) {
+        message.error(errorMessage(err));
+        checkpointBusy.value = false;
+        return false;
+      }
+      checkpointBusy.value = false;
+    },
+  });
+  void d;
+}
+
+function restoreCheckpoint(vm: VM, cp: Checkpoint) {
+  dialog.warning({
+    title: "恢复快照",
+    content: `将把「${vm.name}」恢复到快照「${cp.name}」的状态。
+
+当前的磁盘改动会丢失，这台虚拟机会回到创建快照时的样子。此操作不可撤销。`,
+    positiveText: "恢复",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      checkpointBusy.value = true;
+      try {
+        await HyperVService.SubmitCheckpoint(vm.name, { action: "restore", name: cp.name });
+        message.success(`恢复任务已提交，虚拟机将回到「${cp.name}」`);
+        void taskStore.fetch();
+      } catch (err) {
+        message.error(errorMessage(err));
+      } finally {
+        checkpointBusy.value = false;
+      }
+    },
+  });
+}
+
+function deleteCheckpoint(vm: VM, cp: Checkpoint) {
+  dialog.warning({
+    title: "删除快照",
+    content: `确定删除快照「${cp.name}」吗？删除后无法再恢复到该状态。`,
+    positiveText: "删除",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      checkpointBusy.value = true;
+      try {
+        await HyperVService.SubmitCheckpoint(vm.name, { action: "delete", name: cp.name });
+        message.success(`删除任务已提交`);
+        void taskStore.fetch();
+        setTimeout(() => void loadCheckpoints(vm.name), 3000);
+      } catch (err) {
+        message.error(errorMessage(err));
+      } finally {
+        checkpointBusy.value = false;
+      }
+    },
+  });
+}
+
+// ---------- 响应式 ----------
+const { view } = useViewport();
+/** 窄屏裁剪次要列，并取消左右固定列（固定列会吃掉手机上大半可视宽度）。 */
+const displayColumns = computed(() => adaptColumns(columns, view.value));
+const tableScrollWidth = computed(() => tableScrollX(view.value, 1120));
+const pagination = computed(() => ({
+  pageSize: pageSizeForView(view.value),
+  showSizePicker: view.value !== "mobile",
+  pageSizes: view.value === "mobile" ? [10, 20] : [10, 20, 30, 50, 100],
+}));
+
+/** 过渡状态：这些状态下不接受新的电源操作。 */
+const TRANSITIONAL_STATES = new Set([
+  "Starting",
+  "Stopping",
+  "Saving",
+  "Pausing",
+  "Resuming",
+]);
+
+/** 主按钮对应的动作；Paused/Saved 显示“恢复”。 */
+function powerActionFor(state: string): "start" | "stop" | "resume" | null {
+  if (state === "Running") return "stop";
+  if (state === "Off") return "start";
+  if (state === "Paused" || state === "Saved") return "resume";
+  return null;
+}
+
+/** 正在提交电源/删除等操作的目标名，用于禁用按钮避免重复提交。 */
+const submittingNames = ref(new Set<string>());
+
+// ---------- 批量操作 ----------
+// 队列已经支持“不同虚拟机并行”，因此一次勾选多台再批量关机是真正并发的。
+const checkedNames = ref<string[]>([]);
+const batchBusy = ref(false);
+
+const checkedVMs = computed(() =>
+  vmStore.items.filter((vm) => checkedNames.value.includes(vm.name))
+);
+const checkedRunning = computed(() =>
+  checkedVMs.value.filter((vm) => vm.state === "Running")
+);
+const checkedOff = computed(() =>
+  checkedVMs.value.filter((vm) => vm.state === "Off")
+);
+
+/** 批量提交电源操作：每台虚拟机一个独立任务，并行执行。 */
+async function batchPower(action: "start" | "stop") {
+  const targets = action === "start" ? checkedOff.value : checkedRunning.value;
+  if (targets.length === 0) {
+    message.info(
+      action === "start" ? "所选虚拟机都不在关机状态" : "所选虚拟机都不在运行状态"
+    );
+    return;
+  }
+  const label = action === "start" ? "启动" : "关机";
+  const extra =
+    action === "stop" ? "\n\n关机是正常关闭，虚拟机会向系统发出关机信号。" : "";
+  dialog.warning({
+    title: `批量${label}`,
+    content: `将对 ${targets.length} 台虚拟机执行${label}，每台生成一个任务并行执行。${extra}`,
+    positiveText: `${label} ${targets.length} 台`,
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      batchBusy.value = true;
+      let submitted = 0;
+      const failures: string[] = [];
+      for (const vm of targets) {
+        try {
+          await HyperVService.SubmitPower(vm.name, action);
+          submitted += 1;
+        } catch (err) {
+          failures.push(`${vm.name}：${errorMessage(err)}`);
+        }
+      }
+      batchBusy.value = false;
+      void taskStore.fetch();
+      if (failures.length === 0) {
+        message.success(`已提交 ${submitted} 个${label}任务，正在并行执行`);
+      } else {
+        message.warning(
+          `已提交 ${submitted} 个任务，${failures.length} 台失败：${failures[0]}${
+            failures.length > 1 ? " 等" : ""
+          }`
+        );
+      }
+    },
+  });
+}
 
 function actionOptions(vm: VM): DropdownOption[] {
   return [
@@ -474,21 +710,93 @@ async function handleAction(key: string, vm: VM) {
 }
 
 async function submitPower(vm: VM, action: string) {
+  // 防重复提交：同一条虚拟机在请求返回前不接受第二次点击，
+  // 否则第二次会撞上“已有未完成的同类任务”并弹一个红色错误。
+  if (submittingNames.value.has(vm.name)) return;
+  submittingNames.value = new Set(submittingNames.value).add(vm.name);
   try {
     const task = await HyperVService.SubmitPower(vm.name, action);
-    message.success(`已提交电源任务${task ? `（${task.id}）` : ""}`);
+    message.success(
+      `已提交${powerActionLabel(action)}任务${task ? `（${task.id}）` : ""}，可在任务队列查看进度`
+    );
     void taskStore.fetch();
   } catch (err) {
     message.error(errorMessage(err));
+  } finally {
+    const next = new Set(submittingNames.value);
+    next.delete(vm.name);
+    submittingNames.value = next;
   }
 }
+
+/** 电源动作的中文标签，用于提示文案。 */
+function powerActionLabel(action: string): string {
+  switch (action) {
+    case "start":
+      return "启动";
+    case "stop":
+      return "关机";
+    case "turnoff":
+      return "强制断电";
+    case "save":
+      return "保存状态";
+    case "pause":
+      return "暂停";
+    case "resume":
+      return "恢复";
+    case "restart":
+      return "重启";
+    default:
+      return "电源";
+  }
+}
+
+const detailLoading = ref(false);
+const detailError = ref("");
 
 async function openDetail(vm: VM) {
   selectedName.value = vm.name;
   showDetail.value = true;
-  const detail = await vmStore.fetchDetail(vm.name);
-  if (!detail && vmStore.error) {
-    message.error(`读取虚拟机详情失败：${vmStore.error}`);
+  detailError.value = "";
+  // 先清空上一次的快照，避免串台。
+  checkpoints.value = [];
+  void loadCheckpoints(vm.name);
+
+  detailLoading.value = true;
+  try {
+    const detail = await vmStore.fetchDetail(vm.name);
+    if (!detail) {
+      // 详情失败不再借用列表级错误，避免整页报“读取列表失败”。
+      detailError.value = vmStore.error || "读取虚拟机详情失败";
+    }
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+/** 把 Hyper-V 英文状态翻译成中文，用于提示文案。 */
+function stateLabelOf(state: string): string {
+  switch (state) {
+    case "Running":
+      return "运行中";
+    case "Off":
+      return "已关机";
+    case "Saved":
+      return "已保存";
+    case "Paused":
+      return "已暂停";
+    case "Starting":
+      return "启动中";
+    case "Stopping":
+      return "停止中";
+    case "Saving":
+      return "保存中";
+    case "Pausing":
+      return "暂停中";
+    case "Resuming":
+      return "恢复中";
+    default:
+      return state;
   }
 }
 
@@ -564,6 +872,10 @@ function fillEditForm(source: VM) {
   editForm.checkpointsEnabled = source.checkpointType !== "Disabled";
   editForm.nestedVirtualization = source.nestedVirtualization;
   editForm.notes = source.notes ?? "";
+  // 取第一块光驱里的镜像，作为“未改动”的基准。
+  const currentISO = (source.dvdDrives ?? [])[0]?.path ?? "";
+  editForm.isoPath = currentISO;
+  editForm.isoPathOriginal = currentISO;
   editForm.automaticStartAction = source.automaticStartAction || "Nothing";
   editForm.automaticStartDelay = source.automaticStartDelay ?? 0;
   editForm.automaticStopAction = source.automaticStopAction || "ShutDown";
@@ -754,6 +1066,24 @@ async function saveEdit() {
     return;
   }
 
+  // 扩容也需要先关机，但之前只有缩容会确认，用户可能在运行中静默被强制关机。
+  if (!changes.some((item) => item.shrink) && changes.length > 0 && vm.state !== "Off") {
+    const detail = changes
+      .map(
+        (item) =>
+          `${item.disk.path}\n  ${formatGB(item.disk.virtualSizeBytes)} → ${item.sizeGB} GB`
+      )
+      .join("\n\n");
+    dialog.warning({
+      title: "调整硬盘需要先关闭虚拟机",
+      content: `虚拟机的当前状态是「${stateLabelOf(vm.state)}」。\n\n${detail}\n\n任务会先强制关闭虚拟机再调整容量，未保存的系统状态会丢失。`,
+      positiveText: "关机并调整",
+      negativeText: "取消",
+      onPositiveClick: () => submitEdit(vm, changes),
+    });
+    return;
+  }
+
   if (changes.some((item) => item.shrink)) {
     const detail = changes
       .filter((item) => item.shrink)
@@ -930,6 +1260,11 @@ async function submitEdit(vm: VM, changes: DiskChange[]) {
     request.notes = editForm.notes;
     changed = true;
   }
+  // 只在 ISO 改动时提交，避免每次编辑都重设光驱。
+  if (editForm.isoPath.trim() !== editForm.isoPathOriginal.trim()) {
+    request.isoPath = editForm.isoPath.trim();
+    changed = true;
+  }
   if (editForm.automaticStartAction !== (vm.automaticStartAction || "Nothing")) {
     request.automaticStartAction = editForm.automaticStartAction;
     changed = true;
@@ -1030,26 +1365,59 @@ const deleteConfirmValid = computed(
   () => !!deleteTarget.value && deleteConfirmName.value === deleteTarget.value.name
 );
 
+const deleting = ref(false);
+
+/** 选择一个 ISO 文件填入编辑表单。 */
+async function browseEditISO() {
+  try {
+    const initial = editForm.isoPath || (editSource.value?.path ?? "");
+    const file = await HyperVService.PickFileIn(
+      "选择 ISO 镜像",
+      "镜像文件",
+      "*.iso",
+      initial
+    );
+    if (file) editForm.isoPath = file;
+  } catch (err) {
+    // 网页端没有原生对话框时，提示用户直接输入路径。
+    if (isBrowserMode) {
+      message.info("当前在浏览器中，请直接在上面输入宿主机上的 ISO 绝对路径");
+      return;
+    }
+    message.error(errorMessage(err));
+  }
+}
+
 async function confirmDelete() {
   const vm = deleteTarget.value;
-  if (!vm || !deleteConfirmValid.value) return;
+  if (!vm || !deleteConfirmValid.value || deleting.value) return;
+  deleting.value = true;
   try {
     const task = await HyperVService.SubmitDelete(vm.name, deleteFiles.value);
-    message.success(`已提交删除任务${task ? `（${task.id}）` : ""}`);
+    message.success(
+      `删除任务已提交${task ? `（${task.id}）` : ""}，可在任务队列查看进度`
+    );
     showDelete.value = false;
     showDetail.value = false;
     void taskStore.fetch();
   } catch (err) {
     message.error(errorMessage(err));
+  } finally {
+    deleting.value = false;
   }
 }
+
+const switchesError = ref("");
 
 async function fetchSwitches() {
   try {
     const items = await HyperVService.ListSwitches();
     switches.value = items ?? [];
-  } catch {
+    switchesError.value = "";
+  } catch (err) {
+    // 之前这里静默清空，交换机下拉会变成“没有选项”且不解释原因。
     switches.value = [];
+    switchesError.value = errorMessage(err);
   }
 }
 
@@ -1126,6 +1494,10 @@ onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer);
 });
 
+function onCheckedChange(keys: Array<string | number>) {
+  checkedNames.value = keys.map((key) => String(key));
+}
+
 async function restartElevated() {
   try {
     await HyperVService.RestartElevated();
@@ -1190,17 +1562,48 @@ async function restartElevated() {
     </n-button>
   </div>
 
+  <transition name="alert">
+    <div v-if="checkedNames.length > 0" class="batch-bar">
+      <span class="batch-count">已选 {{ checkedNames.length }} 台</span>
+      <span class="batch-hint">
+        运行中 {{ checkedRunning.length }} · 已关机 {{ checkedOff.length }}
+      </span>
+      <span class="spacer" />
+      <n-button
+        size="small"
+        type="primary"
+        :loading="batchBusy"
+        :disabled="checkedOff.length === 0"
+        @click="batchPower('start')"
+      >
+        批量启动{{ checkedOff.length > 0 ? `（${checkedOff.length}）` : "" }}
+      </n-button>
+      <n-button
+        size="small"
+        type="warning"
+        :loading="batchBusy"
+        :disabled="checkedRunning.length === 0"
+        @click="batchPower('stop')"
+      >
+        批量关机{{ checkedRunning.length > 0 ? `（${checkedRunning.length}）` : "" }}
+      </n-button>
+      <n-button size="small" quaternary @click="checkedNames = []">取消选择</n-button>
+    </div>
+  </transition>
+
   <div class="panel table-panel">
     <n-data-table
-      :columns="columns"
+      :columns="displayColumns"
       :data="filteredVMs"
       :loading="vmStore.loading"
       :bordered="false"
-      :single-line="false"
+      :single-line="view !== 'desktop'"
       size="small"
-      :row-key="(row: VM) => row.vmId || row.name"
-      :scroll-x="980"
-      :pagination="tablePagination"
+      :row-key="(row: VM) => row.name"
+      :checked-row-keys="checkedNames"
+      :scroll-x="tableScrollWidth"
+      :pagination="pagination"
+      @update:checked-row-keys="onCheckedChange"
     >
       <template #empty>
         <div v-if="vmStore.error" class="empty-hint">
@@ -1233,6 +1636,14 @@ async function restartElevated() {
           <VmStateTag :state="selectedVM.state" />
         </div>
       </template>
+
+      <n-alert v-if="detailError" type="warning" :show-icon="true" style="margin-bottom: 12px">
+        读取完整配置失败：{{ detailError }}。下方显示的是列表摘要，部分选项可能不准确。
+      </n-alert>
+      <div v-if="detailLoading" class="detail-loading-hint">
+        <n-spin size="small" />
+        <span>正在读取完整配置…</span>
+      </div>
 
       <div class="detail-section">
         <div class="detail-section-title">基本信息</div>
@@ -1332,6 +1743,71 @@ async function restartElevated() {
           <n-button size="small" type="primary" @click="openPortForward(selectedVM)">
             打开端口转发
           </n-button>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title checkpoint-title-row">
+          <span>快照</span>
+          <span class="spacer" />
+          <n-button
+            size="tiny"
+            type="primary"
+            ghost
+            :loading="checkpointBusy"
+            @click="openCreateCheckpoint(selectedVM)"
+          >
+            创建快照
+          </n-button>
+        </div>
+        <div v-if="checkpointsLoading" class="cell-muted">正在读取快照…</div>
+        <div v-else-if="checkpointsError" class="checkpoint-error">
+          读取快照失败：{{ checkpointsError }}
+          <n-button size="tiny" quaternary @click="loadCheckpoints(selectedVM.name)">
+            重试
+          </n-button>
+        </div>
+        <div v-else-if="checkpoints.length === 0" class="form-hint">
+          还没有快照。创建快照后，可以把这台虚拟机一键恢复到当前状态。
+        </div>
+        <div v-else class="checkpoint-list">
+          <div v-for="cp in checkpoints" :key="cp.id" class="checkpoint-row">
+            <div class="checkpoint-main">
+              <div class="checkpoint-name">
+                {{ cp.name }}
+                <n-tag v-if="cp.isCurrent" size="tiny" :bordered="false" type="success">
+                  当前
+                </n-tag>
+              </div>
+              <div class="checkpoint-meta">
+                {{ formatDateTime(cp.createdAt) }}
+                <template v-if="cp.description"> · {{ cp.description }}</template>
+              </div>
+            </div>
+            <n-space :size="4">
+              <n-button
+                size="tiny"
+                type="primary"
+                ghost
+                :disabled="selectedVM.state === 'Running' || checkpointBusy"
+                @click="restoreCheckpoint(selectedVM, cp)"
+              >
+                恢复
+              </n-button>
+              <n-button
+                size="tiny"
+                type="error"
+                ghost
+                :disabled="checkpointBusy"
+                @click="deleteCheckpoint(selectedVM, cp)"
+              >
+                删除
+              </n-button>
+            </n-space>
+          </div>
+        </div>
+        <div v-if="selectedVM.state === 'Running'" class="form-hint">
+          恢复快照前需要先关闭虚拟机（Hyper-V 会保留当前状态）。创建快照可以在运行中直接执行。
         </div>
       </div>
 
@@ -1754,6 +2230,31 @@ async function restartElevated() {
             </n-alert>
           </div>
           <div v-else class="empty-hint">没有虚拟硬盘。</div>
+
+          <div class="disk-edit-section" style="margin-top: 16px">
+            <div class="detail-section-title">虚拟光驱 / ISO</div>
+            <n-form-item label="光驱中的镜像">
+              <div class="input-with-button">
+                <n-input
+                  v-model:value="editForm.isoPath"
+                  placeholder="留空表示卸载 ISO"
+                  clearable
+                />
+                <n-button size="small" @click="browseEditISO">
+                  <template #icon><n-icon :component="FolderOutline" /></template>
+                  浏览
+                </n-button>
+              </div>
+            </n-form-item>
+            <div class="form-hint">
+              安装完系统后可以清空这里并保存，即可卸载 ISO（等价于弹出光盘）。
+              {{
+                editSource.state !== "Off"
+                  ? "运行中也可以更换或弹出 ISO，无需关机。"
+                  : ""
+              }}
+            </div>
+          </div>
         </n-tab-pane>
       </n-tabs>
 
@@ -1793,6 +2294,22 @@ async function restartElevated() {
         <n-form-item :label="`请输入虚拟机名称以确认：${deleteTarget.name}`">
           <n-input v-model:value="deleteConfirmName" placeholder="输入名称" />
         </n-form-item>
+        <n-alert
+          v-if="deleteTarget.state !== 'Off'"
+          type="warning"
+          :show-icon="true"
+          style="margin-bottom: 10px"
+        >
+          这台虚拟机正在运行，删除前会先强制关闭，未保存的系统状态会丢失。
+        </n-alert>
+        <n-alert
+          v-if="deleteFiles"
+          type="error"
+          :show-icon="true"
+          style="margin-bottom: 10px"
+        >
+          已勾选删除文件目录：虚拟硬盘、快照和配置文件都会被永久删除，无法恢复。
+        </n-alert>
         <n-checkbox v-model:checked="deleteFiles">
           同时删除虚拟机文件目录（不可恢复）
         </n-checkbox>
@@ -1800,8 +2317,14 @@ async function restartElevated() {
     </div>
     <template #footer>
       <n-space justify="end">
-        <n-button size="small" @click="showDelete = false">取消</n-button>
-        <n-button size="small" type="error" :disabled="!deleteConfirmValid" @click="confirmDelete">
+        <n-button size="small" :disabled="deleting" @click="showDelete = false">取消</n-button>
+        <n-button
+          size="small"
+          type="error"
+          :loading="deleting"
+          :disabled="!deleteConfirmValid || deleting"
+          @click="confirmDelete"
+        >
           确认删除
         </n-button>
       </n-space>
@@ -1870,6 +2393,105 @@ async function restartElevated() {
 
 .host-switch-label {
   flex: 0 0 auto;
+}
+
+.checkpoint-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.checkpoint-title-row .spacer {
+  flex: 1;
+}
+
+.checkpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.checkpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-inset);
+}
+
+.checkpoint-main {
+  min-width: 0;
+}
+
+.checkpoint-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.checkpoint-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.checkpoint-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.checkpoint-input {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.detail-loading-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--chip-blue-bg);
+  color: var(--chip-blue-fg);
+  font-size: 12px;
+}
+
+.batch-count {
+  font-weight: 600;
+}
+
+.batch-hint {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.batch-bar .spacer {
+  flex: 1;
+}
+
+.batch-bar :deep(.n-button) {
+  --n-color: transparent;
 }
 
 .connect-address {

@@ -10,10 +10,17 @@ import {
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
-import { AddCircleOutline, RefreshOutline } from "@vicons/ionicons5";
+import { AddCircleOutline, RefreshOutline, SwapHorizontalOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import { HyperVService, errorMessage } from "../api";
 import type { PortForwardRule, PortForwardStatus, VM } from "../api";
+import {
+  adaptColumns,
+  pageSizeForView,
+  responsive,
+  tableScrollX,
+  useViewport,
+} from "../utils/responsive";
 
 const route = useRoute();
 const router = useRouter();
@@ -136,6 +143,41 @@ function statusText(row: PortForwardRule): string {
   }
 }
 
+// ---------- 响应式 ----------
+const { view } = useViewport();
+/** 窄屏裁掉次要列，并取消左右固定列。 */
+const columns = computed(() => adaptColumns(rawColumns, view.value));
+const tableScrollWidth = computed(() => tableScrollX(view.value, 1120));
+const tablePagination = computed(() => ({
+  pageSize: pageSizeForView(view.value),
+  showSizePicker: view.value !== "mobile",
+  pageSizes: view.value === "mobile" ? [10, 20] : [10, 20, 30, 50, 100],
+}));
+
+/** 把后端 RFC3339 时间显示成 HH:mm:ss。 */
+function formatStatusTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+/** 最近一次成功读取状态的时间，用来判断页面数据是否过期。 */
+const statusUpdatedAt = ref("");
+
+/** 已生效规则里最新的更新时间，作为整页数据新鲜度的参考。 */
+const lastStatusTime = computed(() => {
+  let latest = "";
+  for (const rule of rules.value) {
+    const updated = statuses.value[rule.id]?.updatedAt;
+    if (updated && updated > latest) latest = updated;
+  }
+  return latest || statusUpdatedAt.value;
+});
+
 function statusType(row: PortForwardRule): "default" | "success" | "warning" | "error" {
   if (!row.enabled) return "default";
   const status = statusOf(row);
@@ -152,7 +194,7 @@ function statusType(row: PortForwardRule): "default" | "success" | "warning" | "
   }
 }
 
-const columns: DataTableColumns<PortForwardRule> = [
+const rawColumns: DataTableColumns<PortForwardRule> = [
   {
     title: "启用",
     key: "enabled",
@@ -208,12 +250,35 @@ const columns: DataTableColumns<PortForwardRule> = [
     }),
   },
   {
-    title: "说明",
-    key: "note",
-    minWidth: 150,
+    // 状态原因是运维最需要看的信息，不能被用户备注遮盖。
+    title: "状态说明",
+    key: "statusMessage",
+    minWidth: 190,
     ellipsis: { tooltip: true },
-    render: (row) => h("span", { class: "cell-muted" }, row.note || statusOf(row)?.message || "—"),
+    render: (row) => {
+      const status = statusOf(row);
+      const message = status?.message ?? "";
+      if (message) {
+        const isProblem = status?.state === "error" || status?.state === "waiting";
+        return h(
+          "span",
+          { class: isProblem ? "cell-warn-text" : "cell-muted" },
+          message
+        );
+      }
+      return h("span", { class: "cell-muted" }, row.note || "—");
+    },
   },
+  responsive(
+    {
+      title: "备注",
+      key: "note",
+      minWidth: 110,
+      ellipsis: { tooltip: true },
+      render: (row) => h("span", { class: "cell-muted" }, row.note || "—"),
+    },
+    { hideOnTablet: true }
+  ),
   {
     title: "操作",
     key: "actions",
@@ -266,11 +331,20 @@ async function loadRules() {
   }
 }
 
+/** 网页控制台端口，保存前用于拦截端口冲突。 */
+const webPort = ref(0);
+
+/** 连续读取状态失败的次数；超过阈值就提示用户状态可能已过期。 */
+const statusFailures = ref(0);
+
 async function loadStatuses() {
   try {
     statuses.value = (await HyperVService.GetPortForwardStatuses()) ?? {};
+    statusUpdatedAt.value = new Date().toISOString();
+    statusFailures.value = 0;
   } catch {
-    // 状态读取失败时保留旧值，下一次轮询会重试。
+    // 单次失败保留旧值，让下一次轮询重试；连续失败才提示。
+    statusFailures.value += 1;
   }
 }
 
@@ -282,17 +356,39 @@ async function loadVMs() {
   }
 }
 
+/** 刷新只做读取，不触发任何写操作。 */
 async function refreshAll() {
   refreshing.value = true;
   try {
-    try {
-      statuses.value = (await HyperVService.ReconcilePortForwards()) ?? {};
-    } catch {
-      // 网页端不支持立即重算时仍展示后台状态
-    }
     await Promise.all([loadRules(), loadStatuses(), loadVMs()]);
   } finally {
     refreshing.value = false;
+  }
+}
+
+/** 立即重新应用：把当前规则重新写入宿主机 portproxy（写操作）。 */
+const reapplying = ref(false);
+
+async function reapplyAll() {
+  reapplying.value = true;
+  try {
+    statuses.value = (await HyperVService.ReconcilePortForwards()) ?? {};
+    statusUpdatedAt.value = new Date().toISOString();
+    message.success("已把全部规则重新写入宿主机");
+  } catch (err) {
+    message.error(`重新应用失败：${errorMessage(err)}`);
+  } finally {
+    reapplying.value = false;
+  }
+}
+
+/** 读取网页控制台端口，用于保存前拦截冲突。 */
+async function loadWebPort() {
+  try {
+    const settings = await HyperVService.GetSettings();
+    webPort.value = settings?.web?.port ?? 0;
+  } catch {
+    // 读不到就不做前端预检，交给后端拒绝。
   }
 }
 
@@ -356,6 +452,13 @@ async function saveRule() {
   );
   if (duplicate) {
     message.warning(`宿主机端口 ${externalPort} 已被「${duplicate.name}」使用`);
+    return;
+  }
+  // 网页服务端端口被占用会导致控制台失联，必须提前拦住。
+  if (externalPort === webPort.value && webPort.value > 0) {
+    message.warning(
+      `宿主机端口 ${externalPort} 是网页控制台正在使用的端口，改为它会让网页端失联`
+    );
     return;
   }
   saving.value = true;
@@ -434,6 +537,7 @@ function confirmRemove(row: PortForwardRule) {
 
 onMounted(async () => {
   const vmQuery = typeof route.query.vm === "string" ? route.query.vm : "";
+  void loadWebPort();
   await refreshAll();
   if (vmQuery) {
     openCreate(vmQuery);
@@ -459,6 +563,9 @@ onUnmounted(() => {
       </template>
       刷新
     </n-button>
+    <n-button size="small" :loading="reapplying" @click="reapplyAll">
+      重新应用
+    </n-button>
     <n-button size="small" type="primary" @click="openCreate()">
       <template #icon>
         <n-icon :component="AddCircleOutline" />
@@ -481,30 +588,54 @@ onUnmounted(() => {
   </n-alert>
 
   <div class="panel table-panel">
+    <n-alert
+      v-if="statusFailures >= 3"
+      type="warning"
+      :show-icon="true"
+      style="margin-bottom: 10px"
+    >
+      连续 {{ statusFailures }} 次读取转发状态失败，下方状态可能已经过期。
+      <n-button size="tiny" quaternary @click="loadStatuses">立即重试</n-button>
+    </n-alert>
+    <div class="forward-table-meta">
+      <span class="cell-muted">共 {{ rules.length }} 条规则</span>
+      <span class="spacer" />
+      <span v-if="lastStatusTime" class="cell-muted">
+        状态更新于 {{ formatStatusTime(lastStatusTime) }}
+      </span>
+    </div>
     <n-data-table
       :columns="columns"
       :data="rules"
       :loading="loading"
       :bordered="false"
-      :single-line="false"
+      :single-line="view !== 'desktop'"
       size="small"
       :row-key="(row: PortForwardRule) => row.id"
-      :scroll-x="1050"
+      :scroll-x="tableScrollWidth"
+      :pagination="tablePagination"
     >
       <template #empty>
-        <div v-if="loadError" class="empty-hint">
-          <div>无法读取端口转发规则，请先处理上方错误。</div>
-        </div>
-        <div v-else class="empty-hint">
-          <div>还没有端口转发规则。选择虚拟机和服务端口即可创建。</div>
-          <n-button
-            size="small"
-            type="primary"
-            style="margin-top: 12px"
-            @click="openCreate()"
-          >
-            添加第一条转发
-          </n-button>
+        <div class="empty-state">
+          <div class="empty-state-icon">
+            <n-icon :component="SwapHorizontalOutline" />
+          </div>
+          <div class="empty-state-title">
+            {{ loadError ? "无法读取端口转发规则" : "还没有端口转发规则" }}
+          </div>
+          <div class="empty-state-desc">
+            {{
+              loadError
+                ? "请先处理上方的错误提示，然后重试。"
+                : "把宿主机端口映射到虚拟机的服务端口（例如 3389 远程桌面），虚拟机 IP 变化时会自动跟随。"
+            }}
+          </div>
+          <div class="empty-state-actions">
+            <n-button size="small" :disabled="!loadError" @click="refreshAll">重试</n-button>
+            <n-button v-if="!loadError" size="small" type="primary" @click="openCreate()">
+              添加第一条转发
+            </n-button>
+          </div>
         </div>
       </template>
     </n-data-table>

@@ -115,6 +115,10 @@ type VirtualSwitch struct {
 	NetAdapterInterfaceDescription string `json:"netAdapterInterfaceDescription"`
 	AllowManagementOS              bool   `json:"allowManagementOS"`
 	Status                         string `json:"status"`
+	// ConnectedVMCount 是连接到此交换机的虚拟机数量，用于判断能否安全删除。
+	ConnectedVMCount int `json:"connectedVMCount"`
+	// ConnectedVMNames 是连接到此交换机的虚拟机名称（最多前若干个），便于提示。
+	ConnectedVMNames []string `json:"connectedVMNames,omitempty"`
 }
 
 // HostNetworkAdapter 是可用于创建外部交换机的物理网卡。
@@ -299,6 +303,10 @@ type EditRequest struct {
 	NestedVirtualization *bool          `json:"nestedVirtualization,omitempty"`
 	Disks                []DiskResize   `json:"disks,omitempty"`
 	StopVMForDiskResize  bool           `json:"stopVMForDiskResize,omitempty"`
+
+	// ISO 挂载/卸载：ISO 为空表示卸载光驱里的镜像。
+	// ControllerNumber/Location 为空时使用第一个光驱。
+	ISOPath *string `json:"isoPath,omitempty"`
 
 	Notes                *string                    `json:"notes,omitempty"`
 	AutomaticStartAction *string                    `json:"automaticStartAction,omitempty"`

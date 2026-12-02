@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"os"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,17 @@ func (f *fakeBackend) AddNATStaticMapping(req hyperv.NATStaticMappingRequest) er
 
 func (f *fakeBackend) RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error {
 	return nil
+}
+
+func (f *fakeBackend) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Task, error) {
+	if req.Action == "create" && req.Name == "" {
+		return nil, errors.New("快照名称不能为空")
+	}
+	return &tasks.Task{ID: "T-CHECKPOINT", Kind: "checkpoint", Target: req.VMName, Status: "queued"}, nil
+}
+
+func (f *fakeBackend) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error) {
+	return []hyperv.Checkpoint{{Name: "clean", ID: "cp-1", IsCurrent: true}}, nil
 }
 
 func (f *fakeBackend) ResolveVMRDPAddress(vmName, networkName string) (string, error) {
@@ -735,5 +747,60 @@ func TestVerifySameOriginAllowsProxyForwardedHost(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("反代场景下同源写请求应放行，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHumanizeErrorMapsImplementationDetails(t *testing.T) {
+	cases := []struct {
+		in       error
+		contains string
+	}{
+		{errors.New("PowerShell 执行失败: exit status 1"), "Hyper-V 命令执行失败"},
+		{errors.New(`json: unknown field "foo"`), "无法识别的字段"},
+		{errors.New("invalid character 'x' looking for beginning of value"), "请求格式不正确"},
+		{os.ErrPermission, "访问权限"},
+		{os.ErrNotExist, "不存在"},
+		{errors.New("普通业务错误：端口重复"), "端口重复"},
+	}
+	for _, tc := range cases {
+		got := httpapi.HumanizeErrorForTest(tc.in)
+		if !strings.Contains(got, tc.contains) {
+			t.Fatalf("%v → %q，期望包含 %q", tc.in, got, tc.contains)
+		}
+	}
+}
+
+func TestHumanizeErrorRecognizesMissingCmdlet(t *testing.T) {
+	raw := errors.New(`无法将“Get-VMNetworkAdapter”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。请检查名称的拼写，如果包括路径，请确保路径正确，然后再试一次。`)
+	got := httpapi.HumanizeErrorForTest(raw)
+	if !strings.Contains(got, "Hyper-V 命令") || !strings.Contains(got, "Get-VMNetworkAdapter") {
+		t.Fatalf("缺少命令的错误应转成可读提示，实际 %q", got)
+	}
+	if strings.Contains(got, "请检查名称的拼写") {
+		t.Fatalf("不应把原始 PowerShell 文本透给用户: %q", got)
+	}
+}
+
+func TestExtractCmdletNameFromPowerShellError(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"无法将“Get-VM”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。", "Get-VM"},
+		{"无法将\"Set-VMMemory\"项识别为 cmdlet、函数、脚本文件或可运行程序的名称。", "Set-VMMemory"},
+		{"无法将“项识别为”项识别为 cmdlet", ""},
+	}
+	for _, tc := range cases {
+		got := httpapi.HumanizeErrorForTest(errors.New(tc.raw))
+		if tc.want == "" {
+			// 不应把中文说明当成命令名。
+			if strings.Contains(got, "「项识别为」") {
+				t.Fatalf("把说明文字误当成命令名: %q", got)
+			}
+			continue
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("%q 应包含命令名 %q，实际 %q", tc.raw, tc.want, got)
+		}
 	}
 }
