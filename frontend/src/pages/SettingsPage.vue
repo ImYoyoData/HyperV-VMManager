@@ -12,7 +12,8 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import ServerPathPicker from "../components/ServerPathPicker.vue";
-import { HyperVService, errorMessage, isBrowserMode, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
+import { copyText as clipboardCopy } from "../utils/clipboard";
 import type {
   APIKey,
   APIKeyRequest,
@@ -168,8 +169,10 @@ async function save(notify = false) {
       defaultBandwidthMbps: form.defaultBandwidthMbps,
       autoRefreshSeconds: form.autoRefreshSeconds,
       theme: form.theme,
-      closeBehavior: form.closeBehavior,
-      autoStart: form.autoStart,
+      // 网页端看不到关闭行为与开机自启（属于桌面进程设置），
+      // 这里沿用服务端当前值，避免浏览器保存任何设置时把它们重置成默认值。
+      closeBehavior: isBrowserMode ? (app.settings?.closeBehavior ?? form.closeBehavior) : form.closeBehavior,
+      autoStart: isBrowserMode ? (app.settings?.autoStart ?? form.autoStart) : form.autoStart,
       web: { ...form.web },
       // 穿透配置在独立页面管理，这里原样保留，避免设置页覆盖。
       tunnel: app.settings.tunnel,
@@ -191,7 +194,7 @@ async function save(notify = false) {
 }
 
 async function browseStorageRoot() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     pickerTarget.value = "storageRoot";
     showPicker.value = true;
     return;
@@ -208,7 +211,7 @@ async function browseStorageRoot() {
 }
 
 async function browseLogDir() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     pickerTarget.value = "logDir";
     showPicker.value = true;
     return;
@@ -266,10 +269,9 @@ async function copyWebAddress() {
 }
 
 async function copyText(value: string, label = "内容") {
-  try {
-    await navigator.clipboard.writeText(value);
+  if (await clipboardCopy(value)) {
     message.success(`${label}已复制`);
-  } catch {
+  } else {
     message.warning("无法访问剪贴板，请手动选择复制");
   }
 }

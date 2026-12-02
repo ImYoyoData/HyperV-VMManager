@@ -6,7 +6,7 @@ import { FolderOutline, AddCircleOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import ServerPathPicker from "../components/ServerPathPicker.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { CreateRequest, HostCapacity, VirtualSwitch } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
@@ -241,7 +241,7 @@ async function loadCapacity() {
 }
 
 async function browseDiskDirectory() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("diskDirectory");
     return;
   }
@@ -304,7 +304,7 @@ function previous() {
 }
 
 async function browseDirectory() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("directory");
     return;
   }
@@ -320,7 +320,7 @@ async function browseDirectory() {
 }
 
 async function browseImage() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("imagePath");
     return;
   }
@@ -338,7 +338,7 @@ async function browseImage() {
 }
 
 async function browseISO() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("isoPath");
     return;
   }

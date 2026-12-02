@@ -75,10 +75,10 @@ function formatBytes(size: number | undefined): string {
 }
 
 async function load(target: string) {
-  if (!target.trim()) return;
   loading.value = true;
   error.value = "";
   try {
+    // 空路径表示“列出盘符”，供用户先选磁盘再逐级进入。
     const listing = await listDirectory(target.trim());
     if (!listing) {
       error.value = "当前环境不支持目录浏览，请直接输入路径";
@@ -126,7 +126,7 @@ watch(
     const start =
       props.initialPath.trim() ||
       window.localStorage.getItem("hvvm:last-path") ||
-      "C:\\";
+      "";
     void load(start);
   }
 );
@@ -174,7 +174,7 @@ watch(path, (value) => {
     <div class="picker-list">
       <div v-if="loading" class="picker-empty">正在读取目录…</div>
       <div v-else-if="visibleEntries.length === 0" class="picker-empty">
-        {{ mode === "file" ? "这个目录里没有匹配的文件" : "这个目录是空的" }}
+        {{ path ? (mode === "file" ? "这个目录里没有匹配的文件" : "这个目录是空的") : "没有找到可用的磁盘" }}
       </div>
       <button
         v-for="entry in visibleEntries"

@@ -84,6 +84,13 @@ func (f *fakeBackend) RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRe
 	return nil
 }
 
+func (f *fakeBackend) ResolveVMRDPAddress(vmName, networkName string) (string, error) {
+	if vmName == "offline" {
+		return "", errors.New("虚拟机当前是「Off」")
+	}
+	return "10.0.0.5:3389", nil
+}
+
 func (f *fakeBackend) SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error) {
 	return &tasks.Task{ID: "T-CREATE", Kind: "create", Target: req.Name, Status: "queued"}, nil
 }
@@ -613,5 +620,120 @@ func TestHTTPAPICaptchaRequired(t *testing.T) {
 	})
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("replay 的滑块 token 应被拒绝，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIVMConsoleRequiresRunningVM(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 关机状态：在 WebSocket 握手之前返回 409，让前端能显示可读原因。
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/vms/offline/console", "secret-token", nil)
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("关机虚拟机应返回 409，实际 %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "error") {
+		t.Fatalf("错误响应缺少 error 字段: %s", body)
+	}
+}
+
+func TestHTTPAPIVMConsoleRequiresAuth(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, _ := doRequest(t, http.MethodGet, base+"/api/v1/vms/vm1/console", "", nil)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未登录访问远程桌面应返回 401，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIRejectsCrossSiteWrite(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 带正确 Token 的跨站写请求也必须被拒绝。
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", "https://evil.example.com")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("跨站写请求应返回 403，实际 %d", response.StatusCode)
+	}
+
+	// 同源写请求正常放行。
+	request, err = http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", base)
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("同源写请求应返回 200，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPISecFetchSiteCrossSiteRejected(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/vms", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Sec-Fetch-Site", "cross-site")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: cross-site 应返回 403，实际 %d", response.StatusCode)
+	}
+}
+
+func TestVerifySameOriginAllowsProxyForwardedHost(t *testing.T) {
+	// 反向代理会改写 Host 并把原始域名放在 X-Forwarded-Host；
+	// 此时 Origin 与 X-Forwarded-Host 一致也应放行，否则穿透后无法保存任何设置。
+	backend := &fakeBackend{}
+	server := httpapi.New(backend, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: 0,
+		Username: "admin", Password: "secret",
+		APIKeys: []settings.APIKey{{ID: "k", Name: "k", Token: "secret-token", Permission: settings.PermissionAdmin}},
+	})
+	defer server.Shutdown()
+	if !status.Running {
+		t.Fatalf("启动失败: %s", status.Error)
+	}
+	base := "http://" + status.Address
+
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", "https://hv.example.com")
+	request.Header.Set("X-Forwarded-Host", "hv.example.com")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("反代场景下同源写请求应放行，实际 %d", response.StatusCode)
 	}
 }

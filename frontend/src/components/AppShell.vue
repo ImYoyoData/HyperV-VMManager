@@ -16,13 +16,14 @@ import {
   SettingsOutline,
   ShieldCheckmarkOutline,
   SwapHorizontalOutline,
+  TvOutline,
 } from "@vicons/ionicons5";
 import { TaskFinished } from "../../bindings/events";
 import { HyperVService, errorMessage, isBrowserMode, isWebMode, webLogout, webMe } from "../api";
 import type { Task } from "../api";
 import { useAppStore } from "../stores/app";
 import { useVMStore } from "../stores/vms";
-import { useTaskStore } from "../stores/tasks";
+import { onWebTaskFinished, useTaskStore } from "../stores/tasks";
 import { useSetupStore } from "../stores/setup";
 import TitleBar from "./TitleBar.vue";
 import { useThemeStore, type ThemeMode } from "../stores/theme";
@@ -80,6 +81,16 @@ const menuOptions = computed<MenuOption[]>(() => [
         key: "/clone",
         icon: renderIcon(CopyOutline),
       },
+      // 浏览器远程桌面依赖网页服务端的中转端点；桌面端用 VMConnect。
+      ...(isBrowserMode
+        ? [
+            {
+              label: "远程桌面",
+              key: "/vms/console",
+              icon: renderIcon(TvOutline),
+            },
+          ]
+        : []),
       {
         label: () =>
           h("div", { class: "menu-label" }, [
@@ -198,6 +209,9 @@ onMounted(async () => {
         notifyTaskFinished(event.data);
       }
     });
+  } else {
+    // 浏览器没有 Wails 事件通道，由任务轮询在状态变为终态时回调。
+    offTaskFinished = onWebTaskFinished((task) => notifyTaskFinished(task));
   }
   window.addEventListener("hvvm:unauthorized", onUnauthorized);
 

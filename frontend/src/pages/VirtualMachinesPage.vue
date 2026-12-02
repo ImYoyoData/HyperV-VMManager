@@ -79,6 +79,15 @@ async function openConsole(vm: VM) {
   }
 }
 
+/** 浏览器内的远程桌面：新开页面，避免任务页轮询把它拖慢。 */
+function openWebConsole(vm: VM) {
+  const route = router.resolve({
+    name: "console",
+    query: { vm: vm.name },
+  });
+  window.open(route.href, "_blank", "noopener");
+}
+
 const stateOptions = [
   { label: "全部状态", value: "" },
   { label: "运行中", value: "Running" },
@@ -411,7 +420,7 @@ function actionOptions(vm: VM): DropdownOption[] {
   return [
     ...(consoleAvailable.value
       ? [{ label: "连接控制台", key: "connect" as const }]
-      : []),
+      : [{ label: "浏览器远程桌面", key: "web-console" as const }]),
     {
       label: "编辑配置",
       key: "edit",
@@ -446,6 +455,9 @@ async function handleAction(key: string, vm: VM) {
   switch (key) {
     case "connect":
       await openConsole(vm);
+      return;
+    case "web-console":
+      openWebConsole(vm);
       return;
     case "edit":
       openEdit(vm);
@@ -1358,6 +1370,9 @@ async function restartElevated() {
         <n-space justify="end">
           <n-button v-if="consoleAvailable" size="small" @click="openConsole(selectedVM)">
             连接控制台
+          </n-button>
+          <n-button v-else size="small" @click="openWebConsole(selectedVM)">
+            浏览器远程桌面
           </n-button>
           <n-button size="small" type="primary" @click="openEdit(selectedVM)">编辑配置</n-button>
           <n-button size="small" type="error" ghost @click="openDelete(selectedVM)">删除</n-button>

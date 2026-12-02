@@ -28,15 +28,46 @@ func (s *HyperVService) ProbeTunnelServer(profile settings.TunnelProfile) (*tunn
 	token := strings.TrimSpace(profile.Token)
 	if token == "" && profile.ID != "" {
 		for _, existing := range s.settings.Get().TunnelProfiles {
-			if existing.ID == profile.ID {
-				token = existing.Token
-				break
+			if existing.ID != profile.ID {
+				continue
 			}
+			// 只在该配置原本就指向同一个服务器时才回填已保存的 Token。
+			// 否则调用方只要带上别人的配置 ID、换一个自己的地址，就能让
+			// 宿主机拿着存储的密钥去访问任意主机（SSRF + 密钥泄露）。
+			if sameTunnelServer(existing, profile) {
+				token = existing.Token
+			}
+			break
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return tunnel.ProbeServer(ctx, profile.ServerAddr, bindPort, apiPort, token)
+}
+
+// sameTunnelServer 判断两条穿透配置是否指向同一个 frps 服务。
+// 地址或管理端口不同就视为不同服务器，不能复用已保存的 Token。
+func sameTunnelServer(a, b settings.TunnelProfile) bool {
+	if !strings.EqualFold(strings.TrimSpace(a.ServerAddr), strings.TrimSpace(b.ServerAddr)) {
+		return false
+	}
+	aAPIPort, bAPIPort := tunnelAPIPort(a), tunnelAPIPort(b)
+	if aAPIPort != bAPIPort {
+		return false
+	}
+	return a.ServerPort == b.ServerPort
+}
+
+// tunnelAPIPort 返回配置实际使用的管理端口，与 ProbeTunnelServer 的推断保持一致。
+func tunnelAPIPort(profile settings.TunnelProfile) int {
+	if profile.APIPort > 0 {
+		return profile.APIPort
+	}
+	bindPort := profile.ServerPort
+	if bindPort < 1 || bindPort > 65535 {
+		bindPort = 7000
+	}
+	return bindPort + 1
 }
 
 // SaveTunnelProfile 新建或更新一条独立穿透配置（自建 frps 或第三方导入）。

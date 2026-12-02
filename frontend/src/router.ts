@@ -20,6 +20,12 @@ const router = createRouter({
       redirect: "/",
     },
     {
+      path: "/vms/console",
+      name: "console",
+      component: () => import("./pages/ConsolePage.vue"),
+      meta: { title: "远程桌面" },
+    },
+    {
       path: "/vms",
       name: "vms",
       component: () => import("./pages/VirtualMachinesPage.vue"),

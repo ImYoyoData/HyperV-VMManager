@@ -259,6 +259,10 @@ const webService = {
   ListVMs: () => listItems<VM>("/vms"),
   ListVMSummaries: () => listItems<VM>("/vms?summary=1"),
   GetVM: (name: string) => webFetch<VM>(`/vms/${segment(name)}`),
+  CheckVMConsole: (name: string, network?: string) =>
+    webFetch<{ address: string; port: number }>(
+      `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
+    ),
   ListSwitches: () => listItems<VirtualSwitch>("/switches"),
   ListHostNetworkAdapters: () => listItems<HostNetworkAdapter>("/host-network-adapters"),
   CreateSwitch: (req: CreateSwitchRequest) => postJSON("/switches", req),
@@ -392,6 +396,7 @@ export const HyperVService = (
   isWebMode ? webService : WailsHyperVService
 ) as unknown as typeof WailsHyperVService & {
   ListDirectory(path: string): Promise<DirectoryListing>;
+  CheckVMConsole(name: string, network?: string): Promise<{ address: string; port: number }>;
 };
 
 /** 网页端才能使用的目录浏览；桌面端返回 null，由原生对话框处理。 */

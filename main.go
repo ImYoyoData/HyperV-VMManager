@@ -36,7 +36,7 @@ func init() {
 
 // runHeadless 以纯 HTTP 服务器方式运行：不创建窗口、不依赖 Wails 运行时，
 // 浏览器访问设置里的网页控制台地址即可使用全部功能。
-func runHeadless() {
+func runHeadless(printPassword bool) {
 	store, err := settings.NewStore()
 	if err != nil {
 		log.Fatalf("无法加载设置: %v", err)
@@ -68,7 +68,14 @@ func runHeadless() {
 	fmt.Println("------------------------------------------------------------")
 	fmt.Printf(" 网页控制台: http://%s\n", status.Address)
 	fmt.Printf(" 登录用户名: %s\n", cfg.Web.Username)
-	fmt.Printf(" 登录密码:   %s\n", cfg.Web.Password)
+	// 服务器模式常部署在 Docker / systemd 下，标准输出会进入容器日志、
+	// journald 或 CI 记录，因此默认不回显明文密码；需要时显式加参数打印。
+	if printPassword {
+		fmt.Printf(" 登录密码:   %s\n", cfg.Web.Password)
+	} else {
+		fmt.Printf(" 登录密码:   见 %s 中的 web.password（或用 -print-password 显示）\n",
+			store.Path())
+	}
 	fmt.Printf(" 数据目录:   %s\n", store.DataDir())
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println(" 按 Ctrl+C 停止服务。")
@@ -81,9 +88,12 @@ func runHeadless() {
 
 func main() {
 	headless := flag.Bool("headless", false, "只启动网页控制台 / HTTP API，不创建窗口")
+	// 服务器模式常部署在容器 / systemd 下，标准输出可能被长期保留，
+	// 因此默认不回显明文密码，需要时显式开启。
+	printPassword := flag.Bool("print-password", false, "在服务器模式启动时打印网页登录密码")
 	flag.Parse()
 	if *headless || builtAsServer {
-		runHeadless()
+		runHeadless(*printPassword)
 		return
 	}
 

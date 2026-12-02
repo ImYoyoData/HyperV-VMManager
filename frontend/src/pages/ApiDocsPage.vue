@@ -5,6 +5,7 @@ import { useMessage } from "naive-ui";
 import { CopyOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import { useAppStore } from "../stores/app";
+import { copyText as clipboardCopy } from "../utils/clipboard";
 
 const router = useRouter();
 const message = useMessage();
@@ -336,10 +337,9 @@ const taskFields: ApiParam[] = [
 ];
 
 async function copyText(value: string) {
-  try {
-    await navigator.clipboard.writeText(value);
+  if (await clipboardCopy(value)) {
     message.success("已复制");
-  } catch {
+  } else {
     message.warning("无法访问剪贴板，请手动复制");
   }
 }

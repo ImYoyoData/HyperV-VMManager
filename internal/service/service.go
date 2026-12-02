@@ -879,7 +879,10 @@ func (s *HyperVService) applyAutoStart(enabled bool) {
 	const key = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	const name = "HyperV-VMManager"
 	if enabled {
-		_ = exec.Command("reg", "add", key, "/v", name, "/t", "REG_SZ", "/d", executable, "/f").Run()
+		// 路径可能包含空格（例如 Program Files），必须加引号，
+		// 否则登录时 Windows 会按空格截断命令并启动失败。
+		quoted := `"` + executable + `"`
+		_ = exec.Command("reg", "add", key, "/v", name, "/t", "REG_SZ", "/d", quoted, "/f").Run()
 		return
 	}
 	_ = exec.Command("reg", "delete", key, "/v", name, "/f").Run()

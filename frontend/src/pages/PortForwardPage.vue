@@ -439,7 +439,9 @@ onMounted(async () => {
     openCreate(vmQuery);
     void router.replace({ path: route.path, query: {} });
   }
+  // 页面不可见时暂停轮询，避免常驻标签页持续请求宿主机。
   statusTimer = setInterval(() => {
+    if (document.hidden) return;
     void loadStatuses();
   }, 5000);
 });

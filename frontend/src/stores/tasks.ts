@@ -8,6 +8,19 @@ let webPollTimer: ReturnType<typeof setInterval> | undefined;
 let offTaskUpdate: (() => void) | undefined;
 let offTaskFinished: (() => void) | undefined;
 
+function isFinishedStatus(status: string): boolean {
+  return status === "succeeded" || status === "failed" || status === "canceled";
+}
+
+// 网页端轮询发现任务结束时，通知订阅者（AppShell 用它弹提示并刷新虚拟机列表）。
+const taskFinishedListeners = new Set<(task: Task) => void>();
+
+/** 订阅“任务结束”，返回取消订阅函数。网页端靠轮询触发，桌面端不用它。 */
+export function onWebTaskFinished(fn: (task: Task) => void): () => void {
+  taskFinishedListeners.add(fn);
+  return () => taskFinishedListeners.delete(fn);
+}
+
 export const useTaskStore = defineStore("tasks", {
   state: () => ({
     items: [] as Task[],
@@ -70,10 +83,20 @@ export const useTaskStore = defineStore("tasks", {
       this.bound = true;
       if (isWebMode) {
         // 浏览器没有 Wails 事件通道，用轮询刷新任务进度；页面不可见时暂停。
+        // 轮询时对比上一轮状态，把“刚结束”的任务交给页面通知，
+        // 否则网页端永远收不到任务完成提醒。
         webPollTimer = setInterval(() => {
-          if (!document.hidden) {
-            void this.fetch();
-          }
+          if (document.hidden) return;
+          const before = new Map(this.items.map((item) => [item.id, item.status]));
+          void this.fetch().then(() => {
+            for (const task of this.items) {
+              if (!isFinishedStatus(task.status)) continue;
+              const previous = before.get(task.id);
+              // 首次见到就已是终态的任务（历史任务）不通知。
+              if (previous === undefined || isFinishedStatus(previous)) continue;
+              taskFinishedListeners.forEach((fn) => fn(task));
+            }
+          });
         }, 3000);
         return;
       }

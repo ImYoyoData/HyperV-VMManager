@@ -11,7 +11,7 @@ import {
 } from "naive-ui";
 import { AddCircleOutline, BuildOutline, RefreshOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type {
   HostNetworkAdapter,
   NATNetwork,
@@ -305,7 +305,7 @@ onMounted(() => {
 
 <template>
   <PageHeader title="虚拟交换机" subtitle="管理 Hyper-V 网络交换机与外部桥接">
-    <n-button v-if="!isWebMode" size="small" @click="openSwitchManager">
+    <n-button v-if="!isBrowserMode" size="small" @click="openSwitchManager">
       <template #icon>
         <n-icon :component="BuildOutline" />
       </template>

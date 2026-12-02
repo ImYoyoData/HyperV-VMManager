@@ -360,8 +360,12 @@ func (s *Store) Save(value Settings) (Settings, error) {
 	}
 
 	value = normalize(value)
+	previous := s.settings
 	s.settings = value
 	if err := s.persistLocked(); err != nil {
+		// 写盘失败时回滚内存，避免接口报错但运行中的进程已经用上新配置
+		// （例如改了网页密码却没落盘，下次启动又变回去）。
+		s.settings = previous
 		return Settings{}, err
 	}
 	return s.GetLockedCopy(), nil
@@ -375,8 +379,10 @@ func (s *Store) Update(mutate func(*Settings)) (Settings, error) {
 	current := s.settings
 	mutate(&current)
 	current = normalize(current)
+	previous := s.settings
 	s.settings = current
 	if err := s.persistLocked(); err != nil {
+		s.settings = previous
 		return Settings{}, err
 	}
 	return s.GetLockedCopy(), nil

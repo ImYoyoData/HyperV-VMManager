@@ -73,6 +73,26 @@
 - 默认只监听本机；如需公网访问，请配合 HTTPS、反向代理或内网穿透，不要直接暴露明文端口。
 - 端口转发、内网穿透配置和 API Key 管理在网页端与桌面端通用；VMConnect、打开本机管理工具这类必须依赖桌面进程的操作会在网页端直接隐藏。
 
+### 浏览器远程桌面（无需安装客户端）
+
+浏览器里可以直接操作虚拟机桌面，不需要 VMConnect，也不需要在虚拟机内安装任何软件：
+
+- 虚拟机列表行菜单或详情抽屉中的“浏览器远程桌面”，侧边栏“虚拟机 → 远程桌面”，或直接访问 `/#/vms/console?vm=<虚拟机名>`。
+- 实现方式：浏览器内用 IronRDP 的 WebAssembly 客户端跑完整 RDP 协议（含 CredSSP/NLA），
+  管理服务提供一个 WebSocket 中转端点 `/api/v1/vms/{name}/console`，代替浏览器完成
+  TCP + X.224 + TLS 握手并把 TLS 之后的字节流转发进虚拟机。
+- **不需要手动配端口转发或内网穿透**：中转由管理服务自己发起，直连虚拟机当前 IPv4 的 3389，
+  和你在宿主机上能不能访问虚拟机网络是同一件事。
+- 支持键盘、鼠标、滚轮、文字剪贴板（双向）、全屏；会话结束后自动释放按键。
+- 前提条件：
+  1. 虚拟机**正在运行**，并且已经登录到桌面；
+  2. 虚拟机内开启“远程桌面”（Windows 设置 → 系统 → 远程桌面），账号有远程登录权限；
+  3. 虚拟机已获取到 IPv4（内部交换机 + NAT 或外部交换机都可以），多网卡时按虚拟交换机选择；
+  4. 只支持 RDP（3389），固定端口，不能用来中转其他服务。
+- 权限：网页登录会话可用；API Key 需要 `write` 及以上（远程桌面会把键鼠输入送进虚拟机）。
+- 通过反代 / 内网穿透暴露网页控制台时，WebSocket 需要一并转发（`Upgrade` 头），否则远程桌面连不上；
+  此时建议启用 HTTPS，否则密码与桌面画面都是明文传输。
+
 ### API Key 与自动化
 
 - 支持创建多个 API Key，每个 Key 有独立权限。
@@ -203,6 +223,9 @@ POST   /api/v1/vms/{name}/clone         克隆虚拟机
 PATCH  /api/v1/vms/{name}              编辑虚拟机
 DELETE /api/v1/vms/{name}?deleteFiles=true
 POST   /api/v1/vms/{name}/power        电源操作
+GET    /api/v1/vms/{name}/console/check 远程桌面预检（返回虚拟机 RDP 地址）
+GET    /api/v1/vms/{name}/console?network=<交换机>
+                                       浏览器远程桌面 WebSocket 中转（需 write 权限）
 GET    /api/v1/tasks                   任务列表
 GET    /api/v1/tasks/{id}              任务详情（状态 / 进度 / 日志）
 GET    /api/v1/tasks/stats             任务统计
@@ -298,6 +321,7 @@ docs/roadmap.md               端口映射、网页访问、内网穿透设计
 ## 已知限制
 
 - 当前版本固定管理本机，不提供远程主机切换和远程 VMConnect；网页端也不能启动 VMConnect，需要到桌面端连接控制台。
+- 浏览器远程桌面只中转 RDP（3389），并且要求虚拟机已运行、已获取 IPv4、虚拟机内已开启远程桌面。
 - 克隆使用 `Export-VM` + `Import-VM`，需要足够的临时磁盘空间，耗时会随虚拟硬盘大小增加。
 - 取消运行中的任务会终止 PowerShell 进程，可能留下部分导出/导入文件。
 - 端口映射使用 Windows NAT + portproxy（仅 TCP），可绑定虚拟机并自动跟随 IP；内置 frp 穿透需要可访问的 frps 服务器或自建 `hv-tunnelserver`。
