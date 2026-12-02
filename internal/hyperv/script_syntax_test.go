@@ -29,6 +29,9 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		"nat-del":        buildScript(natScriptHelpers+removeNATMappingScript, true),
 		"portproxy-list": buildScript(portProxyFunctions+listPortProxyScript, true),
 		"portproxy-set":  buildScript(portProxyFunctions+applyPortProxyScript, true),
+		"switch-list":    buildScript(listSwitchesScript, true),
+		"checkpoint-list": buildScript(listCheckpointsScript, true),
+		"checkpoint-act":  buildScript(checkpointActionScript, true),
 	}
 	for name, script := range scripts {
 		name, script := name, script

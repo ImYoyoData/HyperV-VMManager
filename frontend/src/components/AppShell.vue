@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref, type Component } from "vue";
+import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { NIcon, useMessage, useNotification, type MenuOption } from "naive-ui";
 import { Events } from "@wailsio/runtime";
@@ -13,16 +13,18 @@ import {
   GlobeOutline,
   GridOutline,
   ListOutline,
+  MenuOutline,
   SettingsOutline,
   ShieldCheckmarkOutline,
   SwapHorizontalOutline,
+  TvOutline,
 } from "@vicons/ionicons5";
 import { TaskFinished } from "../../bindings/events";
 import { HyperVService, errorMessage, isBrowserMode, isWebMode, webLogout, webMe } from "../api";
 import type { Task } from "../api";
 import { useAppStore } from "../stores/app";
 import { useVMStore } from "../stores/vms";
-import { useTaskStore } from "../stores/tasks";
+import { onWebTaskFinished, useTaskStore } from "../stores/tasks";
 import { useSetupStore } from "../stores/setup";
 import TitleBar from "./TitleBar.vue";
 import { useThemeStore, type ThemeMode } from "../stores/theme";
@@ -42,6 +44,9 @@ const taskStore = useTaskStore();
 const setup = useSetupStore();
 const themeStore = useThemeStore();
 const initializing = ref(true);
+/** 窄屏时侧栏收起为抽屉，由按钮打开。 */
+const navOpen = ref(false);
+const contentEl = ref<HTMLElement | null>(null);
 
 function renderIcon(icon: Component) {
   return () => h(NIcon, null, { default: () => h(icon) });
@@ -80,6 +85,16 @@ const menuOptions = computed<MenuOption[]>(() => [
         key: "/clone",
         icon: renderIcon(CopyOutline),
       },
+      // 浏览器远程桌面依赖网页服务端的中转端点；桌面端用 VMConnect。
+      ...(isBrowserMode
+        ? [
+            {
+              label: "远程桌面",
+              key: "/vms/console",
+              icon: renderIcon(TvOutline),
+            },
+          ]
+        : []),
       {
         label: () =>
           h("div", { class: "menu-label" }, [
@@ -147,10 +162,19 @@ const menuOptions = computed<MenuOption[]>(() => [
 const activeKey = computed(() => route.path);
 
 function onMenuSelect(key: string) {
+  navOpen.value = false;
   if (key !== route.path) {
     void router.push(key);
   }
 }
+
+// 切换页面时把滚动位置复位，否则从长列表跳设置页会落在中间。
+watch(
+  () => route.path,
+  () => {
+    contentEl.value?.scrollTo({ top: 0, behavior: "auto" });
+  }
+);
 
 function notifyTaskFinished(task: Task) {
   const title = `${taskKindLabel(task.kind)} · ${taskStatusLabel(task.status)}`;
@@ -198,6 +222,9 @@ onMounted(async () => {
         notifyTaskFinished(event.data);
       }
     });
+  } else {
+    // 浏览器没有 Wails 事件通道，由任务轮询在状态变为终态时回调。
+    offTaskFinished = onWebTaskFinished((task) => notifyTaskFinished(task));
   }
   window.addEventListener("hvvm:unauthorized", onUnauthorized);
 
@@ -237,7 +264,17 @@ async function restartElevated() {
   <div class="app-root">
     <TitleBar v-if="!isBrowserMode" />
     <div class="shell">
-    <aside class="sidebar">
+    <button
+      v-if="!navOpen"
+      type="button"
+      class="nav-toggle"
+      aria-label="打开导航菜单"
+      @click="navOpen = true"
+    >
+      <n-icon :component="MenuOutline" />
+    </button>
+    <div v-if="navOpen" class="nav-scrim" @click="navOpen = false"></div>
+    <aside class="sidebar" :class="{ open: navOpen }">
       <div v-if="isBrowserMode" class="sidebar-brand">
         <img src="/logo.svg" class="brand-mark" alt="" />
         <div class="brand-text">
@@ -257,14 +294,18 @@ async function restartElevated() {
       </div>
 
       <div class="sidebar-footer">
-        <div class="sidebar-host">
+        <button
+          type="button"
+          class="sidebar-host"
+          aria-label="查看主机与工具"
+          @click="router.push('/host')"
+        >
           <span class="role-dot" :class="{ admin: app.isAdmin }"></span>
           <div class="sidebar-host-text">
             <div class="sidebar-host-name">{{ app.hostName }}</div>
             <div class="sidebar-host-address">本地 Hyper-V</div>
           </div>
-          <n-tag size="tiny" :bordered="false">{{ app.isAdmin ? "管理员" : "受限" }}</n-tag>
-        </div>
+        </button>
         <div class="sidebar-version">
           <span>v{{ app.appVersion || "0.1.0" }}</span>
           <span>{{ app.isAdmin ? "管理员" : "普通用户" }}</span>
@@ -290,7 +331,7 @@ async function restartElevated() {
         <n-progress :percentage="100" :show-indicator="false" status="info" processing />
       </div>
 
-      <div class="content">
+      <div ref="contentEl" class="content">
         <div class="page">
           <n-alert
             v-if="app.error"
@@ -301,7 +342,11 @@ async function restartElevated() {
           >
             {{ app.error }}
           </n-alert>
-          <router-view />
+          <router-view v-slot="{ Component }">
+            <transition name="page" mode="out-in">
+              <component :is="Component" :key="route.fullPath" />
+            </transition>
+          </router-view>
         </div>
       </div>
     </main>
@@ -337,6 +382,33 @@ async function restartElevated() {
 /* 桌面端标题栏已经展示应用名称，侧栏不再重复品牌块；网页端没有标题栏，保留品牌。 */
 .sidebar-nav.no-brand {
   padding-top: 12px;
+}
+
+/* 侧栏底部的主机卡片现在是可点按钮，去掉按钮默认外观。 */
+.sidebar-host {
+  width: 100%;
+  font: inherit;
+  text-align: left;
+}
+
+/* 窄屏：侧栏变成可收起的抽屉，内容区占满宽度。 */
+.nav-toggle {
+  display: none;
+}
+
+.nav-scrim {
+  display: none;
+}
+
+/* 路由切换淡入：与 .page 动画叠加会更自然，但避免双重位移，这里只做透明度。 */
+.page-enter-active,
+.page-leave-active {
+  transition: opacity var(--dur-fast) var(--ease-in-out);
+}
+
+.page-enter-from,
+.page-leave-to {
+  opacity: 0;
 }
 
 .boot-screen {
@@ -386,5 +458,54 @@ async function restartElevated() {
 
 .app-loading-bar :deep(.n-progress .n-progress-graph-line-fill) {
   border-radius: 0;
+}
+
+@media (max-width: 900px) {
+  .nav-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    z-index: 95;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text-2);
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-in-out);
+  }
+  .nav-toggle:hover {
+    background: var(--panel-hover);
+  }
+  .nav-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 98;
+    background: rgba(8, 10, 14, 0.5);
+    backdrop-filter: blur(2px);
+  }
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 99;
+    width: 272px;
+    flex-basis: 272px;
+    transform: translateX(-100%);
+    transition: transform var(--dur-base) var(--ease-out);
+    box-shadow: var(--shadow-panel);
+  }
+  .sidebar.open {
+    transform: none;
+  }
+  .content {
+    padding: 12px 14px 32px;
+  }
 }
 </style>

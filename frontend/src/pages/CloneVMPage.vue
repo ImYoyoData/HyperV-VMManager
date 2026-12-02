@@ -7,7 +7,7 @@ import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import ServerPathPicker from "../components/ServerPathPicker.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { CloneRequest, HostCapacity, VM, VirtualSwitch } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
@@ -169,7 +169,7 @@ async function loadCapacity() {
 }
 
 async function browseExportDirectory() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("exportDirectory");
     return;
   }
@@ -243,7 +243,7 @@ watch(
 );
 
 async function browseDirectory() {
-  if (isWebMode) {
+  if (isBrowserMode) {
     openServerPicker("targetDirectory");
     return;
   }

@@ -18,6 +18,7 @@ import type {
   TunnelStatus,
 } from "../api";
 import { useAppStore } from "../stores/app";
+import { copyText as clipboardCopy } from "../utils/clipboard";
 
 interface ProfileFormState {
   id: string;
@@ -151,10 +152,9 @@ function openDownload(name: string) {
 }
 
 async function copyDeployText(value: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(value);
+  if (await clipboardCopy(value)) {
     message.success(`${label}已复制`);
-  } catch {
+  } else {
     message.warning("无法访问剪贴板，请手动选择复制");
   }
 }
@@ -724,7 +724,10 @@ async function refreshStatuses() {
 onMounted(() => {
   void loadProfileStatuses();
   void loadPortForwards();
-  tunnelTimer = setInterval(() => void loadProfileStatuses(), 5000);
+  tunnelTimer = setInterval(() => {
+    if (document.hidden) return;
+    void loadProfileStatuses();
+  }, 5000);
 });
 
 onUnmounted(() => {

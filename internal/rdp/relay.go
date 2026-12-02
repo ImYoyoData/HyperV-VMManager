@@ -1,0 +1,105 @@
+package rdp
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// 首帧 RDCleanPath 请求的上限，正常只有几百字节。
+const maxRequestSize = 1 << 20
+
+// Relay 在已建立的 WebSocket 与 RDP 目标之间完成 RDCleanPath 握手并双向转发。
+//
+// 流程：
+//  1. 浏览器发来首帧二进制消息，内容为 RDCleanPath 请求（含 X.224 连接请求）；
+//  2. 本函数按 target 连接 RDP 服务器，完成 TCP + X.224 + TLS；
+//  3. 回传 RDCleanPath 响应（X.224 响应 + 服务器证书链）；
+//  4. 之后 WebSocket 与 TLS 连接之间原样转发字节流。
+//
+// 注意：destination 由浏览器提供，仅用于日志与 PCB；真正连接的目标是 target，
+// 由调用方根据虚拟机解析得到，避免该接口被当成任意端口扫描器。
+func Relay(ws *websocket.Conn, target Target) error {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+
+	ws.SetReadLimit(maxRequestSize)
+	msgType, request, err := ws.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if msgType != websocket.MessageBinary {
+		_ = ws.Close(websocket.StatusUnsupportedData, "需要二进制 RDCleanPath 请求")
+		return errors.New("RDCleanPath 请求必须是二进制消息")
+	}
+	req, err := DecodeRequest(request)
+	if err != nil {
+		_ = ws.Write(ctx, websocket.MessageBinary, EncodeError(ErrorNegotiation, 400))
+		_ = ws.Close(websocket.StatusProtocolError, err.Error())
+		return err
+	}
+
+	x224Response, certChain, upstream, err := Handshake(ctx, target, req.X224)
+	if err != nil {
+		code := uint16(ErrorGeneral)
+		if errors.Is(err, context.DeadlineExceeded) || isDialError(err) {
+			// 连接超时、被拒绝、目标不可达都归为 TARGET_UNREACHABLE，
+			// 以便浏览器端显示可读的错误。
+			code = ErrorTargetUnreachable
+		}
+		_ = ws.Write(ctx, websocket.MessageBinary, EncodeError(code, 502))
+		_ = ws.Close(websocket.StatusInternalError, err.Error())
+		return err
+	}
+	defer upstream.Close()
+
+	response, err := EncodeResponse(target.Addr(), x224Response, certChain)
+	if err != nil {
+		_ = ws.Close(websocket.StatusInternalError, err.Error())
+		return err
+	}
+	if err := ws.Write(ctx, websocket.MessageBinary, response); err != nil {
+		return err
+	}
+
+	// 中转阶段不设总超时：桌面会话可能持续很久。连接是否还活着由
+	// WebSocket 心跳和 TCP 本身判断，任一侧断开都会让 io.Copy 返回。
+	relayCtx, relayCancel := context.WithCancel(context.Background())
+	defer relayCancel()
+
+	client := websocket.NetConn(relayCtx, ws, websocket.MessageBinary)
+	defer client.Close()
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, copyErr := io.Copy(upstream, client)
+		errCh <- copyErr
+	}()
+	go func() {
+		_, copyErr := io.Copy(client, upstream)
+		errCh <- copyErr
+	}()
+
+	firstErr := <-errCh
+	// 任意一侧结束时终止另一侧，避免 goroutine 泄漏。
+	relayCancel()
+	_ = upstream.Close()
+	_ = client.Close()
+	select {
+	case <-errCh:
+	case <-time.After(3 * time.Second):
+	}
+	if firstErr == nil || errors.Is(firstErr, io.EOF) || errors.Is(firstErr, net.ErrClosed) {
+		return nil
+	}
+	return firstErr
+}
+
+func isDialError(err error) bool {
+	var netErr *net.OpError
+	return errors.As(err, &netErr)
+}

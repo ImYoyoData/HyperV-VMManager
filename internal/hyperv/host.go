@@ -96,11 +96,20 @@ Write-HvResult ([ordered]@{ enabled = [bool]$opts.enabled })
 	return c.run(ctx, body, map[string]any{"enabled": enabled}, nil)
 }
 
-// ListSwitches 返回所有虚拟交换机。
-func (c *Client) ListSwitches(ctx context.Context) ([]VirtualSwitch, error) {
-	body := `
+// listSwitchesScript 列出交换机，并统计每台交换机上连接了哪些虚拟机。
+const listSwitchesScript = `
+$usage = @{}
+foreach ($adapter in @(Get-VMNetworkAdapter -All -ErrorAction SilentlyContinue)) {
+  $switchName = "$($adapter.SwitchName)"
+  if (-not $switchName) { continue }
+  if (-not $usage.ContainsKey($switchName)) { $usage[$switchName] = New-Object System.Collections.ArrayList }
+  $vmName = "$($adapter.VMName)"
+  if ($vmName -and -not $usage[$switchName].Contains($vmName)) { [void]$usage[$switchName].Add($vmName) }
+}
 $items = New-Object System.Collections.ArrayList
 foreach ($s in @(Get-VMSwitch | Sort-Object Name)) {
+  $names = @()
+  if ($usage.ContainsKey("$($s.Name)")) { $names = @($usage["$($s.Name)"]) }
   [void]$items.Add([ordered]@{
     name = "$($s.Name)"
     id = "$($s.Id)"
@@ -108,10 +117,16 @@ foreach ($s in @(Get-VMSwitch | Sort-Object Name)) {
     netAdapterInterfaceDescription = "$($s.NetAdapterInterfaceDescription)"
     allowManagementOS = [bool]$s.AllowManagementOS
     status = "$($s.Status)"
+    connectedVMCount = [int]$names.Count
+    connectedVMNames = @($names | Select-Object -First 8)
   })
 }
 Write-HvResult @($items)
 `
+
+// ListSwitches 返回所有虚拟交换机。
+func (c *Client) ListSwitches(ctx context.Context) ([]VirtualSwitch, error) {
+	body := listSwitchesScript
 	var switches []VirtualSwitch
 	if err := c.run(ctx, body, nil, &switches); err != nil {
 		return nil, err

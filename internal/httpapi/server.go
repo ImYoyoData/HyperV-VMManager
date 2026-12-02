@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,9 +19,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/captcha"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/portforward"
+	"hypervvmmanager/internal/rdp"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/tunnel"
@@ -67,6 +71,8 @@ type Backend interface {
 	RemoveNATNetwork(name string) error
 	AddNATStaticMapping(req hyperv.NATStaticMappingRequest) error
 	RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error
+	// ResolveVMRDPAddress 返回虚拟机可连接的 RDP 地址，供浏览器内的远程桌面中转使用。
+	ResolveVMRDPAddress(vmName, networkName string) (string, error)
 
 	GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
 	GetEnhancedSessionStatus() (*hyperv.EnhancedSessionStatus, error)
@@ -100,6 +106,8 @@ type Backend interface {
 	SubmitEdit(name string, req hyperv.EditRequest) (*tasks.Task, error)
 	SubmitDelete(name string, deleteFiles bool) (*tasks.Task, error)
 	SubmitPower(name string, action string) (*tasks.Task, error)
+	SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Task, error)
+	ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error)
 
 	ListTasks(limit int) ([]tasks.Task, error)
 	GetTask(id string) (*tasks.Task, error)
@@ -255,6 +263,11 @@ func (s *Server) Status() Status {
 func (s *Server) UpdateAuth(cfg Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 密码变了就作废所有已登录会话：否则改密码无法把旧会话踢下线，
+	// 而改密码是用户唯一能用的“强制下线”手段。
+	if cfg.Username != s.cfg.Username || cfg.Password != s.cfg.Password {
+		s.sessions = map[string]session{}
+	}
 	s.cfg.Username = cfg.Username
 	s.cfg.Password = cfg.Password
 	s.cfg.APIKeys = cfg.APIKeys
@@ -274,6 +287,14 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 
+		// Cookie 走 SameSite=Lax，跨站 fetch 带不上；但顶层导航与部分
+		// WebSocket 握手仍可能跨站发起。所有写操作再按 Origin 校验一次，
+		// 避免已登录用户被第三方页面驱使关机、删机或改配置。
+		if err := verifySameOrigin(r); err != nil {
+			writeError(w, http.StatusForbidden, err)
+			return
+		}
+
 		info := s.authenticate(r)
 		if info == nil {
 			writeError(w, http.StatusUnauthorized, errors.New("未登录或 Token 无效"))
@@ -287,6 +308,48 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), authContextKey{}, info)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// verifySameOrigin 拒绝来自其他站点的写请求。
+// 只对会改变状态的方泙生效；GET/HEAD 仍允许（且都要求登录）。
+// Sec-Fetch-Site 由浏览器设置、脚本无法伪造，优先使用它；
+// 没有该头时退回 Origin / Referer 与本机 Host 比对。
+func verifySameOrigin(r *http.Request) error {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "same-origin", "none":
+		return nil
+	case "same-site", "cross-site":
+		return errors.New("拒绝跨站请求")
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// 非浏览器客户端（curl、脚本）没有 Origin；它们不携带会话 Cookie
+		// 以外的 CSRF 风险，放行交给鉴权处理。
+		return nil
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return errors.New("Origin 头格式不正确")
+	}
+	// 反向代理通常会把 Host 改写成内部地址，并把对外域名放进
+	// X-Forwarded-Host；两者任一与 Origin 一致都视为同源。
+	if strings.EqualFold(parsed.Host, r.Host) {
+		return nil
+	}
+	forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if forwarded != "" {
+		if forwarded == parsed.Host {
+			return nil
+		}
+		// X-Forwarded-Host 可能是逗号分隔的代理链，取第一个。
+		if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); strings.EqualFold(first, parsed.Host) {
+			return nil
+		}
+	}
+	return fmt.Errorf("拒绝来自 %s 的跨站请求", parsed.Host)
 }
 
 func (s *Server) authenticate(r *http.Request) *authInfo {
@@ -372,6 +435,16 @@ func (s *Server) authorizeRequest(info *authInfo, r *http.Request) error {
 	if isAdminPath(r.URL.Path, r.Method) {
 		needed = settings.PermissionAdmin
 	}
+	// 远程桌面会把键盘鼠标输入送进虚拟机，只读 Key 不允许打开。
+	// 远程桌面会把键盘鼠标输入送进虚拟机，只读 Key 不允许打开；
+	// 预检接口同样返回虚拟机地址，一并按写权限处理。
+	if isConsolePath(r.URL.Path) {
+		needed = settings.PermissionWrite
+	}
+	// 目录浏览会暴露宿主机任意目录与文件名，只读 Key 不应持有这种能力。
+	if r.URL.Path == "/api/v1/fs/list" {
+		needed = settings.PermissionAdmin
+	}
 	if permissionRank(key.Permission) < permissionRank(needed) {
 		return errors.New("当前 API Key 没有执行该操作的权限")
 	}
@@ -386,6 +459,12 @@ func isAdminPath(path string, method string) bool {
 		return true
 	}
 	return false
+}
+
+// isConsolePath 判断是否是虚拟机远程桌面端点（含连接前预检）。
+func isConsolePath(path string) bool {
+	return strings.HasPrefix(path, "/api/v1/vms/") &&
+		(strings.HasSuffix(path, "/console") || strings.HasSuffix(path, "/console/check"))
 }
 
 func (s *Server) routes() http.Handler {
@@ -477,11 +556,33 @@ func (s *Server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, vm)
 	})
 	mux.HandleFunc("GET /api/v1/vms/{name}/suggest-clone-path", s.handleSuggestClonePath)
+	// 浏览器内的远程桌面：WebSocket 承载 RDCleanPath 握手 + TLS 之后的 RDP 字节流。
+	mux.HandleFunc("GET /api/v1/vms/{name}/console", s.handleVMConsole)
+	// 连接前的预检：WebSocket 一旦开始握手就无法再返回结构化错误，
+	// 前端先调用这个接口拿到可读原因（关机、没有 IP 等）。
+	mux.HandleFunc("GET /api/v1/vms/{name}/console/check", func(w http.ResponseWriter, r *http.Request) {
+		address, err := s.backend.ResolveVMRDPAddress(r.PathValue("name"), r.URL.Query().Get("network"))
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"address": address, "port": 3389})
+	})
 	mux.HandleFunc("POST /api/v1/vms", s.handleCreateVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/clone", s.handleCloneVM)
 	mux.HandleFunc("PATCH /api/v1/vms/{name}", s.handleEditVM)
 	mux.HandleFunc("DELETE /api/v1/vms/{name}", s.handleDeleteVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/power", s.handlePower)
+	// 快照：列表是只读，创建/恢复/删除进任务队列。
+	mux.HandleFunc("GET /api/v1/vms/{name}/checkpoints", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.backend.ListCheckpoints(r.PathValue("name"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{name}/checkpoints", s.handleCheckpoint)
 
 	// ---------- 网络 ----------
 	mux.HandleFunc("GET /api/v1/switches", s.handleListSwitches)
@@ -753,10 +854,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func loginClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
+	if err != nil {
+		host = r.RemoteAddr
 	}
-	return r.RemoteAddr
+	// 反向代理 / 内网穿透（frp 默认从 127.0.0.1 连入）会让所有外部用户
+	// 共用同一个限流桶。只有当直连方是本机回环地址时才采信代理写入的
+	// 客户端地址，避免公网客户端伪造 X-Forwarded-For 绕过暴力破解限流。
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
+				return first
+			}
+		}
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+			return real
+		}
+	}
+	return host
 }
 
 func (s *Server) loginAllowed(r *http.Request) (time.Duration, bool) {
@@ -915,10 +1029,22 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 // ---------- 主机 ----------
 
 // handleListDirectory 列出本机目录，供网页端选择虚拟机目录、镜像和 ISO。
-// 只读，不创建或删除任何文件。
+// 只读，不创建或删除任何文件。不传 path 时返回盘符列表，方便选择其他磁盘。
 func (s *Server) handleListDirectory(w http.ResponseWriter, r *http.Request) {
+	type entry struct {
+		Name  string `json:"name"`
+		Path  string `json:"path"`
+		IsDir bool   `json:"isDir"`
+		Size  int64  `json:"size,omitempty"`
+	}
+
 	path := strings.TrimSpace(r.URL.Query().Get("path"))
 	if path == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":    "",
+			"parent":  "",
+			"entries": listDriveEntries(),
+		})
 		return
 	}
 	path = filepath.Clean(path)
@@ -936,12 +1062,6 @@ func (s *Server) handleListDirectory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	type entry struct {
-		Name  string `json:"name"`
-		Path  string `json:"path"`
-		IsDir bool   `json:"isDir"`
-		Size  int64  `json:"size,omitempty"`
-	}
 	items := make([]entry, 0, len(entries))
 	for _, item := range entries {
 		child := filepath.Join(path, item.Name())
@@ -952,7 +1072,8 @@ func (s *Server) handleListDirectory(w http.ResponseWriter, r *http.Request) {
 		items = append(items, entry{Name: item.Name(), Path: child, IsDir: item.IsDir(), Size: size})
 	}
 	parent := filepath.Dir(path)
-	if parent == path {
+	// 盘符根目录的上一级不再有实际路径，清空让前端禁用“上一级”。
+	if parent == path || parent == "." {
 		parent = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -960,6 +1081,26 @@ func (s *Server) handleListDirectory(w http.ResponseWriter, r *http.Request) {
 		"parent":  parent,
 		"entries": items,
 	})
+}
+
+// listDriveEntries 返回本机可用盘符，作为网页端目录浏览的起点。
+func listDriveEntries() []map[string]any {
+	var items []map[string]any
+	for code := 'A'; code <= 'Z'; code++ {
+		root := string(code) + `:\`
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		items = append(items, map[string]any{
+			"name":  root,
+			"path":  root,
+			"isDir": true,
+		})
+	}
+	if items == nil {
+		items = []map[string]any{}
+	}
+	return items
 }
 
 func (s *Server) handleSkill(w http.ResponseWriter, r *http.Request) {
@@ -1000,6 +1141,7 @@ Content-Type: application/json
 - GET /api/v1/vms?summary=1              轻量列表（轮询/自动刷新用）
 - GET /api/v1/vms/{name}
 - GET /api/v1/vms/{name}/suggest-clone-path
+- GET /api/v1/vms/{name}/console/check 浏览器远程桌面预检，返回虚拟机 RDP 地址
 - GET /api/v1/switches
 - GET /api/v1/nat
 - GET /api/v1/portforwards
@@ -1158,6 +1300,67 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 	writeAccepted(w, task)
 }
 
+// handleCheckpoint 提交快照任务：创建、恢复或删除。
+func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action      string `json:"action"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	task, err := s.backend.SubmitCheckpoint(hyperv.CheckpointRequest{
+		VMName:      r.PathValue("name"),
+		Action:      body.Action,
+		Name:        body.Name,
+		Description: body.Description,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeAccepted(w, task)
+}
+
+// handleVMConsole 把浏览器的 WebSocket 变成虚拟机 RDP 的字节流通道。
+//
+// 连接前先解析虚拟机当前 IPv4，固定连接 3389 端口，避免该接口被当作
+// 任意端口的中转器。真正的协议握手在 internal/rdp 中完成。
+func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	networkName := r.URL.Query().Get("network")
+	address, err := s.backend.ResolveVMRDPAddress(name, networkName)
+	if err != nil {
+		applog.Info("远程桌面无法解析 %s 的地址: %v", name, err)
+		// WebSocket 握手之前可以直接返回普通 HTTP 错误，前端能读到状态码。
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	target, err := rdp.ParseDestination(address)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		// 网页控制台与 API 同源；反向代理可能改写 Host，交由 withAuth 的
+		// 会话 Cookie 做鉴权，这里不再按 Origin 二次限制。
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
+	})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+
+	applog.Info("浏览器远程桌面已连接：%s → %s", name, target.Addr())
+	if err := rdp.Relay(conn, target); err != nil {
+		applog.Warn("浏览器远程桌面结束（%s）: %v", name, err)
+	}
+}
+
 // ---------- 网络 ----------
 
 func (s *Server) handleListSwitches(w http.ResponseWriter, r *http.Request) {
@@ -1256,7 +1459,11 @@ func (s *Server) handleListAPIKeysWeb(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
+// apiKeyWebBody 是网页端新增/编辑 API Key 的请求体。
+// 前端编辑时会带上 id（与桌面端结构一致），这里一并接受并忽略，
+// 否则 DisallowUnknownFields 会直接返回 400。
 type apiKeyWebBody struct {
+	ID         string `json:"id,omitempty"`
 	Name       string `json:"name"`
 	Permission string `json:"permission"`
 }
@@ -1440,11 +1647,154 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
-	message := strings.TrimSpace(err.Error())
+	message := humanizeError(err)
 	if message == "" {
 		message = "未知错误"
 	}
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// extractQuotedOrWord 从 PowerShell 错误里取出被引用的命令名。
+// 兼容中文引号“”和英文引号""、''。
+func extractQuotedOrWord(text, after string) string {
+	idx := strings.Index(text, after)
+	if idx < 0 {
+		idx = 0
+	}
+	segment := []rune(text[idx:])
+
+	// 依次尝试全角引号与半角引号；取最先出现且内容像命令名的那个。
+	bestStart := -1
+	bestName := ""
+	for _, pair := range [][2]rune{
+		{'“', '”'},
+		{'"', '"'},
+	} {
+		open := -1
+		for i, r := range segment {
+			if r == pair[0] {
+				open = i
+				break
+			}
+		}
+		if open < 0 || open+1 >= len(segment) {
+			continue
+		}
+		close := -1
+		for i := open + 1; i < len(segment); i++ {
+			if segment[i] == pair[1] {
+				close = i
+				break
+			}
+		}
+		if close <= open+1 {
+			continue
+		}
+		name := strings.TrimSpace(string(segment[open+1 : close]))
+		if name == "" || len(name) > 60 || !looksLikeCmdlet(name) {
+			continue
+		}
+		if bestStart < 0 || open < bestStart {
+			bestStart = open
+			bestName = name
+		}
+	}
+	return bestName
+}
+
+// looksLikeCmdlet 判断字符串是否像 PowerShell 命令名，
+// 避免把中文说明文字误当成命令。
+func looksLikeCmdlet(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
+// 这里只负责对外文案。
+// humanizeError 把底层实现细节（os / PowerShell / JSON 解析）翻译成
+// 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
+// 这里只负责对外文案。
+func humanizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	if raw == "" {
+		return ""
+	}
+
+	// 文件系统错误：权限和路径是最常见的两类。
+	switch {
+	case errors.Is(err, os.ErrPermission) ||
+		strings.Contains(raw, "Access is denied") ||
+		strings.Contains(raw, "拒绝访问"):
+		return "没有访问权限。请确认文件或目录可读写，或用管理员身份运行后再试。"
+	case errors.Is(err, os.ErrNotExist) ||
+		strings.Contains(raw, "系统找不到指定的"):
+		return "文件或目录不存在，请检查路径是否正确。"
+	}
+
+	// PowerShell 执行失败：区分"命令不存在/模块缺失"和一般执行失败，
+	// 这两种情况下用户的处理方式完全不同。
+	switch {
+	case strings.Contains(raw, "无法将") && strings.Contains(raw, "项识别为"):
+		// 例如：无法将“Get-VMNetworkAdapter”项识别为 cmdlet、函数、脚本文件...
+		cmd := extractQuotedOrWord(raw, "无法将")
+		if cmd != "" {
+			return fmt.Sprintf(
+				"当前系统缺少 Hyper-V 命令「%s」，通常是 Hyper-V 组件未安装（家庭版不支持），或服务端不是管理员权限。请先在“环境检查”页按提示完成安装并重启。",
+				cmd,
+			)
+		}
+		return "当前系统缺少必要的 Hyper-V 命令。通常是 Hyper-V 组件未安装，或服务端不是管理员权限。请在“环境检查”页按提示处理。"
+	case strings.Contains(raw, "Hyper-V 组件") || strings.Contains(raw, "Microsoft-Hyper-V"):
+		return "Hyper-V 组件未安装或未启用。请在“环境检查”页按提示启用，然后重启电脑。"
+	}
+
+	// PowerShell 执行失败的原始退出码对用户没有意义。
+	if strings.Contains(raw, "PowerShell 执行失败") || strings.Contains(raw, "exit status") {
+		return "Hyper-V 命令执行失败。请确认 Hyper-V 服务正常运行、当前进程拥有管理员权限，然后重试。"
+	}
+	if strings.Contains(raw, "无法解析 PowerShell 输出") || strings.Contains(raw, "无法解析") && strings.Contains(raw, "base64") {
+		return "Hyper-V 返回了无法识别的数据。请重启 Hyper-V 管理服务（vmms）后重试。"
+	}
+
+	// 请求体解析错误暴露的是 Go 的结构体细节。
+	if strings.Contains(raw, "json: unknown field") {
+		field := raw[strings.Index(raw, "unknown field")+len("unknown field"):]
+		field = strings.Trim(field, " \t\"")
+		if field != "" {
+			return fmt.Sprintf("请求包含无法识别的字段「%s」。请刷新页面后重试；如果仍失败，说明前端与后端版本不一致。", field)
+		}
+		return "请求包含无法识别的字段，请刷新页面后重试。"
+	}
+	if strings.Contains(raw, "invalid character") || strings.Contains(raw, "unexpected EOF") ||
+		strings.Contains(raw, "cannot unmarshal") {
+		return "请求格式不正确，请刷新页面后重试。"
+	}
+	if strings.Contains(raw, "http: request body too large") {
+		return "提交的内容过大，请减少参数后再试。"
+	}
+
+	// 网络类错误。
+	if strings.Contains(raw, "i/o timeout") || strings.Contains(raw, "context deadline exceeded") {
+		return "操作超时。宿主机可能负载较高，请稍后重试。"
+	}
+	if strings.Contains(raw, "connection refused") || strings.Contains(raw, "no route to host") {
+		return "无法连接到目标，请确认目标服务正在运行。"
+	}
+
+	return raw
 }
 
 func writeAccepted(w http.ResponseWriter, task *tasks.Task) {

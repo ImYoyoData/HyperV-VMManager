@@ -90,6 +90,16 @@ export interface DirectoryListing {
   entries: DirectoryEntry[];
 }
 
+/** 虚拟机快照（检查点）。 */
+export interface Checkpoint {
+  name: string;
+  id: string;
+  description?: string;
+  parentName?: string;
+  createdAt?: string;
+  isCurrent: boolean;
+}
+
 export interface CaptchaChallenge {
   id: string;
   background: string;
@@ -148,11 +158,30 @@ async function webFetch<T>(
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(`/api/v1${path}`, {
-    credentials: "same-origin",
-    ...init,
-    headers,
-  });
+
+  // 请求超时：宿主机执行 PowerShell 可能较慢，但超过 30 秒仍然没有响应时
+  // 应该明确告诉用户，而不是让按钮一直转圈。
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1${path}`, {
+      credentials: "same-origin",
+      signal: controller.signal,
+      ...init,
+      headers,
+    });
+  } catch (err) {
+    // fetch 本身失败（服务未启动、网络断开）时浏览器只抛英文 TypeError，
+    // 这里替换成可执行的中文提示。
+    if ((err as Error)?.name === "AbortError") {
+      throw new Error("请求超时：管理服务 30 秒内没有响应，请稍后重试或查看服务端日志。");
+    }
+    throw new Error("无法连接到管理服务，请确认服务仍在运行后重试。");
+  } finally {
+    clearTimeout(timeout);
+  }
+
   const text = await response.text();
   let data: unknown = null;
   if (text) {
@@ -166,13 +195,25 @@ async function webFetch<T>(
     if (response.status === 401 && !options.silent) {
       window.dispatchEvent(new CustomEvent("hvvm:unauthorized"));
     }
-    let message = `请求失败（${response.status}）`;
+    let message = defaultStatusMessage(response.status);
     if (data && typeof data === "object" && "error" in data) {
-      message = String((data as Record<string, unknown>).error);
+      const error = String((data as Record<string, unknown>).error).trim();
+      if (error) message = error;
     }
     throw new Error(message);
   }
   return data as T;
+}
+
+/** 服务端没给出具体原因时的兜底文案，说清楚发生了什么以及该做什么。 */
+function defaultStatusMessage(status: number): string {
+  if (status === 401) return "登录状态已失效，请重新登录。";
+  if (status === 403) return "当前账号没有执行该操作的权限。";
+  if (status === 404) return "请求的对象不存在，可能已被删除，请刷新页面后重试。";
+  if (status === 409) return "该操作与当前状态冲突，可能已有正在进行的任务。";
+  if (status === 429) return "操作过于频繁，请稍后再试。";
+  if (status >= 500) return "管理服务处理请求时出错，请稍后重试；若持续出现请查看服务端日志。";
+  return `请求失败（HTTP ${status}）。`;
 }
 
 function postJSON<T>(path: string, body?: unknown): Promise<T> {
@@ -259,6 +300,21 @@ const webService = {
   ListVMs: () => listItems<VM>("/vms"),
   ListVMSummaries: () => listItems<VM>("/vms?summary=1"),
   GetVM: (name: string) => webFetch<VM>(`/vms/${segment(name)}`),
+  CheckVMConsole: (name: string, network?: string) =>
+    webFetch<{ address: string; port: number }>(
+      `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
+    ),
+  ListCheckpoints: async (name: string) => {
+    const result = await webFetch<{ items: Checkpoint[] | null }>(
+      `/vms/${segment(name)}/checkpoints`
+    );
+    return result.items ?? [];
+  },
+  SubmitCheckpoint: (name: string, body: { action: string; name?: string; description?: string }) =>
+    webFetch<Task>(`/vms/${segment(name)}/checkpoints`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   ListSwitches: () => listItems<VirtualSwitch>("/switches"),
   ListHostNetworkAdapters: () => listItems<HostNetworkAdapter>("/host-network-adapters"),
   CreateSwitch: (req: CreateSwitchRequest) => postJSON("/switches", req),
@@ -392,6 +448,12 @@ export const HyperVService = (
   isWebMode ? webService : WailsHyperVService
 ) as unknown as typeof WailsHyperVService & {
   ListDirectory(path: string): Promise<DirectoryListing>;
+  CheckVMConsole(name: string, network?: string): Promise<{ address: string; port: number }>;
+  ListCheckpoints(name: string): Promise<Checkpoint[]>;
+  SubmitCheckpoint(
+    name: string,
+    body: { action: string; name?: string; description?: string }
+  ): Promise<Task>;
 };
 
 /** 网页端才能使用的目录浏览；桌面端返回 null，由原生对话框处理。 */

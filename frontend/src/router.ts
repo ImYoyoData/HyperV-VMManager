@@ -20,6 +20,12 @@ const router = createRouter({
       redirect: "/",
     },
     {
+      path: "/vms/console",
+      name: "console",
+      component: () => import("./pages/ConsolePage.vue"),
+      meta: { title: "远程桌面" },
+    },
+    {
       path: "/vms",
       name: "vms",
       component: () => import("./pages/VirtualMachinesPage.vue"),
@@ -85,7 +91,12 @@ const router = createRouter({
       component: () => import("./pages/SettingsPage.vue"),
       meta: { title: "设置" },
     },
-    { path: "/:pathMatch(.*)*", redirect: "/" },
+    {
+      path: "/:pathMatch(.*)*",
+      name: "not-found",
+      component: () => import("./pages/NotFoundPage.vue"),
+      meta: { title: "页面不存在" },
+    },
   ],
 });
 

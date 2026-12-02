@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
+import { useMessage } from "naive-ui";
 import { useRouter } from "vue-router";
 import {
   AddCircleOutline,
@@ -25,6 +26,7 @@ import { useVMStore } from "../stores/vms";
 import { formatDuration, formatMB } from "../utils/format";
 
 const router = useRouter();
+const message = useMessage();
 
 const app = useAppStore();
 const vmStore = useVMStore();
@@ -37,29 +39,73 @@ const assignedMemory = computed(() =>
   vmStore.items.reduce((sum, vm) => sum + (vm.memoryAssignedMB || 0), 0)
 );
 
+
+async function refreshAll(options: { silent?: boolean } = {}) {
+  refreshing.value = true;
+  try {
+    await Promise.all([
+      app.refreshHostInfo(),
+      vmStore.fetch({ force: true }),
+      taskStore.fetch({ silent: options.silent }),
+    ]);
+    if (!options.silent) {
+      // 只有手动刷新才提示，自动刷新不打扰用户。
+      const err = vmStore.error || app.hostError;
+      if (err) message.error(`刷新失败：${err}`);
+    }
+  } finally {
+    refreshing.value = false;
+  }
+}
+
+onMounted(() => {
+  void refreshAll({ silent: true });
+});
+
+/** 数据是否真的加载过；未加载时不能把 0 当成“没有虚拟机”。 */
+const vmLoaded = computed(() => Boolean(vmStore.lastUpdated));
+/** 虚拟机列表读取失败时，避免显示一片假的 0。 */
+const vmError = computed(() => vmStore.error || app.vmError || "");
+
+/** 上次更新时间，让用户知道屏幕上的数据有多旧。 */
+const updatedText = computed(() => {
+  if (!vmStore.lastUpdated) return "";
+  const date = new Date(vmStore.lastUpdated);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+});
+
+/** 状态分布：把过渡态也算进去，保证各行之和等于总数。 */
 const stateSummary = computed(() => {
   const counts = new Map<string, number>();
   for (const vm of vmStore.items) {
     counts.set(vm.state, (counts.get(vm.state) ?? 0) + 1);
   }
-  return [
-    { state: "Running", count: counts.get("Running") ?? 0 },
-    { state: "Off", count: counts.get("Off") ?? 0 },
-    { state: "Saved", count: counts.get("Saved") ?? 0 },
-    { state: "Paused", count: counts.get("Paused") ?? 0 },
-  ];
+  const shown = ["Running", "Off", "Saved", "Paused"];
+  const rows = shown.map((state) => ({ state, count: counts.get(state) ?? 0 }));
+  const shownTotal = rows.reduce((sum, row) => sum + row.count, 0);
+  const rest = vmStore.items.length - shownTotal;
+  if (rest > 0) {
+    rows.push({ state: "Starting", count: rest });
+  }
+  return rows;
 });
-
-async function refreshAll() {
-  refreshing.value = true;
-  await Promise.all([app.refreshHostInfo(), vmStore.fetch({ force: true }), taskStore.fetch()]);
-  refreshing.value = false;
-}
 </script>
 
 <template>
-  <PageHeader title="总览" subtitle="主机状态、虚拟机概况与最近任务">
-    <n-button size="small" :loading="refreshing" @click="refreshAll">
+  <PageHeader
+    title="总览"
+    :subtitle="
+      updatedText
+        ? `主机状态、虚拟机概况与最近任务 · 更新于 ${updatedText}`
+        : '主机状态、虚拟机概况与最近任务'
+    "
+  >
+    <n-button size="small" :loading="refreshing" @click="refreshAll()">
       <template #icon>
         <n-icon :component="RefreshOutline" />
       </template>
@@ -76,17 +122,39 @@ async function refreshAll() {
     {{ app.hostError }}
   </n-alert>
 
+  <n-alert v-if="vmError" type="error" class="inline-error" title="读取虚拟机列表失败">
+    <div class="list-error">
+      <span>{{ vmError }}</span>
+      <n-button size="tiny" type="primary" ghost @click="refreshAll()">重试</n-button>
+    </div>
+  </n-alert>
+
   <div class="stat-grid">
-    <StatCard label="虚拟机总数" :value="vmStore.totalCount" :hint="`${vmStore.runningCount} 台运行中`" tone="blue">
+    <StatCard
+      label="虚拟机总数"
+      :value="vmLoaded ? vmStore.totalCount : '—'"
+      :hint="
+        vmError ? '读取失败' : !vmLoaded ? '正在读取…' : vmStore.totalCount === 0 ? '还没有虚拟机' : `${vmStore.runningCount} 台运行中`
+      "
+      tone="blue"
+    >
       <template #icon>
         <n-icon :component="DesktopOutline" />
       </template>
     </StatCard>
     <StatCard
       label="运行中"
-      :value="vmStore.runningCount"
+      :value="vmLoaded ? vmStore.runningCount : '—'"
       tone="green"
-      :hint="vmStore.totalCount > 0 ? `占比 ${Math.round((vmStore.runningCount / vmStore.totalCount) * 100)}%` : '暂无虚拟机'"
+      :hint="
+        vmError
+          ? '读取失败'
+          : !vmLoaded
+            ? '正在读取…'
+            : vmStore.totalCount > 0
+              ? `占比 ${Math.round((vmStore.runningCount / vmStore.totalCount) * 100)}%`
+              : '暂无虚拟机'
+      "
     >
       <template #icon>
         <n-icon :component="PlayCircleOutline" />
@@ -94,9 +162,9 @@ async function refreshAll() {
     </StatCard>
     <StatCard
       label="已分配内存"
-      :value="formatMB(assignedMemory)"
+      :value="vmLoaded ? formatMB(assignedMemory) : '—'"
       tone="violet"
-      hint="所有运行中虚拟机的当前内存"
+      :hint="vmError ? '读取失败' : vmLoaded ? '所有运行中虚拟机的当前内存' : '正在读取…'"
     >
       <template #icon>
         <n-icon :component="LayersOutline" />

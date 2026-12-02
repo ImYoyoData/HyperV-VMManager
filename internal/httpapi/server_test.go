@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"os"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,24 @@ func (f *fakeBackend) AddNATStaticMapping(req hyperv.NATStaticMappingRequest) er
 
 func (f *fakeBackend) RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error {
 	return nil
+}
+
+func (f *fakeBackend) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Task, error) {
+	if req.Action == "create" && req.Name == "" {
+		return nil, errors.New("快照名称不能为空")
+	}
+	return &tasks.Task{ID: "T-CHECKPOINT", Kind: "checkpoint", Target: req.VMName, Status: "queued"}, nil
+}
+
+func (f *fakeBackend) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error) {
+	return []hyperv.Checkpoint{{Name: "clean", ID: "cp-1", IsCurrent: true}}, nil
+}
+
+func (f *fakeBackend) ResolveVMRDPAddress(vmName, networkName string) (string, error) {
+	if vmName == "offline" {
+		return "", errors.New("虚拟机当前是「Off」")
+	}
+	return "10.0.0.5:3389", nil
 }
 
 func (f *fakeBackend) SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error) {
@@ -613,5 +632,175 @@ func TestHTTPAPICaptchaRequired(t *testing.T) {
 	})
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("replay 的滑块 token 应被拒绝，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIVMConsoleRequiresRunningVM(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 关机状态：在 WebSocket 握手之前返回 409，让前端能显示可读原因。
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/vms/offline/console", "secret-token", nil)
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("关机虚拟机应返回 409，实际 %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "error") {
+		t.Fatalf("错误响应缺少 error 字段: %s", body)
+	}
+}
+
+func TestHTTPAPIVMConsoleRequiresAuth(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, _ := doRequest(t, http.MethodGet, base+"/api/v1/vms/vm1/console", "", nil)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未登录访问远程桌面应返回 401，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIRejectsCrossSiteWrite(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 带正确 Token 的跨站写请求也必须被拒绝。
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", "https://evil.example.com")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("跨站写请求应返回 403，实际 %d", response.StatusCode)
+	}
+
+	// 同源写请求正常放行。
+	request, err = http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", base)
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("同源写请求应返回 200，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPISecFetchSiteCrossSiteRejected(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/vms", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Sec-Fetch-Site", "cross-site")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: cross-site 应返回 403，实际 %d", response.StatusCode)
+	}
+}
+
+func TestVerifySameOriginAllowsProxyForwardedHost(t *testing.T) {
+	// 反向代理会改写 Host 并把原始域名放在 X-Forwarded-Host；
+	// 此时 Origin 与 X-Forwarded-Host 一致也应放行，否则穿透后无法保存任何设置。
+	backend := &fakeBackend{}
+	server := httpapi.New(backend, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: 0,
+		Username: "admin", Password: "secret",
+		APIKeys: []settings.APIKey{{ID: "k", Name: "k", Token: "secret-token", Permission: settings.PermissionAdmin}},
+	})
+	defer server.Shutdown()
+	if !status.Running {
+		t.Fatalf("启动失败: %s", status.Error)
+	}
+	base := "http://" + status.Address
+
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/tasks/clear", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer secret-token")
+	request.Header.Set("Origin", "https://hv.example.com")
+	request.Header.Set("X-Forwarded-Host", "hv.example.com")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("反代场景下同源写请求应放行，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHumanizeErrorMapsImplementationDetails(t *testing.T) {
+	cases := []struct {
+		in       error
+		contains string
+	}{
+		{errors.New("PowerShell 执行失败: exit status 1"), "Hyper-V 命令执行失败"},
+		{errors.New(`json: unknown field "foo"`), "无法识别的字段"},
+		{errors.New("invalid character 'x' looking for beginning of value"), "请求格式不正确"},
+		{os.ErrPermission, "访问权限"},
+		{os.ErrNotExist, "不存在"},
+		{errors.New("普通业务错误：端口重复"), "端口重复"},
+	}
+	for _, tc := range cases {
+		got := httpapi.HumanizeErrorForTest(tc.in)
+		if !strings.Contains(got, tc.contains) {
+			t.Fatalf("%v → %q，期望包含 %q", tc.in, got, tc.contains)
+		}
+	}
+}
+
+func TestHumanizeErrorRecognizesMissingCmdlet(t *testing.T) {
+	raw := errors.New(`无法将“Get-VMNetworkAdapter”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。请检查名称的拼写，如果包括路径，请确保路径正确，然后再试一次。`)
+	got := httpapi.HumanizeErrorForTest(raw)
+	if !strings.Contains(got, "Hyper-V 命令") || !strings.Contains(got, "Get-VMNetworkAdapter") {
+		t.Fatalf("缺少命令的错误应转成可读提示，实际 %q", got)
+	}
+	if strings.Contains(got, "请检查名称的拼写") {
+		t.Fatalf("不应把原始 PowerShell 文本透给用户: %q", got)
+	}
+}
+
+func TestExtractCmdletNameFromPowerShellError(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"无法将“Get-VM”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。", "Get-VM"},
+		{"无法将\"Set-VMMemory\"项识别为 cmdlet、函数、脚本文件或可运行程序的名称。", "Set-VMMemory"},
+		{"无法将“项识别为”项识别为 cmdlet", ""},
+	}
+	for _, tc := range cases {
+		got := httpapi.HumanizeErrorForTest(errors.New(tc.raw))
+		if tc.want == "" {
+			// 不应把中文说明当成命令名。
+			if strings.Contains(got, "「项识别为」") {
+				t.Fatalf("把说明文字误当成命令名: %q", got)
+			}
+			continue
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("%q 应包含命令名 %q，实际 %q", tc.raw, tc.want, got)
+		}
 	}
 }

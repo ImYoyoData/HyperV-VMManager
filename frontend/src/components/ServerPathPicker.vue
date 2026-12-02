@@ -37,6 +37,8 @@ const entries = ref<DirectoryEntry[]>([]);
 const loading = ref(false);
 const error = ref("");
 const selected = ref("");
+/** 最近一次成功读取的目录，用于“确认”按钮与错误恢复。 */
+const lastGoodPath = ref("");
 
 const visibleEntries = computed(() => {
   const list = entries.value
@@ -75,10 +77,10 @@ function formatBytes(size: number | undefined): string {
 }
 
 async function load(target: string) {
-  if (!target.trim()) return;
   loading.value = true;
   error.value = "";
   try {
+    // 空路径表示“列出盘符”，供用户先选磁盘再逐级进入。
     const listing = await listDirectory(target.trim());
     if (!listing) {
       error.value = "当前环境不支持目录浏览，请直接输入路径";
@@ -88,11 +90,35 @@ async function load(target: string) {
     parent.value = listing.parent;
     entries.value = listing.entries ?? [];
     selected.value = "";
+    if (props.mode === "directory" && listing.path) {
+      lastGoodPath.value = listing.path;
+    }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+    const text = err instanceof Error ? err.message : String(err);
+    error.value = friendlyListError(text);
+    // 读取失败时清空列表，避免旧目录内容与新输入路径不一致造成误解。
+    entries.value = [];
+    selected.value = "";
   } finally {
     loading.value = false;
   }
+}
+
+/** 把后端原始错误（含英文）翻译成可执行的中文提示。 */
+function friendlyListError(text: string): string {
+  if (/permission|access is denied|拒绝访问/i.test(text)) {
+    return "没有权限访问该目录。请换一个位置，或用管理员身份运行后再试。";
+  }
+  if (/not exist|cannot find|找不到|系统找不到/i.test(text)) {
+    return "这个路径不存在。请检查盘符和目录名是否拼写正确。";
+  }
+  if (/not a directory|路径不是目录/i.test(text)) {
+    return "这个路径是一个文件，不是目录。请选择目录，或改用文件选择模式。";
+  }
+  if (/The filename, directory name|参数错误|invalid/i.test(text)) {
+    return "路径格式不正确。Windows 路径需要类似 D:\\VMs 的形式。";
+  }
+  return text;
 }
 
 function enter(entry: DirectoryEntry) {
@@ -103,10 +129,19 @@ function enter(entry: DirectoryEntry) {
   selected.value = entry.path;
 }
 
+/** 盘符根目录的上一级是盘符列表，这样可以重新选磁盘。 */
 function goUp() {
   if (parent.value) {
     void load(parent.value);
+    return;
   }
+  if (path.value) {
+    void load("");
+  }
+}
+
+function goDrives() {
+  void load("");
 }
 
 function confirm() {
@@ -126,7 +161,7 @@ watch(
     const start =
       props.initialPath.trim() ||
       window.localStorage.getItem("hvvm:last-path") ||
-      "C:\\";
+      "";
     void load(start);
   }
 );
@@ -174,7 +209,7 @@ watch(path, (value) => {
     <div class="picker-list">
       <div v-if="loading" class="picker-empty">正在读取目录…</div>
       <div v-else-if="visibleEntries.length === 0" class="picker-empty">
-        {{ mode === "file" ? "这个目录里没有匹配的文件" : "这个目录是空的" }}
+        {{ path ? (mode === "file" ? "这个目录里没有匹配的文件" : "这个目录是空的") : "没有找到可用的磁盘" }}
       </div>
       <button
         v-for="entry in visibleEntries"

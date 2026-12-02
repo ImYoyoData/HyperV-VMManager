@@ -17,6 +17,7 @@ import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { EnvironmentCheck } from "../api";
 import { useSetupStore } from "../stores/setup";
 import { formatMB } from "../utils/format";
+import { copyText as clipboardCopy } from "../utils/clipboard";
 
 const router = useRouter();
 const message = useMessage();
@@ -242,10 +243,9 @@ async function enterApp() {
 async function copyPrompt() {
   const prompt = status.value?.aiHelperPrompt;
   if (!prompt) return;
-  try {
-    await navigator.clipboard.writeText(prompt);
+  if (await clipboardCopy(prompt)) {
     message.success("提示词已复制，可以发给豆包、元宝等 AI 助手");
-  } catch {
+  } else {
     message.warning("无法访问剪贴板，请手动选择复制");
   }
 }

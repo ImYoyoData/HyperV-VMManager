@@ -542,6 +542,20 @@ if ($null -ne $opts.checkpointsEnabled) {
   if ([bool]$opts.checkpointsEnabled) { $checkpointType = 'Standard' }
   Set-VM -VM $vm -CheckpointType $checkpointType -ErrorAction Stop
 }
+if ($null -ne $opts.isoPath) {
+  $isoPath = "$($opts.isoPath)".Trim()
+  $dvd = Get-VMDvdDrive -VMName $vm.Name -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $dvd) {
+    if (-not $isoPath) { throw '这台虚拟机没有虚拟光驱，无法卸载 ISO' }
+    $dvd = Add-VMDvdDrive -VMName $vm.Name -ErrorAction Stop
+  }
+  if ($isoPath) {
+    if (-not (Test-Path -LiteralPath $isoPath)) { throw "ISO 不存在：$isoPath" }
+    Set-VMDvdDrive -VMName $vm.Name -ControllerNumber $dvd.ControllerNumber -ControllerLocation $dvd.ControllerLocation -Path $isoPath -ErrorAction Stop
+  } else {
+    Set-VMDvdDrive -VMName $vm.Name -ControllerNumber $dvd.ControllerNumber -ControllerLocation $dvd.ControllerLocation -Path $null -ErrorAction Stop
+  }
+}
 if ($null -ne $opts.notes) { Set-VM -VM $vm -Notes "$($opts.notes)" -ErrorAction Stop }
 if ($null -ne $opts.automaticStartAction -and "$($opts.automaticStartAction)") {
   Set-VM -VM $vm -AutomaticStartAction "$($opts.automaticStartAction)" -ErrorAction Stop
@@ -676,7 +690,7 @@ func (c *Client) Update(ctx context.Context, name string, req EditRequest, progr
 		}
 	}
 	if req.NewName == "" && req.Memory == nil && req.CPUCount == nil && req.SwitchName == nil && req.BandwidthMbps == nil && req.CheckpointsEnabled == nil && req.NestedVirtualization == nil && len(req.Disks) == 0 &&
-		req.Notes == nil && req.AutomaticStartAction == nil && req.AutomaticStartDelay == nil && req.AutomaticStopAction == nil && req.AutomaticCheckpoints == nil &&
+		req.ISOPath == nil && req.Notes == nil && req.AutomaticStartAction == nil && req.AutomaticStartDelay == nil && req.AutomaticStopAction == nil && req.AutomaticCheckpoints == nil &&
 		req.ProcessorReserve == nil && req.ProcessorMaximum == nil && req.ProcessorWeight == nil && req.ProcessorMigration == nil && req.HwThreadsPerCore == nil &&
 		req.MemoryBuffer == nil && req.MemoryPriority == nil && len(req.NetworkAdapters) == 0 && req.Security == nil && len(req.IntegrationServices) == 0 {
 		return errors.New("没有需要修改的内容")
@@ -712,6 +726,7 @@ func (c *Client) Update(ctx context.Context, name string, req EditRequest, progr
 		"nestedVirtualization": req.NestedVirtualization,
 		"disks":                req.Disks,
 		"stopVMForDiskResize":  req.StopVMForDiskResize,
+		"isoPath":               req.ISOPath,
 		"notes":                req.Notes,
 		"automaticStartAction": req.AutomaticStartAction,
 		"automaticStartDelay":  req.AutomaticStartDelay,

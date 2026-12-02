@@ -5,6 +5,7 @@ import { useMessage } from "naive-ui";
 import { CopyOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import { useAppStore } from "../stores/app";
+import { copyText as clipboardCopy } from "../utils/clipboard";
 
 const router = useRouter();
 const message = useMessage();
@@ -155,7 +156,7 @@ const groups: ApiGroup[] = [
   {
     title: "异步任务：新建 / 克隆 / 编辑 / 删除",
     description:
-      "所有写操作进入同一串行队列，返回 202 与任务对象。用任务 ID 轮询进度。",
+      "所有写操作进入任务队列，返回 202 与任务对象。不同虚拟机的任务并行执行，同一虚拟机内串行；用任务 ID 轮询进度。",
     endpoints: [
       {
         method: "POST",
@@ -336,10 +337,9 @@ const taskFields: ApiParam[] = [
 ];
 
 async function copyText(value: string) {
-  try {
-    await navigator.clipboard.writeText(value);
+  if (await clipboardCopy(value)) {
     message.success("已复制");
-  } catch {
+  } else {
     message.warning("无法访问剪贴板，请手动复制");
   }
 }
@@ -513,7 +513,7 @@ function downloadSkillPack() {
       </table>
     </div>
     <n-alert type="info" :show-icon="true" style="margin-top: 12px">
-      所有写操作共用一个串行队列：同一时间只执行一个克隆/新建/删除，避免导出、导入和磁盘复制相互干扰。
+      所有写操作进入任务队列：不同虚拟机的任务并行执行（同时对 10 台关机，10 个任务一起跑），同一虚拟机的任务按提交顺序串行，避免配置互相踩踏。并发上限为 4 个任务，防止同时启动过多 PowerShell 进程。
       提交任务时如果同一目标已有未完成的同类任务，会返回 400。
     </n-alert>
     <n-alert type="info" :show-icon="true" style="margin-top: 12px">

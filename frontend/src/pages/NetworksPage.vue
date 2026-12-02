@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
+import { computed, h, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
   NButton,
@@ -11,7 +11,14 @@ import {
 } from "naive-ui";
 import { AddCircleOutline, BuildOutline, RefreshOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage, isWebMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
+import {
+  adaptColumns,
+  pageSizeForView,
+  responsive,
+  tableScrollX,
+  useViewport,
+} from "../utils/responsive";
 import type {
   HostNetworkAdapter,
   NATNetwork,
@@ -37,7 +44,7 @@ const form = reactive({
   allowManagementOS: true,
 });
 
-const columns: DataTableColumns<VirtualSwitch> = [
+const rawColumns: DataTableColumns<VirtualSwitch> = [
   {
     title: "名称",
     key: "name",
@@ -63,18 +70,41 @@ const columns: DataTableColumns<VirtualSwitch> = [
         )
       ),
   },
+  responsive(
+    {
+      title: "上行网卡",
+      key: "netAdapterInterfaceDescription",
+      width: 240,
+      ellipsis: { tooltip: true },
+      render: (row) => h("span", { class: "cell-muted" }, row.netAdapterInterfaceDescription || "—"),
+    },
+    { hideOnTablet: true }
+  ),
+  responsive(
+    {
+      title: "主机共享",
+      key: "allowManagementOS",
+      width: 100,
+      render: (row) => h("span", { class: "cell-muted" }, row.allowManagementOS ? "是" : "否"),
+    },
+    { hideOnMobile: true }
+  ),
   {
-    title: "上行网卡",
-    key: "netAdapterInterfaceDescription",
-    width: 240,
-    ellipsis: { tooltip: true },
-    render: (row) => h("span", { class: "cell-muted" }, row.netAdapterInterfaceDescription || "—"),
-  },
-  {
-    title: "主机共享",
-    key: "allowManagementOS",
-    width: 100,
-    render: (row) => h("span", { class: "cell-muted" }, row.allowManagementOS ? "是" : "否"),
+    title: "连接的虚拟机",
+    key: "connectedVMCount",
+    width: 130,
+    render: (row) => {
+      const count = row.connectedVMCount ?? 0;
+      if (count === 0) {
+        return h("span", { class: "cell-muted" }, "无");
+      }
+      const names = (row.connectedVMNames ?? []).join("、");
+      return h(
+        "span",
+        { class: count > 0 ? "cell-strong" : "cell-muted", title: names },
+        `${count} 台`
+      );
+    },
   },
   {
     title: "状态",
@@ -109,6 +139,16 @@ const columns: DataTableColumns<VirtualSwitch> = [
       ),
   },
 ];
+
+const { view } = useViewport();
+/** 窄屏裁掉次要列并取消固定列。 */
+const columns = computed(() => adaptColumns(rawColumns, view.value));
+const tableScrollWidth = computed(() => tableScrollX(view.value, 980));
+const tablePagination = computed(() => ({
+  pageSize: pageSizeForView(view.value),
+  showSizePicker: view.value !== "mobile",
+  pageSizes: view.value === "mobile" ? [10, 20] : [10, 20, 30, 50, 100],
+}));
 
 async function loadSwitches() {
   loading.value = true;
@@ -305,7 +345,7 @@ onMounted(() => {
 
 <template>
   <PageHeader title="虚拟交换机" subtitle="管理 Hyper-V 网络交换机与外部桥接">
-    <n-button v-if="!isWebMode" size="small" @click="openSwitchManager">
+    <n-button v-if="!isBrowserMode" size="small" @click="openSwitchManager">
       <template #icon>
         <n-icon :component="BuildOutline" />
       </template>
@@ -350,10 +390,11 @@ onMounted(() => {
       :data="items"
       :loading="loading"
       :bordered="false"
-      :single-line="false"
+      :single-line="view !== 'desktop'"
       size="small"
       :row-key="(row: VirtualSwitch) => row.id || row.name"
-      :scroll-x="900"
+      :scroll-x="tableScrollWidth"
+      :pagination="tablePagination"
     >
       <template #empty>
         <div v-if="loadError" class="empty-hint">
@@ -438,8 +479,26 @@ onMounted(() => {
         <span>交换机 <span class="mono-text">{{ nat.switchName || "—" }}</span></span>
       </div>
 
-      <div class="form-hint">
-        虚拟机端口转发请在左侧“端口转发”页面管理，规则会跟随虚拟机 IP 自动更新。
+      <div class="nat-mappings">
+        <div class="nat-mappings-title">
+          静态映射
+          <span class="cell-muted">（{{ (nat.staticMappings ?? []).length }} 条）</span>
+        </div>
+        <div v-if="(nat.staticMappings ?? []).length === 0" class="form-hint">
+          这个 NAT 网段下还没有端口映射。可以在“端口转发”页面添加，规则会跟随虚拟机 IP 自动更新。
+        </div>
+        <div v-else class="nat-mapping-list">
+          <div
+            v-for="mapping in nat.staticMappings ?? []"
+            :key="`${mapping.protocol}-${mapping.externalPort}-${mapping.internalIPAddress}`"
+            class="nat-mapping-row"
+          >
+            <span class="mono-text">宿主 {{ mapping.externalPort }}</span>
+            <span class="mapping-arrow">→</span>
+            <span class="mono-text">{{ mapping.internalIPAddress }}:{{ mapping.internalPort }}</span>
+            <span class="cell-muted">{{ mapping.protocol }}</span>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -604,6 +663,38 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.nat-mappings {
+  margin-top: 12px;
+}
+
+.nat-mappings-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  margin-bottom: 6px;
+}
+
+.nat-mapping-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nat-mapping-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-soft);
+  font-size: 11.5px;
+}
+
+.mapping-arrow {
+  color: var(--primary);
 }
 
 .nat-meta {

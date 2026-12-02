@@ -115,6 +115,10 @@ export interface EditRequest {
     "nestedVirtualization"?: boolean | null;
     "disks"?: DiskResize[] | null;
     "stopVMForDiskResize"?: boolean;
+    /**
+     * ISO 挂载/卸载：ISO 为空表示卸载光驱里的镜像。
+     */
+    "isoPath"?: string | null;
     "notes"?: string | null;
     "automaticStartAction"?: string | null;
     "automaticStartDelay"?: number | null;
@@ -514,4 +518,12 @@ export interface VirtualSwitch {
     "netAdapterInterfaceDescription": string;
     "allowManagementOS": boolean;
     "status": string;
+    /**
+     * 连接到此交换机的虚拟机数量
+     */
+    "connectedVMCount": number;
+    /**
+     * 连接到此交换机的虚拟机名称（最多前若干个）
+     */
+    "connectedVMNames"?: string[] | null;
 }

@@ -23,25 +23,38 @@ type entry struct {
 	task            *Task
 	payload         json.RawMessage
 	created         time.Time
+	execCtx         context.Context
 	cancel          context.CancelFunc
 	cancelRequested bool
 }
 
-// Queue 是单 worker 的串行任务队列。
-// Hyper-V 的克隆、新建、删除等操作不适合并发执行，因此统一排队。
+// Queue 是按目标分组的任务队列。
+//
+// 调度规则：
+//   - 不同虚拟机之间的任务并行执行。同时对 10 台虚拟机执行关机，
+//     10 个任务同时开始，而不是排队等前一台做完。
+//   - 同一虚拟机的任务串行执行。对同一台机器的多个写操作按提交顺序执行，
+//     避免磁盘/网络/电源配置互相踩踏（例如克隆还没完成就开始改内存）。
+//   - 最多 MaxParallel 个任务同时运行，避免一次性启动过多 PowerShell 进程。
 type Queue struct {
 	mu        sync.Mutex
 	entries   []*entry
 	byID      map[string]*entry
 	handlers  map[string]Handler
-	running   *entry
 	wake      chan struct{}
 	storePath string
 	emit      func(Task)
 	ctx       context.Context
 	cancel    context.CancelFunc
-	wg        sync.WaitGroup
 	started   bool
+
+	// 正在运行的任务：target -> entry。同一 target 同时最多一个。
+	running  map[string]*entry
+	inflight int
+	// MaxParallel 是并发上限，默认 defaultMaxParallel。
+	MaxParallel int
+	// groupWait 用于 Stop 时等待所有任务协程退出。
+	groupWG sync.WaitGroup
 
 	// 任务进度和日志变化非常频繁。直接每次同步重写整个历史文件会拖慢
 	// 克隆/新建任务，因此合并为短时间窗口内的一次写盘。
@@ -50,13 +63,19 @@ type Queue struct {
 	saveMu    sync.Mutex
 }
 
+// defaultMaxParallel 是默认并发上限。Hyper-V 的克隆/新建是磁盘密集型，
+// 并发过高会互相拖慢，因此限制在 4 个。
+const defaultMaxParallel = 4
+
 // NewQueue 创建队列并加载持久化历史。
 func NewQueue(storePath string) (*Queue, error) {
 	q := &Queue{
-		byID:      map[string]*entry{},
-		handlers:  map[string]Handler{},
-		wake:      make(chan struct{}, 1),
-		storePath: storePath,
+		byID:        map[string]*entry{},
+		handlers:    map[string]Handler{},
+		wake:        make(chan struct{}, 1),
+		storePath:   storePath,
+		running:     map[string]*entry{},
+		MaxParallel: defaultMaxParallel,
 	}
 	if err := q.load(); err != nil {
 		return nil, err
@@ -78,7 +97,7 @@ func (q *Queue) SetEmitter(fn func(Task)) {
 	q.mu.Unlock()
 }
 
-// Start 启动 worker。
+// Start 启动调度循环。
 func (q *Queue) Start(parent context.Context) {
 	q.mu.Lock()
 	if q.started {
@@ -87,7 +106,6 @@ func (q *Queue) Start(parent context.Context) {
 	}
 	q.started = true
 	q.ctx, q.cancel = context.WithCancel(parent)
-	q.wg.Add(1)
 	q.mu.Unlock()
 
 	go q.worker()
@@ -110,7 +128,8 @@ func (q *Queue) Stop() {
 		if cancel != nil {
 			cancel()
 		}
-		q.wg.Wait()
+		// 等待所有在跑的任务协程退出（可能同时有 MaxParallel 个）。
+		q.groupWG.Wait()
 	}
 	// 退出前把尚未落盘的任务历史写完。
 	q.flushSave()
@@ -281,46 +300,90 @@ func (q *Queue) Stats() Stats {
 	return stats
 }
 
+// worker 是调度循环：不断挑选“目标空闲、且未超过并发上限”的任务启动。
 func (q *Queue) worker() {
-	defer q.wg.Done()
 	for {
-		e := q.next()
-		if e != nil {
-			q.run(e)
-			continue
-		}
-		select {
-		case <-q.wake:
-			continue
-		case <-q.ctx.Done():
-			return
+		if !q.dispatch() {
+			// 没有可启动的任务：等待新任务或退出信号。
+			select {
+			case <-q.wake:
+				continue
+			case <-q.ctx.Done():
+				return
+			}
 		}
 	}
 }
 
-func (q *Queue) next() *entry {
+// dispatch 启动所有可启动的任务，返回是否启动过任务。
+//
+// 可启动条件：
+//   - 状态为 queued；
+//   - 该任务的目标当前没有正在运行的任务（同机串行）；
+//   - 并发数未达到上限。
+func (q *Queue) dispatch() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, e := range q.entries {
-		if e.task.Status == StatusQueued {
-			return e
-		}
+
+	// 队列已停止时不再启动新任务。
+	if !q.started || q.ctx == nil || q.ctx.Err() != nil {
+		return false
 	}
-	return nil
+
+	started := false
+	for _, e := range q.entries {
+		if q.inflight >= q.MaxParallel {
+			break
+		}
+		if e.task.Status != StatusQueued {
+			continue
+		}
+		key := queueKey(e.task)
+		if _, busy := q.running[key]; busy {
+			// 同一目标已有任务在跑，跳过，等它结束后再启动。
+			continue
+		}
+
+		q.running[key] = e
+		q.inflight++
+		q.groupWG.Add(1)
+		q.markRunningLocked(e)
+		go q.runEntry(e, key)
+		started = true
+	}
+	return started
 }
 
-func (q *Queue) run(e *entry) {
-	q.mu.Lock()
-	q.running = e
+// queueKey 返回任务的分组键。没有目标的任务（极少数全局任务）共用一个串行组。
+func queueKey(task *Task) string {
+	target := strings.TrimSpace(task.Target)
+	if target == "" {
+		return "global"
+	}
+	return task.Kind + "\x00" + target
+}
+
+// markRunningLocked 把任务切换到运行状态，并建立可取消的执行 context。
+func (q *Queue) markRunningLocked(e *entry) {
+	ctx, cancel := context.WithCancel(q.ctx)
+	e.execCtx = ctx
+	e.cancel = cancel
 	e.task.Status = StatusRunning
 	e.task.Progress = 1
 	e.task.Step = "开始执行"
 	e.task.StartedAt = nowString()
-	ctx, cancel := context.WithCancel(q.ctx)
-	e.cancel = cancel
+	_ = ctx
 	q.appendLogLocked(e.task, "info", "开始执行任务")
 	q.saveLocked()
+}
+
+// runEntry 执行一个任务，结束后释放并发名额并让调度循环继续。
+func (q *Queue) runEntry(e *entry, key string) {
+	defer q.groupWG.Done()
+
+	q.mu.Lock()
 	handler := q.handlers[e.task.Kind]
+	execCtx := e.execCtx
 	snapshot := e.task.CloneSnapshot()
 	q.mu.Unlock()
 	q.emitSafe(snapshot)
@@ -331,6 +394,8 @@ func (q *Queue) run(e *entry) {
 	)
 	if handler == nil {
 		runErr = fmt.Errorf("任务类型未注册: %s", e.task.Kind)
+	} else if execCtx == nil {
+		runErr = fmt.Errorf("任务上下文缺失")
 	} else {
 		func() {
 			defer func() {
@@ -338,15 +403,23 @@ func (q *Queue) run(e *entry) {
 					runErr = fmt.Errorf("任务执行发生异常: %v", r)
 				}
 			}()
-			result, runErr = handler(ctx, &Reporter{queue: q, entry: e}, e.payload)
+			result, runErr = handler(execCtx, &Reporter{queue: q, entry: e}, e.payload)
 		}()
 	}
 
 	q.mu.Lock()
-	e.cancel = nil
+	// 从运行表中移除，让同目标的下一个任务可以启动。
+	delete(q.running, key)
+	if q.inflight > 0 {
+		q.inflight--
+	}
 	// 先判断取消状态，再释放 ctx。否则 ctx.Err() 会永远是 Canceled。
 	canceled := runErr != nil && (e.cancelRequested || errors.Is(runErr, context.Canceled))
-	cancel()
+	if e.cancel != nil {
+		e.cancel()
+	}
+	e.cancel = nil
+	e.execCtx = nil
 	switch {
 	case canceled:
 		e.task.Status = StatusCanceled
@@ -366,12 +439,25 @@ func (q *Queue) run(e *entry) {
 		q.appendLogLocked(e.task, "info", "任务执行成功")
 	}
 	e.task.FinishedAt = nowString()
-	q.running = nil
 	q.saveLocked()
 	snapshot = e.task.CloneSnapshot()
 	q.mu.Unlock()
 
 	q.emitSafe(snapshot)
+	// 释放名额后立刻尝试启动下一批任务（包括同目标排队的）。
+	q.signal()
+}
+
+// next 已被 dispatch 取代，保留给测试与兼容。
+func (q *Queue) next() *entry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.entries {
+		if e.task.Status == StatusQueued {
+			return e
+		}
+	}
+	return nil
 }
 
 func (q *Queue) updateProgress(e *entry, percent int, step string) {
