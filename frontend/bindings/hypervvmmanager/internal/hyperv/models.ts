@@ -151,6 +151,30 @@ export interface EnhancedSessionStatus {
 /**
  * EnvironmentCheck 是单个环境检查结果。
  */
+/**
+ * FixCommand 是一条可复制的修复命令。
+ */
+export interface FixCommand {
+    /**
+     * Label 说明这条命令做什么。
+     */
+    "label": string;
+    /**
+     * Text 是完整命令，前端提供一键复制。
+     */
+    "text": string;
+    /**
+     * RequiresAdmin 提示需要管理员 PowerShell。
+     */
+    "requiresAdmin"?: boolean;
+}
+
+/**
+ * EnvironmentCheck 是单个环境检查结果。
+ *
+ * 除了“哪里有问题”，每项检查还要告诉用户三件事：影响什么、怎么修、能复制什么命令。
+ * 这些信息直接决定用户能否自己解决，而不是卡在“不满足条件”四个字上。
+ */
 export interface EnvironmentCheck {
     "id": string;
     "title": string;
@@ -162,6 +186,30 @@ export interface EnvironmentCheck {
      * fix-enhanced-session | bios | upgrade-windows | gpu-help | none
      */
     "action": string;
+    /**
+     * Impact 说明这项检查不通过会导致什么后果，帮助用户判断优先级。
+     */
+    "impact"?: string;
+    /**
+     * FixSteps 是具体的修复步骤，按顺序展示。
+     */
+    "fixSteps"?: string[] | null;
+    /**
+     * Commands 是可以直接复制执行的命令（管理员 PowerShell）。
+     */
+    "commands"?: FixCommand[] | null;
+    /**
+     * DocURL 是官方文档地址，供需要深入排查时参考。
+     */
+    "docUrl"?: string;
+    /**
+     * Blocking 表示这项不通过会阻止创建/运行虚拟机，前端据此区分严重程度。
+     */
+    "blocking": boolean;
+    /**
+     * NeedsReboot 表示修复后需要重启电脑才能生效。
+     */
+    "needsReboot"?: boolean;
 }
 
 /**
@@ -193,6 +241,12 @@ export interface EnvironmentStatus {
     "termServicePresent": boolean;
     "enhancedSessionEnabled": boolean;
     "enhancedSessionKnown": boolean;
+    "systemDriveFreeGB": number;
+    "systemDriveTotalGB": number;
+    "bestDataDrive": string;
+    "bestDataDriveFreeGB": number;
+    "firmwareMode": string;
+    "secureBootCapable": boolean;
     "gpus": GPUDevice[] | null;
     "partitionableGPUs": PartitionableGPU[] | null;
     "gpuAssignmentMode": string;
@@ -206,6 +260,10 @@ export interface EnvironmentStatus {
     "ready": boolean;
     "checks": EnvironmentCheck[] | null;
     "aiHelperPrompt": string;
+    /**
+     * DiagnosticsReport 是纯文本诊断报告，便于复制给技术支持或 AI。
+     */
+    "diagnosticsReport": string;
 }
 
 /**

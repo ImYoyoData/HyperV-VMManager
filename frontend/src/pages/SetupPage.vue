@@ -27,6 +27,8 @@ const setup = useSetupStore();
 const showBiosHelp = ref(false);
 const showUpgradeHelp = ref(false);
 const showGpuHelp = ref(false);
+const showMemoryHelp = ref(false);
+const showDiskHelp = ref(false);
 
 const visibleChecks = computed(() =>
   setup.checks.filter(
@@ -74,6 +76,22 @@ const overallDescription = computed(() => {
   }
 });
 
+/** 内存不足时给出扩容与降配建议。 */
+const memoryTutorial = computed(
+  () =>
+    status.value?.checks?.some(
+      (check) => check.id === "memory" && check.status !== "ok"
+    ) ?? false
+);
+
+/** 磁盘空间不足时给出清理与改路径建议。 */
+const diskTutorial = computed(
+  () =>
+    status.value?.checks?.some(
+      (check) => check.id === "disk" && check.status !== "ok"
+    ) ?? false
+);
+
 const featureTutorial = computed(
   () =>
     status.value?.checks?.some(
@@ -106,6 +124,71 @@ function checkType(check: EnvironmentCheck): "success" | "warning" | "error" | "
     default:
       return "default";
   }
+}
+
+// ---------- 检查项展开与命令复制 ----------
+/** 默认展开用户手动点开的项；错误项始终展开，不需要点击。 */
+const expandedIds = ref<Set<string>>(new Set());
+
+function isExpanded(id: string): boolean {
+  return expandedIds.value.has(id);
+}
+
+function toggleExpanded(id: string) {
+  const next = new Set(expandedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedIds.value = next;
+}
+
+/** 只有具备影响说明、步骤或命令的检查项才显示展开入口。 */
+function hasGuidance(check: EnvironmentCheck): boolean {
+  return Boolean(
+    check.impact ||
+      (check.fixSteps && check.fixSteps.length > 0) ||
+      (check.commands && check.commands.length > 0)
+  );
+}
+
+async function copyCommand(text: string, label: string) {
+  if (await clipboardCopy(text)) {
+    message.success(`已复制：${label}`);
+  } else {
+    message.warning("无法访问剪贴板，请手动选中命令复制");
+  }
+}
+
+/** 复制完整诊断报告，便于交给技术支持或 AI。 */
+async function copyDiagnostics() {
+  const report = status.value?.diagnosticsReport;
+  if (!report) {
+    message.info("诊断报告尚未生成，请先完成环境检查");
+    return;
+  }
+  if (await clipboardCopy(report)) {
+    message.success("诊断报告已复制，可以粘贴给技术支持或 AI");
+  } else {
+    message.warning("无法访问剪贴板，请改用“下载报告”");
+  }
+}
+
+/** 下载诊断报告为 .txt，剪贴板不可用时使用。 */
+function downloadDiagnostics() {
+  const report = status.value?.diagnosticsReport;
+  if (!report) {
+    message.info("诊断报告尚未生成，请先完成环境检查");
+    return;
+  }
+  const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `hyperv-env-${status.value?.computerName || "report"}.txt`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+  message.success("诊断报告已开始下载");
 }
 
 function checkIcon(check: EnvironmentCheck) {
@@ -270,6 +353,19 @@ onMounted(() => {
     title="环境检查"
     subtitle="运行 Hyper-V 管理前，确认系统版本、虚拟化、组件与增强会话"
   >
+    <n-button
+      v-if="status"
+      size="small"
+      @click="copyDiagnostics"
+    >
+      <template #icon>
+        <n-icon :component="CopyOutline" />
+      </template>
+      复制诊断报告
+    </n-button>
+    <n-button v-if="status" size="small" quaternary @click="downloadDiagnostics">
+      下载报告
+    </n-button>
     <n-button size="small" :loading="setup.loading" @click="checkAgain">
       <template #icon>
         <n-icon :component="RefreshOutline" />
@@ -347,7 +443,7 @@ onMounted(() => {
       v-for="check in visibleChecks"
       :key="check.id"
       class="check-item"
-      :class="'status-' + check.status"
+      :class="['status-' + check.status, { expanded: isExpanded(check.id) }]"
     >
       <div class="check-icon" :class="'icon-' + check.status">
         <n-icon :component="checkIcon(check)" :size="19" />
@@ -358,8 +454,78 @@ onMounted(() => {
           <n-tag size="tiny" :type="checkType(check)" :bordered="false">
             {{ checkStatusLabel(check) }}
           </n-tag>
+          <!-- 阻断项明确标注，用户能立刻分清“必须修”和“只是建议” -->
+          <!-- 阻塞与否用“阻断使用 / 可稍后处理”区分，避免和状态标签重复 -->
+          <n-tag
+            v-if="check.status !== 'ok'"
+            size="tiny"
+            :bordered="false"
+            :type="check.blocking ? 'error' : 'default'"
+          >
+            {{ check.blocking ? "阻断使用" : "可稍后处理" }}
+          </n-tag>
+          <n-tag v-if="check.needsReboot && check.status !== 'ok'" size="tiny" :bordered="false" type="warning">
+            需重启
+          </n-tag>
         </div>
         <div class="check-detail">{{ check.detail }}</div>
+
+        <!-- 展开区：影响 + 步骤 + 可复制命令 -->
+        <template v-if="hasGuidance(check) && (isExpanded(check.id) || check.status === 'error')">
+          <div v-if="check.impact" class="check-guidance">
+            <div class="guidance-label">影响</div>
+            <div class="guidance-text">{{ check.impact }}</div>
+          </div>
+          <div v-if="(check.fixSteps ?? []).length > 0" class="check-guidance">
+            <div class="guidance-label">修复步骤</div>
+            <ol class="guidance-steps">
+              <li v-for="(step, index) in check.fixSteps ?? []" :key="index">{{ step }}</li>
+            </ol>
+          </div>
+          <div v-if="(check.commands ?? []).length > 0" class="check-guidance">
+            <div class="guidance-label">
+              可复制命令
+              <span class="form-hint" style="display: inline; margin-left: 6px">
+                需要管理员 PowerShell 的命令已标注
+              </span>
+            </div>
+            <div
+              v-for="(cmd, index) in check.commands ?? []"
+              :key="index"
+              class="command-row"
+            >
+              <div class="command-head">
+                <span class="command-label">
+                  {{ cmd.label }}
+                  <n-tag v-if="cmd.requiresAdmin" size="tiny" :bordered="false" type="warning">
+                    管理员
+                  </n-tag>
+                </span>
+                <n-button size="tiny" quaternary @click="copyCommand(cmd.text, cmd.label)">
+                  <template #icon><n-icon :component="CopyOutline" /></template>
+                  复制
+                </n-button>
+              </div>
+              <pre class="command-text">{{ cmd.text }}</pre>
+            </div>
+          </div>
+          <div v-if="check.docUrl" class="check-guidance">
+            <a :href="check.docUrl" target="_blank" rel="noopener noreferrer">
+              查看微软官方文档
+            </a>
+          </div>
+        </template>
+
+        <n-button
+          v-if="hasGuidance(check)"
+          size="tiny"
+          text
+          type="primary"
+          class="expand-toggle"
+          @click="toggleExpanded(check.id)"
+        >
+          {{ isExpanded(check.id) ? "收起详细说明" : "查看如何修复" }}
+        </n-button>
       </div>
       <div class="check-actions">
         <n-button
@@ -391,6 +557,79 @@ onMounted(() => {
     </div>
   </div>
 
+  <div v-if="memoryTutorial" class="panel tutorial-panel">
+    <div class="card-title">物理内存不足怎么办</div>
+    <div class="form-hint" style="margin-bottom: 10px">
+      当前物理内存
+      <strong>{{ formatMB(status?.totalMemoryMB ?? 0) }}</strong>。
+      Hyper-V 官方要求至少 4 GB，实际使用建议 16 GB 以上。
+    </div>
+    <div class="card-title gpu-section-title">方案一：降低虚拟机内存需求</div>
+    <ol class="tutorial-steps">
+      <li>新建虚拟机时把启动内存设为 2048 MB（Windows 10/11 客户机可正常运行）。</li>
+      <li>在虚拟机设置里开启“动态内存”，最小值 512 MB，最大值不超过宿主机可用内存的一半。</li>
+      <li>同一时间只运行 1 台虚拟机，关机后再开下一台。</li>
+    </ol>
+    <div class="card-title gpu-section-title">方案二：增加物理内存</div>
+    <ol class="tutorial-steps">
+      <li>台式机一般有 2-4 个内存插槽，确认空闲插槽数量和内存规格（DDR4 / DDR5）。</li>
+      <li>笔记本需要确认是否支持自行加装，部分轻薄本为板载内存无法扩展。</li>
+      <li>加装后开机进入任务管理器 → 性能 → 内存，确认总容量已变化。</li>
+    </ol>
+    <n-button size="small" type="primary" @click="showMemoryHelp = true">
+      查看内存使用明细
+    </n-button>
+  </div>
+
+  <div v-if="diskTutorial" class="panel tutorial-panel">
+    <div class="card-title">磁盘空间不足怎么办</div>
+    <div class="form-hint" style="margin-bottom: 10px">
+      虚拟机磁盘是几十 GB 级别的文件，空间不足会在创建或克隆中途失败，并可能留下不完整文件。
+    </div>
+    <div class="card-title gpu-section-title">方案一：清理现有空间</div>
+    <ol class="tutorial-steps">
+      <li>打开“设置 → 系统 → 存储”，查看各类型占用，优先清理临时文件和旧的系统更新。</li>
+      <li>删除不再使用的虚拟机时，务必勾选“同时删除虚拟机文件目录”，否则磁盘文件仍然占用空间。</li>
+      <li>检查是否残留了历史克隆产生的临时导出目录。</li>
+    </ol>
+    <div class="card-title gpu-section-title">方案二：换到空间更大的磁盘</div>
+    <ol class="tutorial-steps">
+      <li>打开“设置 → 默认虚拟机配置”，把“默认存储目录”改到空间充足的磁盘（例如 D:\VMs）。</li>
+      <li>新建虚拟机时也可以在向导里单独指定目录。</li>
+      <li>已存在的虚拟机不会自动迁移，需要先导出再导入到新位置。</li>
+    </ol>
+    <n-button size="small" type="primary" @click="router.push('/settings')">
+      打开设置修改存储目录
+    </n-button>
+  </div>
+
+  <n-modal
+    v-model:show="showMemoryHelp"
+    preset="card"
+    title="内存使用明细"
+    style="width: 560px"
+  >
+    <n-descriptions :column="1" label-placement="left" size="small" bordered>
+      <n-descriptions-item label="物理内存总量">
+        {{ formatMB(status?.totalMemoryMB ?? 0) }}
+      </n-descriptions-item>
+      <n-descriptions-item label="CPU">
+        {{ status?.cpuName || "—" }}（{{ status?.cpuCores ?? 0 }} 核 /
+        {{ status?.logicalProcessors ?? 0 }} 线程）
+      </n-descriptions-item>
+      <n-descriptions-item label="建议虚拟机启动内存">
+        2048 MB（基础办公） / 4096 MB（日常使用） / 8192 MB（开发构建）
+      </n-descriptions-item>
+      <n-descriptions-item label="建议同时运行数量">
+        {{ Math.max(1, Math.floor((status?.totalMemoryMB ?? 8192) / 1024 / 4)) }} 台
+        （按每台 4 GB 估算，需为宿主机保留至少 4 GB）
+      </n-descriptions-item>
+    </n-descriptions>
+    <n-alert type="info" :show-icon="true" style="margin-top: 12px">
+      在任务管理器 → 性能 → 内存 中可以查看“已提交”和“可用”数值，判断当前是否已经吃紧。
+    </n-alert>
+  </n-modal>
+
   <n-modal
     v-model:show="showBiosHelp"
     preset="card"
@@ -416,17 +655,30 @@ onMounted(() => {
     style="width: 620px"
   >
     <p class="tutorial-paragraph">
-      客户端 Hyper-V 管理功能只在以下版本中提供：Windows 专业版、专业工作站版、企业版、教育版，
-      以及对应的 Windows Server 版本。Windows 家庭版不包含 Hyper-V 管理器。
+      客户端 Hyper-V 的<b>图形管理界面</b>只在以下版本中提供：Windows 专业版、专业工作站版、
+      企业版、教育版，以及对应的 Windows Server 版本。
     </p>
-    <ul class="tutorial-steps">
-      <li>打开 设置 → 系统 → 激活，查看当前版本与升级选项。</li>
-      <li>可以通过 Microsoft Store 或产品密钥升级到专业版/专业工作站版。</li>
-      <li>企业环境请联系 IT 管理员获取合适的版本镜像。</li>
-    </ul>
-    <n-alert type="warning" :show-icon="true">
-      升级系统版本前请备份重要数据，并确认设备满足目标版本的要求。
+    <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
+      补充说明：Windows 家庭版系统内核里其实保留了 Hyper-V 平台组件，技术上可以通过命令行手动启用，
+      但微软官方不支持，升级补丁可能重置配置，而且没有 Hyper-V 管理器界面。
+      本应用依赖完整的管理模块，因此把家庭版判定为不支持。
     </n-alert>
+    <div class="card-title gpu-section-title">升级到支持 Hyper-V 的版本</div>
+    <ol class="tutorial-steps">
+      <li>打开 设置 → 系统 → 激活，查看当前版本与升级选项。</li>
+      <li>通过 Microsoft Store 购买升级，或用产品密钥在“更改产品密钥”中升级到专业版 / 专业工作站版。</li>
+      <li>企业环境请联系 IT 管理员获取合适的版本镜像与批量授权。</li>
+      <li>升级完成后重启电脑，回到本页面点击“重新检查”。</li>
+    </ol>
+    <n-alert type="warning" :show-icon="true">
+      升级系统版本前请备份重要数据，并确认设备满足目标版本的要求（TPM 2.0、安全启动、CPU 支持列表等）。
+    </n-alert>
+    <div class="card-title gpu-section-title">暂时无法升级系统的替代方案</div>
+    <ol class="tutorial-steps">
+      <li>在另一台支持 Hyper-V 的 Windows（专业版/服务器版）上部署本应用的服务器端，用浏览器远程管理。</li>
+      <li>使用虚拟机软件（例如 VirtualBox、VMware Workstation）作为临时替代，但这些方案不支持 Hyper-V 的特有能力。</li>
+      <li>如果只是想在虚拟机里运行容器或 Linux，可以考虑 WSL2（家庭版同样支持）。</li>
+    </ol>
   </n-modal>
 
   <n-modal
@@ -688,6 +940,83 @@ onMounted(() => {
   margin-top: 4px;
   line-height: 1.65;
   word-break: break-word;
+}
+
+/* 修复引导：影响、步骤、可复制命令 */
+.check-guidance {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-soft);
+}
+
+.guidance-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  letter-spacing: 0.3px;
+  margin-bottom: 6px;
+}
+
+.guidance-text {
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.7;
+}
+
+.guidance-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.8;
+}
+
+.guidance-steps li {
+  margin-bottom: 3px;
+}
+
+.command-row + .command-row {
+  margin-top: 8px;
+}
+
+.command-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.command-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.command-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.expand-toggle {
+  margin-top: 8px;
+}
+
+.check-item.expanded {
+  background: var(--surface-inset);
 }
 
 .check-actions {

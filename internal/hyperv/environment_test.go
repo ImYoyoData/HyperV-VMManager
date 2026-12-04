@@ -31,6 +31,12 @@ func baseRawEnvironment() rawEnvironment {
 		TermServicePresent:            true,
 		EnhancedSessionEnabled:        true,
 		EnhancedSessionKnown:          true,
+		SystemDriveFreeGB:             200,
+		SystemDriveTotalGB:            500,
+		BestDataDrive:                 "D:",
+		BestDataDriveFreeGB:           800,
+		FirmwareMode:                  "UEFI",
+		SecureBootCapable:             true,
 	}
 }
 
@@ -280,5 +286,165 @@ func TestEvaluateEnvironmentServer2025WithoutPartitionableGPU(t *testing.T) {
 	}
 	if !status.Ready {
 		t.Fatalf("GPU 警告不应阻止 ready，实际 %s: %+v", status.Overall, status.Checks)
+	}
+}
+
+// 新增：检查项必须带“影响 / 步骤 / 命令”，否则用户只知道有问题但不知道怎么修。
+func TestFailedChecksCarryGuidance(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.IsAdmin = false
+	raw.HyperVFeatureState = "Disabled"
+	raw.HyperVFunctional = false
+	raw.HyperVModuleAvailable = false
+	raw.VMServiceStatus = "Stopped"
+	raw.VirtualizationFirmwareEnabled = false
+	raw.HypervisorPresent = false
+
+	status := evaluateEnvironment(raw)
+	for _, check := range status.Checks {
+		if check.Status == CheckOK {
+			continue
+		}
+		if check.Impact == "" {
+			t.Fatalf("检查项 %s 未通过但缺少影响说明", check.Title)
+		}
+		if len(check.FixSteps) == 0 {
+			t.Fatalf("检查项 %s 未通过但缺少修复步骤", check.Title)
+		}
+	}
+}
+
+// 新增：启用的命令必须含有可执行内容，不能是空字符串。
+func TestFixCommandsAreNonEmpty(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.IsAdmin = false
+	raw.HyperVFeatureState = "Disabled"
+	raw.HyperVFunctional = false
+	raw.HyperVModuleAvailable = false
+	raw.VMServiceStatus = "Stopped"
+
+	status := evaluateEnvironment(raw)
+	found := false
+	for _, check := range status.Checks {
+		for _, cmd := range check.Commands {
+			found = true
+			if strings.TrimSpace(cmd.Text) == "" {
+				t.Fatalf("检查项 %s 的命令 %q 内容为空", check.Title, cmd.Label)
+			}
+			if strings.TrimSpace(cmd.Label) == "" {
+				t.Fatalf("检查项 %s 存在没有说明的命令", check.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("未通过项应当至少提供一条可复制命令")
+	}
+}
+
+// 新增：检查项按严重程度排序，错误项必须在最前面。
+func TestChecksSortedBySeverity(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.IsAdmin = false
+	raw.TotalMemoryMB = 2048 // 触发内存错误
+	raw.BestDataDriveFreeGB = 5
+	raw.FirmwareMode = "Legacy"
+
+	status := evaluateEnvironment(raw)
+	if len(status.Checks) == 0 {
+		t.Fatal("没有检查项")
+	}
+	last := -1
+	for _, check := range status.Checks {
+		rank := checkPriority(check.Status)
+		if rank < last {
+			t.Fatalf("检查项排序错误：%s(%s) 出现在更严重的项之后", check.Title, check.Status)
+		}
+		last = rank
+	}
+	if status.Checks[0].Status != CheckError {
+		t.Fatalf("首项应为错误，实际 %s/%s", status.Checks[0].Title, status.Checks[0].Status)
+	}
+}
+
+// 新增：内存和磁盘不足应当阻断，且给出明确数值。
+func TestMemoryAndDiskBlocking(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.TotalMemoryMB = 2048
+	raw.BestDataDriveFreeGB = 5
+
+	status := evaluateEnvironment(raw)
+	if status.Ready {
+		t.Fatal("内存与磁盘均不足时不应 ready")
+	}
+	var memCheck, diskCheck *EnvironmentCheck
+	for i := range status.Checks {
+		switch status.Checks[i].ID {
+		case "memory":
+			memCheck = &status.Checks[i]
+		case "disk":
+			diskCheck = &status.Checks[i]
+		}
+	}
+	if memCheck == nil || memCheck.Status != CheckError || !memCheck.Blocking {
+		t.Fatalf("内存检查应报错并阻断，实际 %+v", memCheck)
+	}
+	if diskCheck == nil || diskCheck.Status != CheckError || !diskCheck.Blocking {
+		t.Fatalf("磁盘检查应报错并阻断，实际 %+v", diskCheck)
+	}
+	if !strings.Contains(memCheck.Detail, "2048") {
+		t.Fatalf("内存说明应包含实际数值：%s", memCheck.Detail)
+	}
+	if !strings.Contains(diskCheck.Detail, "5.0") {
+		t.Fatalf("磁盘说明应包含实际可用空间：%s", diskCheck.Detail)
+	}
+}
+
+// 新增：非阻断项（固件 Legacy、GPU）不应让整体变成不可用。
+func TestNonBlockingChecksDoNotBlockReady(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.FirmwareMode = "Legacy"
+	raw.SecureBootCapable = false
+
+	status := evaluateEnvironment(raw)
+	if !status.Ready {
+		t.Fatalf("只有固件提示时仍应 ready，实际 %s: %+v", status.Overall, status.Checks)
+	}
+}
+
+// 新增：诊断报告要包含关键事实，且不能泄露凭据。
+func TestDiagnosticsReportContent(t *testing.T) {
+	status := evaluateEnvironment(baseRawEnvironment())
+	report := BuildDiagnosticsReport(status)
+	for _, want := range []string{"TEST-PC", "Windows 11 Pro", "诊断报告", "检查明细"} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("诊断报告缺少 %q", want)
+		}
+	}
+	// 报告只包含设备与检查事实，不应出现实际的凭据字段名或值。
+	// 注意不能简单匹配“密码”二字——修复步骤里出现“修改密码”属于正常说明。
+	for _, forbidden := range []string{"password=", "token=", "passwd", "apikey"} {
+		if strings.Contains(strings.ToLower(report), forbidden) {
+			t.Fatalf("诊断报告不应包含敏感内容 %q", forbidden)
+		}
+	}
+}
+
+// 新增：AI 提示词应列出未通过项及其建议命令，便于用户直接交给 AI。
+func TestAIHelperPromptIncludesFailedChecksAndCommands(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.HyperVFeatureState = "Disabled"
+	raw.HyperVFunctional = false
+	raw.VirtualizationFirmwareEnabled = false
+	raw.HypervisorPresent = false
+
+	status := evaluateEnvironment(raw)
+	prompt := status.AIHelperPrompt
+	for _, want := range []string{"未通过项", "已通过项", "阻塞"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("AI 提示词缺少 %q", want)
+		}
+	}
+	if !strings.Contains(prompt, "Enable-WindowsOptionalFeature") {
+		t.Fatal("AI 提示词应包含启用 Hyper-V 的命令")
 	}
 }
