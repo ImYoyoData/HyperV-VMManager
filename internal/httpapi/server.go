@@ -1879,6 +1879,11 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	if message == "" {
 		message = "未知错误"
 	}
+	// 对外只给可读文案，但原文必须进日志：否则用户看到"Hyper-V 命令执行失败"
+	// 时，日志里找不到任何对应记录，无法定位是哪个脚本出的问题。
+	if err != nil && message != err.Error() {
+		applog.Warn("API 错误（对外已美化）%d: %v", status, err)
+	}
 	writeJSON(w, status, map[string]string{"error": message})
 }
 

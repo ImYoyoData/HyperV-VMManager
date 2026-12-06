@@ -9,7 +9,7 @@ import {
   SendOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage } from "../api";
+import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { VM } from "../api";
 import { useVMStore } from "../stores/vms";
 import { bindInput, connectRdp, sendClipboard, type RdpSessionHandle } from "../utils/rdpConsole";
@@ -20,6 +20,10 @@ const router = useRouter();
 const message = useMessage();
 const vmStore = useVMStore();
 
+// 浏览器远程桌面依赖网页服务端的中转端点，桌面端没有对应绑定。
+// 这个路由在两端都注册了，桌面端直接访问会因缺少 CheckVMConsole 而报错，
+// 所以这里显式拦下并引导用户改用 VMConnect。
+const desktopMode = !isBrowserMode;
 const vmName = computed(() => String(route.query.vm ?? ""));
 const networkName = computed(() => {
   const value = route.query.network;
@@ -77,6 +81,11 @@ const remember = ref(false);
 const STORAGE_KEY = "hvvm-rdp-credentials";
 
 onMounted(async () => {
+  // 桌面端没有浏览器远程桌面的中转端点，直接提示改用 VMConnect。
+  if (desktopMode) {
+    loading.value = false;
+    return;
+  }
   if (!vmName.value) {
     loading.value = false;
     void vmStore.fetch();
@@ -179,6 +188,11 @@ function preferredDesktopSize(): { width: number; height: number } {
 }
 
 async function connect() {
+  if (desktopMode) {
+    // 桌面端没有 CheckVMConsole 绑定，走到这里会抛 TypeError 并白屏。
+    connectError.value = "浏览器远程桌面只能在网页端使用，桌面端请点「连接控制台」打开 VMConnect。";
+    return;
+  }
   if (!canvas.value || !vm.value) return;
   connectError.value = "";
   connecting.value = true;
@@ -330,7 +344,19 @@ function backToList() {
 
 <template>
   <div class="console-page">
+    <div v-if="desktopMode" class="panel">
+      <div class="card-title">浏览器远程桌面仅在网页端可用</div>
+      <p class="form-hint" style="margin-top: 8px; line-height: 1.8">
+        桌面应用请使用「连接控制台」打开 VMConnect，它支持剪贴板、驱动器重定向和高分辨率。
+        如果希望不安装客户端就能操作虚拟机，请用浏览器打开网页控制台（默认地址
+        http://127.0.0.1:17890 ），登录后进入「远程桌面」。
+      </p>
+      <n-button size="small" style="margin-top: 14px" @click="backToList">
+        返回虚拟机列表
+      </n-button>
+    </div>
     <PageHeader
+      v-if="!desktopMode"
       :title="vmName ? `远程桌面 · ${vmName}` : '远程桌面'"
       subtitle="直接在浏览器里操作虚拟机桌面，无需安装远程桌面客户端"
     >

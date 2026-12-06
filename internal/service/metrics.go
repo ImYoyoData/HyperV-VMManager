@@ -178,8 +178,10 @@ func (s *metricStore) status() (time.Time, string) {
 func (s *metricStore) markRun(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastRun = time.Now()
 	if err == nil {
+		// 只有成功采样才推进"更新时间"。否则采样一直失败时，
+		// 前端会显示"刚刚更新 + 错误"，把持续故障误判成瞬时抖动。
+		s.lastRun = time.Now()
 		s.lastErr = ""
 	}
 }
