@@ -147,6 +147,16 @@ func (f *fakeBackend) GetAllVMMetrics() map[string]hyperv.VMMetric {
 	}
 }
 
+func (f *fakeBackend) GetHostMetrics() []hyperv.HostMetric {
+	return []hyperv.HostMetric{
+		{Timestamp: "2026-12-06T10:00:00Z", CPUUsagePercent: 20, MemoryTotalMB: 32768, MemoryUsedMB: 8192},
+	}
+}
+
+func (f *fakeBackend) GetLatestHostMetric() *hyperv.HostMetric {
+	return &hyperv.HostMetric{Timestamp: "2026-12-06T10:00:00Z", CPUUsagePercent: 20}
+}
+
 func (f *fakeBackend) GetMetricsStatus() (string, string) {
 	return "2026-12-06T10:00:00Z", ""
 }

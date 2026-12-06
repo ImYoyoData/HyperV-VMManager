@@ -89,6 +89,30 @@ export type {
   HyperVInstallResult,
 };
 
+/** 宿主机资源采样。 */
+export interface HostMetric {
+  timestamp: string;
+  cpuUsagePercent: number;
+  logicalProcessors: number;
+  memoryTotalMB: number;
+  memoryUsedMB: number;
+  memoryFreeMB: number;
+  memoryUsagePercent: number;
+  diskFreeGB: number;
+  diskTotalGB: number;
+  diskUsagePercent: number;
+  vmCount: number;
+  runningVmCount: number;
+}
+
+/** 宿主机指标响应。 */
+export interface HostMetricsResponse {
+  updatedAt: string;
+  error?: string;
+  latest?: HostMetric | null;
+  samples?: HostMetric[] | null;
+}
+
 /** 单机指标历史响应（HTTP 接口专有，绑定里没有对应类型）。 */
 export interface VMMetricHistory {
   name: string;
@@ -333,6 +357,11 @@ const webService = {
       `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
     ),
   GetAllMetrics: () => webFetch<MetricsStatus>("/metrics"),
+  // 与 Wails 绑定保持一致：只返回采样数组。
+  GetHostMetrics: async (): Promise<HostMetric[]> => {
+    const data = await webFetch<HostMetricsResponse>("/host/metrics");
+    return data.samples ?? [];
+  },
   // 与 Wails 绑定保持一致：只返回采样数组，状态信息用 GetMetricsStatus 单独取。
   GetVMMetrics: async (name: string) => {
     const result = await webFetch<VMMetricHistory>(`/vms/${segment(name)}/metrics`);

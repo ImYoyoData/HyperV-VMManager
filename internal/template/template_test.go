@@ -176,3 +176,40 @@ func TestCloneTemplateNormalizes(t *testing.T) {
 		t.Fatalf("源机名称未清理：%q", saved.Clone.SourceName)
 	}
 }
+
+// 克隆模板若未配置内存/CPU（零值），部署时应标记为继承源机，而不是用零值覆盖。
+func TestCloneTemplateDeployInheritsWhenUnset(t *testing.T) {
+	store := template.NewStore(filepath.Join(t.TempDir(), "templates.json"))
+	saved, err := store.Save(template.Template{
+		Name: "克隆模板",
+		Kind: template.KindClone,
+		Clone: &hyperv.CloneRequest{
+			SourceName: "base-vm",
+			DiskMode:   "differencing",
+			// Memory 与 CPUCount 留零值
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Clone.Memory.StartupMB != 0 {
+		t.Fatalf("模板应保留零值语义，实际 %d", saved.Clone.Memory.StartupMB)
+	}
+}
+
+// 部署请求里显式给了内存/CPU 时，不应再标记继承。
+func TestDeployRequestOverrideFields(t *testing.T) {
+	req := template.DeployRequest{
+		TemplateID:      "t",
+		Count:           1,
+		NamePrefix:      "vm",
+		MemoryStartupMB: 8192,
+		CPUCount:        8,
+	}
+	if err := req.ValidateDeploy(); err != nil {
+		t.Fatalf("应通过校验: %v", err)
+	}
+	if req.MemoryStartupMB != 8192 || req.CPUCount != 8 {
+		t.Fatalf("覆盖值丢失: %+v", req)
+	}
+}

@@ -100,6 +100,8 @@ type Backend interface {
 
 	GetVMMetrics(name string) []hyperv.VMMetric
 	GetAllVMMetrics() map[string]hyperv.VMMetric
+	GetHostMetrics() []hyperv.HostMetric
+	GetLatestHostMetric() *hyperv.HostMetric
 	GetMetricsStatus() (string, string)
 
 	ListTemplates() []template.Template
@@ -567,6 +569,15 @@ func (s *Server) routes() http.Handler {
 			"updatedAt": updatedAt,
 			"error":     errText,
 			"items":     latest,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/host/metrics", func(w http.ResponseWriter, r *http.Request) {
+		updatedAt, errText := s.backend.GetMetricsStatus()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"updatedAt": updatedAt,
+			"error":     errText,
+			"latest":    s.backend.GetLatestHostMetric(),
+			"samples":   s.backend.GetHostMetrics(),
 		})
 	})
 	mux.HandleFunc("GET /api/v1/vms/{name}/metrics", func(w http.ResponseWriter, r *http.Request) {

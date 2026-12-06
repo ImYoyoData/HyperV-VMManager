@@ -263,6 +263,14 @@ function openDeploy(item: VMTemplate) {
   showDeploy.value = true;
 }
 
+/** 根据模板类型给出"留空会怎样"的说明，避免用户误解。 */
+function inheritHint(field: string): string {
+  if (deployTarget.value?.kind === "clone") {
+    return `留空则沿用基准机的${field}`;
+  }
+  return `留空则沿用模板的${field}`;
+}
+
 /** 预览将要创建的名称，让用户在提交前确认命名规则。 */
 const previewNames = computed(() => {
   const prefix = deployForm.namePrefix.trim() || "vm";
@@ -516,7 +524,16 @@ function templateSummary(item: VMTemplate): string {
             v-model:value="deployForm.memoryStartupMB"
             :min="0"
             :step="512"
-            placeholder="0 表示沿用模板"
+            :placeholder="inheritHint('内存')"
+            style="width: 100%"
+          />
+        </n-form-item>
+        <n-form-item label="覆盖 CPU 核数（可选）">
+          <n-input-number
+            v-model:value="deployForm.cpuCount"
+            :min="0"
+            :max="128"
+            :placeholder="inheritHint('CPU')"
             style="width: 100%"
           />
         </n-form-item>

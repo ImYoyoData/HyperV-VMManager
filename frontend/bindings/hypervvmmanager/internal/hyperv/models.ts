@@ -50,6 +50,12 @@ export interface CloneRequest {
     "cpuCount": number;
     "switchName": string;
     "bandwidthMbps": number;
+
+    /**
+     * InheritSource 为 true 时，克隆后不修改内存与 CPU，沿用源虚拟机配置。
+     * 模板部署和"只复制、不改配置"的场景使用它，避免零值把源机配置覆盖掉。
+     */
+    "inheritSource"?: boolean;
 }
 
 /**
@@ -392,6 +398,66 @@ export interface HostInfo {
     "termServiceStatus": string;
     "isAdmin": boolean;
     "moduleAvailable": boolean;
+}
+
+/**
+ * HostMetric 是宿主机在某一时刻的资源使用快照。
+ * 
+ * 与 VMMetric 分开：宿主机指标用于判断"整机还能不能再开一台虚拟机"，
+ * 字段含义与单机指标不同（例如内存是已用/总量，而不是分配/需求）。
+ */
+export interface HostMetric {
+    /**
+     * Timestamp 是采样时间（RFC3339）。
+     */
+    "timestamp": string;
+
+    /**
+     * CPUUsagePercent 是整机 CPU 使用率（0-100）。
+     */
+    "cpuUsagePercent": number;
+
+    /**
+     * LogicalProcessors 是逻辑处理器数量，用于说明并发上限。
+     */
+    "logicalProcessors": number;
+
+    /**
+     * MemoryTotalMB 是物理内存总量。
+     */
+    "memoryTotalMB": number;
+
+    /**
+     * MemoryUsedMB 是已用物理内存。
+     */
+    "memoryUsedMB": number;
+
+    /**
+     * MemoryFreeMB 是可用物理内存。
+     */
+    "memoryFreeMB": number;
+
+    /**
+     * MemoryUsagePercent 是内存使用率。
+     */
+    "memoryUsagePercent": number;
+
+    /**
+     * DiskFreeGB / DiskTotalGB 是系统盘空间。
+     */
+    "diskFreeGB": number;
+    "diskTotalGB": number;
+
+    /**
+     * DiskUsagePercent 是系统盘使用率。
+     */
+    "diskUsagePercent": number;
+
+    /**
+     * VMCount / RunningVMCount 是虚拟机数量统计。
+     */
+    "vmCount": number;
+    "runningVmCount": number;
 }
 
 /**

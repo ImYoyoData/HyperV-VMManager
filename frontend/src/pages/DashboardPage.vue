@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useMessage } from "naive-ui";
 import { useRouter } from "vue-router";
 import {
@@ -20,6 +20,8 @@ import StatCard from "../components/StatCard.vue";
 import TaskKindTag from "../components/TaskKindTag.vue";
 import TaskStatusTag from "../components/TaskStatusTag.vue";
 import VmStateTag from "../components/VmStateTag.vue";
+import { HyperVService, errorMessage } from "../api";
+import type { HostMetric } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
@@ -60,7 +62,83 @@ async function refreshAll(options: { silent?: boolean } = {}) {
 
 onMounted(() => {
   void refreshAll({ silent: true });
+  void loadHostMetrics();
+  startHostMetricPolling();
 });
+
+onBeforeUnmount(() => {
+  if (hostMetricTimer) clearInterval(hostMetricTimer);
+});
+
+// ---------- 宿主机资源 ----------
+const hostMetric = ref<HostMetric | null>(null);
+const hostMetricSamples = ref<HostMetric[]>([]);
+const hostMetricsUpdatedAt = ref("");
+const hostMetricsError = ref("");
+let hostMetricTimer: ReturnType<typeof setInterval> | undefined;
+
+/** 把采样序列转成 SVG 折线路径（y 轴向下，100% 在顶部）。 */
+function buildTrendPath(values: number[]): string {
+  if (values.length < 2) return "";
+  const width = 300;
+  const height = 56;
+  const step = width / (values.length - 1);
+  return values
+    .map((value, index) => {
+      const clamped = Math.min(Math.max(value, 0), 100);
+      const x = (index * step).toFixed(1);
+      const y = (height - (clamped / 100) * height).toFixed(1);
+      return `${index === 0 ? "M" : "L"}${x},${y}`;
+    })
+    .join(" ");
+}
+
+const hostTrendPaths = computed(() => {
+  const samples = hostMetricSamples.value;
+  return {
+    cpu: buildTrendPath(samples.map((s) => s.cpuUsagePercent)),
+    memory: buildTrendPath(samples.map((s) => s.memoryUsagePercent)),
+  };
+});
+
+/** 负载分级，用于给数字和进度条上色。 */
+function loadLevel(value: number, warn: number, danger: number): string {
+  if (value >= danger) return "level-danger";
+  if (value >= warn) return "level-warn";
+  return "level-ok";
+}
+
+function formatClock(value: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+async function loadHostMetrics() {
+  try {
+    const samples = (await HyperVService.GetHostMetrics()) ?? [];
+    hostMetricSamples.value = samples;
+    const latest = samples[samples.length - 1];
+    hostMetric.value = latest ?? null;
+    hostMetricsUpdatedAt.value = formatClock(latest?.timestamp ?? "");
+    hostMetricsError.value = "";
+  } catch (err) {
+    hostMetricsError.value = errorMessage(err);
+  }
+}
+
+function startHostMetricPolling() {
+  if (hostMetricTimer) clearInterval(hostMetricTimer);
+  hostMetricTimer = setInterval(() => {
+    if (document.hidden) return;
+    void loadHostMetrics();
+  }, 5000);
+}
 
 /** 数据是否真的加载过；未加载时不能把 0 当成“没有虚拟机”。 */
 const vmLoaded = computed(() => Boolean(vmStore.lastUpdated));
@@ -180,6 +258,111 @@ const stateSummary = computed(() => {
         <n-icon :component="ListOutline" />
       </template>
     </StatCard>
+  </div>
+
+  <div class="panel host-metric-panel">
+    <div class="panel-header">
+      <div>
+        <div class="card-title">主机资源</div>
+        <div class="card-subtitle">
+          每 5 秒采样，用来判断这台机器还能不能再开虚拟机
+        </div>
+      </div>
+      <div class="spacer"></div>
+      <span v-if="hostMetricsUpdatedAt" class="cell-muted">
+        更新于 {{ hostMetricsUpdatedAt }}
+      </span>
+    </div>
+
+    <div v-if="hostMetricsError" class="form-hint" style="color: var(--warning)">
+      {{ hostMetricsError }}
+    </div>
+
+    <div v-if="!hostMetric" class="form-hint">
+      还没有宿主机采样数据，启动后几秒内会自动采集。
+    </div>
+    <template v-else>
+      <div class="host-metric-grid">
+        <div class="host-metric-card">
+          <div class="metric-label">CPU</div>
+          <div class="metric-big" :class="loadLevel(hostMetric.cpuUsagePercent, 70, 90)">
+            {{ hostMetric.cpuUsagePercent.toFixed(1) }}%
+          </div>
+          <div class="metric-bar">
+            <div
+              class="metric-bar-fill"
+              :class="loadLevel(hostMetric.cpuUsagePercent, 70, 90)"
+              :style="{ width: Math.min(hostMetric.cpuUsagePercent, 100) + '%' }"
+            ></div>
+          </div>
+          <div class="metric-hint">{{ hostMetric.logicalProcessors }} 个逻辑处理器</div>
+        </div>
+
+        <div class="host-metric-card">
+          <div class="metric-label">内存</div>
+          <div class="metric-big" :class="loadLevel(hostMetric.memoryUsagePercent, 80, 92)">
+            {{ hostMetric.memoryUsagePercent.toFixed(0) }}%
+          </div>
+          <div class="metric-bar">
+            <div
+              class="metric-bar-fill"
+              :class="loadLevel(hostMetric.memoryUsagePercent, 80, 92)"
+              :style="{ width: Math.min(hostMetric.memoryUsagePercent, 100) + '%' }"
+            ></div>
+          </div>
+          <div class="metric-hint">
+            已用 {{ formatMB(hostMetric.memoryUsedMB) }} / 共
+            {{ formatMB(hostMetric.memoryTotalMB) }}，可用
+            {{ formatMB(hostMetric.memoryFreeMB) }}
+          </div>
+        </div>
+
+        <div class="host-metric-card">
+          <div class="metric-label">系统盘</div>
+          <div class="metric-big" :class="loadLevel(hostMetric.diskUsagePercent, 85, 95)">
+            {{ hostMetric.diskUsagePercent.toFixed(0) }}%
+          </div>
+          <div class="metric-bar">
+            <div
+              class="metric-bar-fill"
+              :class="loadLevel(hostMetric.diskUsagePercent, 85, 95)"
+              :style="{ width: Math.min(hostMetric.diskUsagePercent, 100) + '%' }"
+            ></div>
+          </div>
+          <div class="metric-hint">
+            可用 {{ hostMetric.diskFreeGB.toFixed(1) }} GB / 共
+            {{ hostMetric.diskTotalGB.toFixed(0) }} GB
+          </div>
+        </div>
+
+        <div class="host-metric-card">
+          <div class="metric-label">虚拟机</div>
+          <div class="metric-big">{{ hostMetric.runningVmCount }}<span class="metric-unit">/ {{ hostMetric.vmCount }}</span></div>
+          <div class="metric-hint">运行中 / 总数</div>
+        </div>
+      </div>
+
+      <div v-if="hostTrendPaths.cpu" class="host-trends">
+        <div class="host-trend">
+          <div class="metric-label">CPU 趋势（最近 10 分钟）</div>
+          <svg viewBox="0 0 300 56" preserveAspectRatio="none" class="trend-svg">
+            <line x1="0" y1="14" x2="300" y2="14" class="chart-grid" />
+            <line x1="0" y1="28" x2="300" y2="28" class="chart-grid" />
+            <line x1="0" y1="42" x2="300" y2="42" class="chart-grid" />
+            <path :d="hostTrendPaths.cpu" class="trend-line trend-cpu" />
+          </svg>
+        </div>
+        <div class="host-trend">
+          <div class="metric-label">内存趋势</div>
+          <svg viewBox="0 0 300 56" preserveAspectRatio="none" class="trend-svg">
+            <line x1="0" y1="14" x2="300" y2="14" class="chart-grid" />
+            <line x1="0" y1="28" x2="300" y2="28" class="chart-grid" />
+            <line x1="0" y1="42" x2="300" y2="42" class="chart-grid" />
+            <path :d="hostTrendPaths.memory" class="trend-line trend-memory" />
+          </svg>
+        </div>
+      </div>
+    </template>
   </div>
 
   <div class="dashboard-grid">
@@ -455,5 +638,135 @@ const stateSummary = computed(() => {
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
   font-size: 12px;
+}
+
+/* ---------- 宿主机资源 ---------- */
+.host-metric-panel {
+  margin-bottom: 18px;
+}
+
+.host-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+.host-metric-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--surface-inset);
+}
+
+.metric-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.metric-big {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
+}
+
+.metric-big.level-warn {
+  color: var(--warning);
+}
+
+.metric-big.level-danger {
+  color: var(--danger);
+}
+
+.metric-unit {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 3px;
+}
+
+.metric-bar {
+  margin-top: 8px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+
+.metric-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.metric-bar-fill.level-ok {
+  background: var(--success);
+}
+
+.metric-bar-fill.level-warn {
+  background: var(--warning);
+}
+
+.metric-bar-fill.level-danger {
+  background: var(--danger);
+}
+
+.metric-hint {
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.host-trends {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.host-trend {
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-inset);
+}
+
+.trend-svg {
+  width: 100%;
+  height: 56px;
+  display: block;
+  margin-top: 4px;
+}
+
+.chart-grid {
+  stroke: var(--border-soft);
+  stroke-width: 0.5;
+}
+
+.trend-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.trend-cpu {
+  stroke: var(--primary);
+}
+
+.trend-memory {
+  stroke: var(--success);
+}
+
+@media (max-width: 720px) {
+  .host-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .host-trends {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

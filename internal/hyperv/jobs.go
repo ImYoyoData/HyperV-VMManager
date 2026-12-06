@@ -17,13 +17,17 @@ func report(progress ProgressFunc, percent int, step string) {
 
 const applySettingsScript = `
 $vm = Get-VM -Name $opts.name -ErrorAction Stop
-$mem = $opts.memory
-if ([bool]$mem.dynamic) {
-  Set-VMMemory -VM $vm -DynamicMemoryEnabled $true -StartupBytes ([int64]$mem.startupMB * 1MB) -MinimumBytes ([int64]$mem.minimumMB * 1MB) -MaximumBytes ([int64]$mem.maximumMB * 1MB) -ErrorAction Stop
-} else {
-  Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$mem.startupMB * 1MB) -ErrorAction Stop
+# inheritSource 为 true 时沿用源机内存与 CPU，跳过覆盖（模板部署用）。
+$inherit = [bool]$opts.inheritSource
+if (-not $inherit) {
+  $mem = $opts.memory
+  if ([bool]$mem.dynamic) {
+    Set-VMMemory -VM $vm -DynamicMemoryEnabled $true -StartupBytes ([int64]$mem.startupMB * 1MB) -MinimumBytes ([int64]$mem.minimumMB * 1MB) -MaximumBytes ([int64]$mem.maximumMB * 1MB) -ErrorAction Stop
+  } else {
+    Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$mem.startupMB * 1MB) -ErrorAction Stop
+  }
+  Set-VMProcessor -VM $vm -Count ([int]$opts.cpuCount) -ErrorAction Stop
 }
-Set-VMProcessor -VM $vm -Count ([int]$opts.cpuCount) -ErrorAction Stop
 $adapters = @(Get-VMNetworkAdapter -VMName $opts.name)
 if ($null -ne $opts.nestedVirtualization) {
   $enableNested = [bool]$opts.nestedVirtualization
@@ -223,6 +227,7 @@ func (c *Client) Clone(ctx context.Context, req CloneRequest, progress ProgressF
 			"bandwidthMbps":        req.BandwidthMbps,
 			"resetMacAddress":      true,
 			"nestedVirtualization": req.NestedVirtualization,
+			"inheritSource":        req.InheritSource,
 		}
 		if err := c.run(ctx, applySettingsScript, applyOpts, nil); err != nil {
 			return fmt.Errorf("新虚拟机已创建，但应用配置失败: %w", err)

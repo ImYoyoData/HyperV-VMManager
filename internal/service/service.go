@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	appVersion   = "0.10.1"
+	appVersion   = "0.11.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -102,7 +102,7 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 		profileRunners:  map[string]*tunnel.Runner{},
 		profileConfigs:  map[string]settings.TunnelProfile{},
 		templateStore:   template.NewStore(filepath.Join(store.DataDir(), "templates.json")),
-		metrics:         newMetricStore(),
+		metrics:         newMetricStore(filepath.Join(store.DataDir(), "metrics-history.json")),
 		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
 		forwardStatuses: map[string]portforward.Status{},
 	}

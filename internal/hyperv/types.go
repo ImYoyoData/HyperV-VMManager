@@ -235,6 +235,9 @@ type CloneRequest struct {
 	CPUCount             int           `json:"cpuCount"`
 	SwitchName           string        `json:"switchName"`
 	BandwidthMbps        int           `json:"bandwidthMbps"`
+	// InheritSource 为 true 时，克隆后不修改内存与 CPU，沿用源虚拟机配置。
+	// 模板部署和"只复制、不改配置"的场景使用它，避免零值把源机配置覆盖掉。
+	InheritSource bool `json:"inheritSource,omitempty"`
 }
 
 // CreateRequest 对应新建虚拟机向导的完整参数。

@@ -180,6 +180,20 @@ export function GetHostInfo(): $CancellablePromise<hyperv$0.HostInfo | null> {
 }
 
 /**
+ * GetHostMetrics 返回宿主机最近 10 分钟的资源采样。
+ */
+export function GetHostMetrics(): $CancellablePromise<hyperv$0.HostMetric[] | null> {
+    return $Call.ByID(2888041805);
+}
+
+/**
+ * GetLatestHostMetric 返回宿主机最新采样；还没采到数据时返回 nil。
+ */
+export function GetLatestHostMetric(): $CancellablePromise<hyperv$0.HostMetric | null> {
+    return $Call.ByID(2963572355);
+}
+
+/**
  * GetMetricsStatus 返回最近一次采样时间与错误，前端据此显示"数据过期"。
  */
 export function GetMetricsStatus(): $CancellablePromise<[string, string]> {

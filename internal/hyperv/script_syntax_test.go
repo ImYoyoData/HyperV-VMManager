@@ -30,6 +30,8 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		"portproxy-list": buildScript(portProxyFunctions+listPortProxyScript, true),
 		"portproxy-set":  buildScript(portProxyFunctions+applyPortProxyScript, true),
 		"switch-list":    buildScript(listSwitchesScript, true),
+		"host-metrics":    buildScript(hostMetricScript, true),
+		"vm-metrics":      buildScript(metricsScript, true),
 		"checkpoint-list": buildScript(listCheckpointsScript, true),
 		"checkpoint-act":  buildScript(checkpointActionScript, true),
 	}

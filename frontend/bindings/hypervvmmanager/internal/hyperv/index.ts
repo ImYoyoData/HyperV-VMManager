@@ -21,6 +21,7 @@ export type {
     HostCapabilities,
     HostCapacity,
     HostInfo,
+    HostMetric,
     HostNetworkAdapter,
     HyperVInstallResult,
     IntegrationService,

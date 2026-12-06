@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/template"
 )
@@ -118,6 +119,30 @@ func (s *HyperVService) deployOne(item template.Template, req template.DeployReq
 		clone.NewName = name
 		if dir := strings.TrimSpace(req.Directory); dir != "" {
 			clone.TargetDirectory = dir
+		}
+		// 模板里的内存/CPU 是零值时，说明没有显式配置：沿用源机。
+		// 只有调用方明确要覆盖时才写死数值，避免零值把源机配置冲掉。
+		if req.MemoryStartupMB > 0 {
+			clone.Memory = hyperv.MemoryOptions{
+				StartupMB: req.MemoryStartupMB,
+				Dynamic:   false,
+				MinimumMB: req.MemoryStartupMB,
+				MaximumMB: req.MemoryStartupMB,
+			}
+			clone.InheritSource = false
+		} else if clone.Memory.StartupMB <= 0 {
+			clone.InheritSource = true
+		}
+		if req.CPUCount > 0 {
+			clone.CPUCount = req.CPUCount
+			clone.InheritSource = false
+		}
+		if clone.InheritSource {
+			// 继承模式下这两项不会被使用，但保持非零避免下游校验失败。
+			clone.Memory = hyperv.MemoryOptions{
+				StartupMB: 1024, MinimumMB: 512, MaximumMB: 1024,
+			}
+			clone.CPUCount = 1
 		}
 		task, err := s.SubmitClone(clone)
 		if err != nil {
