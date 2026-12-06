@@ -45,7 +45,7 @@ const saving = ref(false);
 const form = reactive({
   name: "",
   description: "",
-  kind: "create" as "create" | "clone",
+  kind: "create" as string,
   // 新建类
   generation: 2,
   directory: "",
@@ -99,7 +99,7 @@ function openEdit(item: VMTemplate) {
   editing.value = item;
   form.name = item.name;
   form.description = item.description ?? "";
-  form.kind = item.kind;
+  form.kind = item.kind === "clone" ? "clone" : "create";
   if (item.kind === "create" && item.create) {
     form.generation = item.create.generation;
     form.directory = item.create.directory;
@@ -267,7 +267,8 @@ async function deploy() {
   deploying.value = true;
   deployError.value = "";
   try {
-    const result = await HyperVService.DeployTemplate(item.id, {
+    const result = await HyperVService.DeployTemplate({
+      templateId: item.id,
       count: deployForm.count,
       namePrefix: deployForm.namePrefix.trim(),
       directory: deployForm.directory.trim() || undefined,
@@ -275,14 +276,18 @@ async function deploy() {
       memoryStartupMB: deployForm.memoryStartupMB || undefined,
       cpuCount: deployForm.cpuCount || undefined,
     });
+    if (!result) {
+      deployError.value = "服务端没有返回部署结果";
+      return;
+    }
     deployResult.value = result;
     void taskStore.fetch();
-    if (result.errors.length === 0) {
-      message.success(`已提交 ${result.tasks.length} 个创建任务，正在并行执行`);
+    const tasks = result.tasks ?? [];
+    const errors = result.errors ?? [];
+    if (errors.length === 0) {
+      message.success(`已提交 ${tasks.length} 个创建任务，正在并行执行`);
     } else {
-      message.warning(
-        `成功 ${result.tasks.length} 台，失败 ${result.errors.length} 台，请查看下方明细`
-      );
+      message.warning(`成功 ${tasks.length} 台，失败 ${errors.length} 台，请查看下方明细`);
     }
   } catch (err) {
     deployError.value = errorMessage(err);
@@ -509,10 +514,10 @@ function templateSummary(item: VMTemplate): string {
 
     <div v-if="deployResult" class="deploy-result">
       <div class="deploy-result-head">
-        成功 {{ deployResult.tasks.length }} 台，失败 {{ deployResult.errors.length }} 台
+        成功 {{ (deployResult.tasks ?? []).length }} 台，失败 {{ (deployResult.errors ?? []).length }} 台
       </div>
-      <div v-if="deployResult.errors.length > 0" class="deploy-error-list">
-        <div v-for="err in deployResult.errors" :key="err.name" class="deploy-error-row">
+      <div v-if="(deployResult.errors ?? []).length > 0" class="deploy-error-list">
+        <div v-for="err in deployResult.errors ?? []" :key="err.name" class="deploy-error-row">
           <span class="mono-text">{{ err.name }}</span>
           <span class="cell-muted">{{ err.reason }}</span>
         </div>

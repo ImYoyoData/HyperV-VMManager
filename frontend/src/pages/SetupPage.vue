@@ -150,6 +150,10 @@ function installHyperV() {
       installing.value = true;
       try {
         const result = await HyperVService.InstallHyperV(false);
+        if (!result) {
+          message.error("服务端没有返回安装结果");
+          return;
+        }
         if (result.needsReboot) {
           dialog.success({
             title: "组件已安装，需要重启",

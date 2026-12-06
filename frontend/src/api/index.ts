@@ -30,6 +30,13 @@ import type {
   TunnelProfileProxy,
 } from "../../bindings/hypervvmmanager/internal/settings/models";
 import type { Status as APIStatus } from "../../bindings/hypervvmmanager/internal/httpapi/models";
+import type { VMMetric } from "../../bindings/hypervvmmanager/internal/hyperv/models";
+import type {
+  Template as VMTemplate,
+  DeployRequest,
+  DeployResult,
+} from "../../bindings/hypervvmmanager/internal/template/models";
+import type { HyperVInstallResult } from "../../bindings/hypervvmmanager/internal/hyperv/models";
 import type {
   Status as TunnelStatus,
   ParsedConfig as TunnelParsedConfig,
@@ -75,7 +82,27 @@ export type {
   CreateNATRequest,
   NATStaticMappingRequest,
   RemoveNATStaticMappingRequest,
+  VMMetric,
+  VMTemplate,
+  DeployRequest,
+  DeployResult,
+  HyperVInstallResult,
 };
+
+/** 单机指标历史响应（HTTP 接口专有，绑定里没有对应类型）。 */
+export interface VMMetricHistory {
+  name: string;
+  updatedAt: string;
+  error?: string;
+  samples: VMMetric[] | null;
+}
+
+/** 全机最新采样响应。 */
+export interface MetricsStatus {
+  updatedAt: string;
+  error?: string;
+  items?: Record<string, VMMetric>;
+}
 
 export interface DirectoryEntry {
   name: string;
@@ -88,68 +115,6 @@ export interface DirectoryListing {
   path: string;
   parent: string;
   entries: DirectoryEntry[];
-}
-
-/** 虚拟机资源使用采样。 */
-export interface VMMetric {
-  timestamp: string;
-  cpuUsagePercent: number;
-  memoryAssignedMB: number;
-  memoryDemandMB: number;
-  memoryUsagePercent: number;
-  networkInBytes: number;
-  networkOutBytes: number;
-  diskReadBytes: number;
-  diskWriteBytes: number;
-  uptimeSeconds: number;
-  state: string;
-}
-
-export interface MetricsStatus {
-  updatedAt: string;
-  error?: string;
-  items?: Record<string, VMMetric>;
-}
-
-export interface VMMetricHistory {
-  name: string;
-  updatedAt: string;
-  error?: string;
-  samples: VMMetric[] | null;
-}
-
-/** 虚拟机模板。 */
-export interface VMTemplate {
-  id: string;
-  name: string;
-  description?: string;
-  kind: "create" | "clone";
-  create?: CreateRequest | null;
-  clone?: CloneRequest | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DeployRequest {
-  count: number;
-  namePrefix: string;
-  directory?: string;
-  startAfterCreate?: boolean;
-  memoryStartupMB?: number;
-  cpuCount?: number;
-}
-
-export interface DeployResult {
-  total: number;
-  tasks: { taskId: string; name: string }[];
-  errors: { name: string; reason: string }[];
-}
-
-export interface HyperVInstallResult {
-  ok: boolean;
-  needsReboot: boolean;
-  message: string;
-  restarted?: boolean;
 }
 
 /** 虚拟机快照（检查点）。 */
@@ -368,15 +333,18 @@ const webService = {
       `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
     ),
   GetAllMetrics: () => webFetch<MetricsStatus>("/metrics"),
-  GetVMMetrics: (name: string) =>
-    webFetch<VMMetricHistory>(`/vms/${segment(name)}/metrics`),
+  // 与 Wails 绑定保持一致：只返回采样数组，状态信息用 GetMetricsStatus 单独取。
+  GetVMMetrics: async (name: string) => {
+    const result = await webFetch<VMMetricHistory>(`/vms/${segment(name)}/metrics`);
+    return result.samples ?? [];
+  },
 
   ListTemplates: () => listItems<VMTemplate>("/templates"),
   SaveTemplate: (item: VMTemplate) => postJSON<VMTemplate>("/templates", item),
   RemoveTemplate: (id: string) =>
     webFetch(`/templates/${segment(id)}`, { method: "DELETE" }),
-  DeployTemplate: (id: string, req: DeployRequest) =>
-    postJSON<DeployResult>(`/templates/${segment(id)}/deploy`, req),
+  DeployTemplate: (req: DeployRequest) =>
+    postJSON<DeployResult>(`/templates/${segment(req.templateId)}/deploy`, req),
 
   InstallHyperV: (restart: boolean) =>
     postJSON<HyperVInstallResult>("/environment/install-hyperv", { restart }),
@@ -528,12 +496,6 @@ export const HyperVService = (
   CheckVMConsole(name: string, network?: string): Promise<{ address: string; port: number }>;
   RefreshEnvironmentStatus(): Promise<EnvironmentStatus>;
   GetAllMetrics(): Promise<MetricsStatus>;
-  GetVMMetrics(name: string): Promise<VMMetricHistory>;
-  ListTemplates(): Promise<VMTemplate[]>;
-  SaveTemplate(item: VMTemplate): Promise<VMTemplate>;
-  RemoveTemplate(id: string): Promise<void>;
-  DeployTemplate(id: string, req: DeployRequest): Promise<DeployResult>;
-  InstallHyperV(restart: boolean): Promise<HyperVInstallResult>;
   ListCheckpoints(name: string): Promise<Checkpoint[]>;
   SubmitCheckpoint(
     name: string,

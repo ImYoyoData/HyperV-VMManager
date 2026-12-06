@@ -505,11 +505,13 @@ function formatBytes(value: number): string {
 
 async function loadMetrics(vmName: string) {
   try {
-    const history = await HyperVService.GetVMMetrics(vmName);
+    const samples = await HyperVService.GetVMMetrics(vmName);
     if (selectedName.value !== vmName) return;
-    metricSamples.value = history.samples ?? [];
-    metricsUpdatedAt.value = history.updatedAt ?? "";
-    metricsError.value = history.error ?? "";
+    metricSamples.value = samples ?? [];
+    // 用最后一个采样的时间作为"更新于"，避免再请求一次状态接口。
+    const last = metricSamples.value[metricSamples.value.length - 1];
+    metricsUpdatedAt.value = last?.timestamp ?? "";
+    metricsError.value = "";
   } catch (err) {
     if (selectedName.value === vmName) {
       metricsError.value = errorMessage(err);

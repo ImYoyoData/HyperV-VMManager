@@ -27,6 +27,9 @@ import * as settings$0 from "../settings/models.js";
 import * as tasks$0 from "../tasks/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as template$0 from "../template/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as tunnel$0 from "../tunnel/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
@@ -105,10 +108,24 @@ export function DeleteAPIKeyWeb(id: string): $CancellablePromise<void> {
 }
 
 /**
+ * DeployTemplate 从模板批量创建虚拟机，每台生成一个独立任务。
+ */
+export function DeployTemplate(req: template$0.DeployRequest): $CancellablePromise<template$0.DeployResult | null> {
+    return $Call.ByID(1327596871, req);
+}
+
+/**
  * GetAPIStatus 返回 HTTP API 状态。
  */
 export function GetAPIStatus(): $CancellablePromise<httpapi$0.Status> {
     return $Call.ByID(782810132);
+}
+
+/**
+ * GetAllVMMetrics 返回所有虚拟机的最新采样，供列表和总览使用。
+ */
+export function GetAllVMMetrics(): $CancellablePromise<{ [_ in string]?: hyperv$0.VMMetric } | null> {
+    return $Call.ByID(3597353801);
 }
 
 /**
@@ -142,6 +159,7 @@ export function GetEnhancedSessionStatus(): $CancellablePromise<hyperv$0.Enhance
 
 /**
  * GetEnvironmentStatus 检查 Windows 版本、虚拟化、Hyper-V 组件与增强会话。
+ * 结果会缓存 30 秒，避免每次进入页面都跑一遍较慢的 PowerShell。
  */
 export function GetEnvironmentStatus(): $CancellablePromise<hyperv$0.EnvironmentStatus | null> {
     return $Call.ByID(619197725);
@@ -159,6 +177,13 @@ export function GetHostCapacity(): $CancellablePromise<hyperv$0.HostCapacity | n
  */
 export function GetHostInfo(): $CancellablePromise<hyperv$0.HostInfo | null> {
     return $Call.ByID(522113140);
+}
+
+/**
+ * GetMetricsStatus 返回最近一次采样时间与错误，前端据此显示"数据过期"。
+ */
+export function GetMetricsStatus(): $CancellablePromise<[string, string]> {
+    return $Call.ByID(3753094301);
 }
 
 /**
@@ -211,10 +236,27 @@ export function GetVM(name: string): $CancellablePromise<hyperv$0.VM | null> {
 }
 
 /**
+ * GetVMMetrics 返回指定虚拟机的历史采样（最多最近 10 分钟）。
+ */
+export function GetVMMetrics(name: string): $CancellablePromise<hyperv$0.VMMetric[] | null> {
+    return $Call.ByID(211116736, name);
+}
+
+/**
  * GetVersions 返回应用与 Wails 版本。
  */
 export function GetVersions(): $CancellablePromise<[string, string]> {
     return $Call.ByID(414457859);
+}
+
+/**
+ * InstallHyperV 启用 Hyper-V 组件。
+ * 
+ * 这是不可逆的系统操作，调用前前端必须完成明确确认。服务端会再做一次
+ * 前置检查：只有确实未启用时才执行，避免用户误点后对已装好的系统重复操作。
+ */
+export function InstallHyperV(restart: boolean): $CancellablePromise<hyperv$0.HyperVInstallResult | null> {
+    return $Call.ByID(1494421001, restart);
 }
 
 /**
@@ -233,6 +275,13 @@ export function ListAPIKeys(): $CancellablePromise<settings$0.APIKey[] | null> {
 
 export function ListAPIKeysWeb(): $CancellablePromise<settings$0.APIKey[] | null> {
     return $Call.ByID(3637167440);
+}
+
+/**
+ * ListCheckpoints 返回虚拟机的全部快照。
+ */
+export function ListCheckpoints(vmName: string): $CancellablePromise<hyperv$0.Checkpoint[] | null> {
+    return $Call.ByID(2676121849, vmName);
 }
 
 /**
@@ -268,6 +317,13 @@ export function ListSwitches(): $CancellablePromise<hyperv$0.VirtualSwitch[] | n
  */
 export function ListTasks(limit: number): $CancellablePromise<tasks$0.Task[] | null> {
     return $Call.ByID(4283336128, limit);
+}
+
+/**
+ * ListTemplates 返回全部虚拟机模板。
+ */
+export function ListTemplates(): $CancellablePromise<template$0.Template[] | null> {
+    return $Call.ByID(2657440553);
 }
 
 /**
@@ -348,6 +404,13 @@ export function ReconcilePortForwards(): $CancellablePromise<{ [_ in string]?: p
 }
 
 /**
+ * RefreshEnvironmentStatus 跳过缓存重新检查，供“重新检查”按钮调用。
+ */
+export function RefreshEnvironmentStatus(): $CancellablePromise<hyperv$0.EnvironmentStatus | null> {
+    return $Call.ByID(1872968032);
+}
+
+/**
  * RegenerateAPIKeyToken 重新生成 API Key 的 Token。
  */
 export function RegenerateAPIKeyToken(id: string): $CancellablePromise<settings$0.APIKey | null> {
@@ -387,6 +450,13 @@ export function RemoveSwitch(name: string): $CancellablePromise<void> {
 }
 
 /**
+ * RemoveTemplate 删除模板。
+ */
+export function RemoveTemplate(id: string): $CancellablePromise<void> {
+    return $Call.ByID(3326729448, id);
+}
+
+/**
  * RemoveTunnelProfile 删除一条穿透配置并停止对应 frpc 连接。
  */
 export function RemoveTunnelProfile(id: string): $CancellablePromise<settings$0.Settings | null> {
@@ -398,6 +468,15 @@ export function RemoveTunnelProfile(id: string): $CancellablePromise<settings$0.
  */
 export function RemoveTunnelProfileProxy(profileID: string, proxyName: string): $CancellablePromise<settings$0.Settings | null> {
     return $Call.ByID(58028331, profileID, proxyName);
+}
+
+/**
+ * ResolveVMRDPAddress 返回可以直接连接的虚拟机 RDP 地址（host:port）。
+ * 只有运行中、且拿到 IPv4 的虚拟机才可连接；networkName 非空时按虚拟交换机筛选网卡，
+ * 便于多网卡虚拟机选择正确的内网地址。
+ */
+export function ResolveVMRDPAddress(vmName: string, networkName: string): $CancellablePromise<string> {
+    return $Call.ByID(4180246269, vmName, networkName);
 }
 
 /**
@@ -436,6 +515,13 @@ export function SaveSettings(value: settings$0.Settings): $CancellablePromise<se
 }
 
 /**
+ * SaveTemplate 新增或更新模板。
+ */
+export function SaveTemplate(item: template$0.Template): $CancellablePromise<template$0.Template | null> {
+    return $Call.ByID(691128509, item);
+}
+
+/**
  * SaveTunnelProfile 新建或更新一条独立穿透配置（自建 frps 或第三方导入）。
  * 返回保存后的完整设置，便于前端同步 app.settings。
  */
@@ -464,6 +550,13 @@ export function SetEnhancedSession(enabled: boolean): $CancellablePromise<void> 
  */
 export function StartHeadless(): $CancellablePromise<void> {
     return $Call.ByID(2733490685);
+}
+
+/**
+ * SubmitCheckpoint 提交快照任务（创建 / 恢复 / 删除）。
+ */
+export function SubmitCheckpoint(req: hyperv$0.CheckpointRequest): $CancellablePromise<tasks$0.Task | null> {
+    return $Call.ByID(271027324, req);
 }
 
 /**
