@@ -18,6 +18,9 @@ import * as httpapi$0 from "../httpapi/models.js";
 import * as hyperv$0 from "../hyperv/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as lease$0 from "../lease/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as portforward$0 from "../portforward/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -108,6 +111,13 @@ export function DeleteAPIKeyWeb(id: string): $CancellablePromise<void> {
 }
 
 /**
+ * DeployTemplate 按模板批量提交建机任务。
+ * 
+ * 返回值包含成功的任务列表和逐条失败原因：部分失败是常态
+ * （例如名称已被占用），不应该因为一条失败就回滚全部。
+ * 
+ * DeployResult 定义在 template 包，避免 httpapi 依赖 service 造成循环引用。
+ * 
  * DeployTemplate 从模板批量创建虚拟机，每台生成一个独立任务。
  */
 export function DeployTemplate(req: template$0.DeployRequest): $CancellablePromise<template$0.DeployResult | null> {
@@ -194,6 +204,23 @@ export function GetLatestHostMetric(): $CancellablePromise<hyperv$0.HostMetric |
 }
 
 /**
+ * GetLeaseByVM 返回某台虚拟机的租期，便于开通后回查。
+ */
+export function GetLeaseByVM(vmName: string): $CancellablePromise<[lease$0.Lease | null, boolean]> {
+    return $Call.ByID(994388752, vmName);
+}
+
+/**
+ * GetLeaseHealth 返回租期巡检的整体健康状况；空字符串表示正常。
+ * 
+ * 与单条记录的 LastError 不同，这里表示"整个自动回收机制暂时不可用"，
+ * 例如宿主机上读不到虚拟机列表，此时所有租期都不会被处理。
+ */
+export function GetLeaseHealth(): $CancellablePromise<string> {
+    return $Call.ByID(4126450618);
+}
+
+/**
  * GetMetricsStatus 返回最近一次采样时间与错误，前端据此显示"数据过期"。
  */
 export function GetMetricsStatus(): $CancellablePromise<[string, string]> {
@@ -236,7 +263,11 @@ export function GetTunnelProfileStatuses(): $CancellablePromise<{ [_ in string]?
 }
 
 /**
- * GetTunnelStatus 返回内网穿透运行状态。
+ * GetTunnelStatus 返回内网穿透的整体状态。
+ * 
+ * 多配置模型下每条穿透配置有独立的 runner（见 GetTunnelProfileStatuses），
+ * 这个接口把它们的整体情况汇总成一个状态，供只需要"是否在运行"的调用方使用。
+ * 之前这里直接返回一个从未 Apply 过的全局 runner，导致接口恒为未启用。
  */
 export function GetTunnelStatus(): $CancellablePromise<tunnel$0.Status> {
     return $Call.ByID(3563441258);
@@ -267,7 +298,10 @@ export function GetVersions(): $CancellablePromise<[string, string]> {
  * InstallHyperV 启用 Hyper-V 组件。
  * 
  * 这是不可逆的系统操作，调用前前端必须完成明确确认。服务端会再做一次
- * 前置检查：只有确实未启用时才执行，避免用户误点后对已装好的系统重复操作。
+ * 前置检查，但只在"确定不需要修复"时才提前返回：
+ * 功能项显示 Enabled 并不等于可用，安装被中断时功能项仍是启用状态，
+ * 而 vmms 服务与 Hyper-V 模块可能缺失。此时必须继续走 EnableHyperV
+ * 补齐组件，否则用户点"一键启用"只会看到"无需重复安装"，问题永远修不好。
  */
 export function InstallHyperV(restart: boolean): $CancellablePromise<hyperv$0.HyperVInstallResult | null> {
     return $Call.ByID(1494421001, restart);
@@ -303,6 +337,13 @@ export function ListCheckpoints(vmName: string): $CancellablePromise<hyperv$0.Ch
  */
 export function ListHostNetworkAdapters(): $CancellablePromise<hyperv$0.HostNetworkAdapter[] | null> {
     return $Call.ByID(669105498);
+}
+
+/**
+ * ListLeases 返回全部租期记录，并按当前时间刷新展示状态。
+ */
+export function ListLeases(): $CancellablePromise<lease$0.Lease[] | null> {
+    return $Call.ByID(3308669965);
 }
 
 /**
@@ -411,6 +452,24 @@ export function ProbeTunnelServer(profile: settings$0.TunnelProfile): $Cancellab
 }
 
 /**
+ * Provision 开通一台虚拟机：建机 + 设置租期。
+ * 
+ * 建机是异步任务，所以这里返回任务 ID，租期记录会立即写入——
+ * 即使建机失败，租期也会随虚拟机不存在而在下次巡检时自动标记回收，
+ * 不会留下永远挂着却没有任何虚拟机的空记录。
+ */
+export function Provision(req: lease$0.ProvisionRequest): $CancellablePromise<lease$0.ProvisionResult | null> {
+    return $Call.ByID(2079700981, req);
+}
+
+/**
+ * ProvisionFromTemplate 是 Provision 的简写，仅按模板与天数开通。
+ */
+export function ProvisionFromTemplate(templateID: string, name: string, days: number, autoDelete: boolean): $CancellablePromise<lease$0.ProvisionResult | null> {
+    return $Call.ByID(1269497419, templateID, name, days, autoDelete);
+}
+
+/**
  * ReconcilePortForwards 立即重新解析虚拟机 IP 并更新宿主机端口转发。
  */
 export function ReconcilePortForwards(): $CancellablePromise<{ [_ in string]?: portforward$0.Status } | null> {
@@ -433,6 +492,13 @@ export function RegenerateAPIKeyToken(id: string): $CancellablePromise<settings$
 
 export function RegenerateAPIKeyTokenWeb(id: string): $CancellablePromise<settings$0.APIKey | null> {
     return $Call.ByID(408528826, id);
+}
+
+/**
+ * RemoveLease 删除租期记录（只停止自动管理，不动虚拟机）。
+ */
+export function RemoveLease(id: string): $CancellablePromise<void> {
+    return $Call.ByID(1294294388, id);
 }
 
 /**
@@ -485,6 +551,13 @@ export function RemoveTunnelProfileProxy(profileID: string, proxyName: string): 
 }
 
 /**
+ * RenewLease 按天数续费。
+ */
+export function RenewLease(id: string, days: number): $CancellablePromise<lease$0.Lease | null> {
+    return $Call.ByID(1744562131, id, days);
+}
+
+/**
  * ResolveVMRDPAddress 返回可以直接连接的虚拟机 RDP 地址（host:port）。
  * 只有运行中、且拿到 IPv4 的虚拟机才可连接；networkName 非空时按虚拟交换机筛选网卡，
  * 便于多网卡虚拟机选择正确的内网地址。
@@ -512,6 +585,13 @@ export function RestartPortForward(id: string): $CancellablePromise<portforward$
  */
 export function RestartTunnelProfile(id: string): $CancellablePromise<tunnel$0.Status> {
     return $Call.ByID(3586872888, id);
+}
+
+/**
+ * SaveLease 新增或更新一条租期记录。
+ */
+export function SaveLease(item: lease$0.Lease): $CancellablePromise<lease$0.Lease | null> {
+    return $Call.ByID(996919955, item);
 }
 
 /**

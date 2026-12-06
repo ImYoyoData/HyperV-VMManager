@@ -282,6 +282,87 @@ const groups: ApiGroup[] = [
     ],
   },
   {
+    title: "租期与自动回收",
+    description:
+      "对接付费平台的核心能力：开通即设置到期时间，到期自动关机，宽容期结束后可自动删除虚拟机及其虚拟硬盘。",
+    endpoints: [
+      {
+        method: "POST",
+        path: "/api/v1/provision",
+        title: "一键开通",
+        description:
+          "一次调用完成建机 + 设置租期，返回 202 与任务 ID。write 权限即可调用。",
+        body: [
+          { name: "templateId", type: "string", required: "是", description: "使用的模板 ID" },
+          { name: "name", type: "string", required: "是", description: "虚拟机名称，全局唯一" },
+          { name: "days", type: "number", required: "是", description: "租期天数，1-3650" },
+          { name: "graceDays", type: "number", required: "否", description: "宽容期天数，默认 0" },
+          { name: "autoDelete", type: "boolean", required: "否", description: "宽容期结束是否删除虚拟机与磁盘，默认 false" },
+          { name: "start", type: "boolean", required: "否", description: "创建完成后是否自动启动" },
+          { name: "directory", type: "string", required: "否", description: "覆盖模板的存储目录" },
+          { name: "memoryStartupMB", type: "number", required: "否", description: "覆盖启动内存" },
+          { name: "cpuCount", type: "number", required: "否", description: "覆盖 CPU 核数" },
+          { name: "externalId", type: "string", required: "否", description: "外部订单号，便于对账" },
+          { name: "note", type: "string", required: "否", description: "备注" },
+        ],
+        response: `202 Accepted：{"taskId","vmName","lease":{...},"startTaskId","warning"}`,
+        example: `curl -X POST http://127.0.0.1:17890/api/v1/provision \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"templateId":"tpl-abc","name":"web-001","days":30,"graceDays":3,"autoDelete":true,"start":true}'`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/leases",
+        title: "租期列表",
+        description:
+          "status 按当前时间实时推导：active → grace（已关机）→ reclaiming（提交删除）→ reclaimed（已删除）。health 非空表示巡检整体不可用。",
+        response: `200 OK：{"items":[{"id","vmName","expiresAt","graceDays","autoDelete","status",...}],"health":""}`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/leases",
+        title: "新增或更新租期",
+        description: "同一台虚拟机只保留一条记录，重复保存视为更新。需要管理员权限。",
+        body: [
+          { name: "vmName", type: "string", required: "是", description: "虚拟机名称" },
+          { name: "expiresAt", type: "string", required: "是", description: "到期时间，RFC3339，例如 2026-12-31T23:59:59+08:00" },
+          { name: "graceDays", type: "number", required: "否", description: "宽容期天数，0-365" },
+          { name: "autoDelete", type: "boolean", required: "否", description: "宽容期结束是否自动删除" },
+          { name: "externalId", type: "string", required: "否", description: "外部订单号" },
+          { name: "note", type: "string", required: "否", description: "备注" },
+        ],
+        response: `200 OK：租期记录`,
+        example: `curl -X POST http://127.0.0.1:17890/api/v1/leases \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"vmName":"web-001","expiresAt":"2027-01-31T23:59:59+08:00","graceDays":3,"autoDelete":true}'`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/leases/{id}/renew",
+        title: "续费",
+        description: "按天数延长。已过期的记录从现在开始计算，不会续完仍然过期。需要管理员权限。",
+        body: [{ name: "days", type: "number", required: "是", description: "延长天数，1-3650" }],
+        response: `200 OK：更新后的租期记录`,
+      },
+      {
+        method: "DELETE",
+        path: "/api/v1/leases/{id}",
+        title: "停止自动管理",
+        description: "只删除租期记录，不会删除虚拟机。需要管理员权限。",
+        response: `204 No Content`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/vms/{name}/lease",
+        title: "按虚拟机查询租期",
+        description: "没有设置租期时返回 404。",
+        response: `200 OK：租期记录 / 404 未设置`,
+      },
+    ],
+  },
+  {
     title: "资源指标",
     description: "后台每 5 秒采样一次，每台保留最近 10 分钟历史。",
     endpoints: [

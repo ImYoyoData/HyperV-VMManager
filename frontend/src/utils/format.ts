@@ -169,6 +169,8 @@ export function taskKindLabel(kind: string): string {
       return "删除";
     case "power":
       return "电源";
+    case "checkpoint":
+      return "快照";
     default:
       return kind || "未知";
   }
@@ -186,6 +188,8 @@ export function taskKindTag(kind: string): TagType {
       return "error";
     case "power":
       return "warning";
+    case "checkpoint":
+      return "info";
     default:
       return "default";
   }

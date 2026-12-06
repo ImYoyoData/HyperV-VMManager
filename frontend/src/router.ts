@@ -38,6 +38,12 @@ const router = createRouter({
       meta: { title: "虚拟机模板" },
     },
     {
+      path: "/leases",
+      name: "leases",
+      component: () => import("./pages/LeasesPage.vue"),
+      meta: { title: "租期管理" },
+    },
+    {
       path: "/create",
       name: "create",
       component: () => import("./pages/CreateVMPage.vue"),

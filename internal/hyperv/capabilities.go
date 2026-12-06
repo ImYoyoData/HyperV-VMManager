@@ -9,27 +9,27 @@ import (
 // HostCapabilities 描述当前宿主机支持的 Hyper-V 高级能力。
 // 前端只展示值为 true 的选项，避免用户填完配置后才发现不支持。
 type HostCapabilities struct {
-	ComputerName       string `json:"computerName"`
-	BuildNumber        int    `json:"buildNumber"`
-	InstallationType   string `json:"installationType"`
-	HyperVVersion      string `json:"hyperVVersion"`
-	IsAdmin            bool   `json:"isAdmin"`
-	HyperVAvailable    bool   `json:"hyperVAvailable"`
-	VMServiceStatus    string `json:"vmServiceStatus"`
-	NestedVirtualization bool `json:"nestedVirtualization"`
-	TPM                bool   `json:"tpm"`
-	SecureBoot         bool   `json:"secureBoot"`
-	SecureBootTemplates []string `json:"secureBootTemplates"`
-	VMQ                bool   `json:"vmq"`
-	SRIOV              bool   `json:"sriov"`
-	IPsecOffload       bool   `json:"ipsecOffload"`
-	DynamicMemory      bool   `json:"dynamicMemory"`
-	ProcessorMigration bool   `json:"processorMigration"`
-	HWThreadsPerCore   bool   `json:"hwThreadsPerCore"`
-	EncryptTraffic     bool   `json:"encryptTraffic"`
-	VBS                bool   `json:"vbs"`
-	GPUPartition       bool   `json:"gpuPartition"`
-	Notes              []string `json:"notes,omitempty"`
+	ComputerName         string   `json:"computerName"`
+	BuildNumber          int      `json:"buildNumber"`
+	InstallationType     string   `json:"installationType"`
+	HyperVVersion        string   `json:"hyperVVersion"`
+	IsAdmin              bool     `json:"isAdmin"`
+	HyperVAvailable      bool     `json:"hyperVAvailable"`
+	VMServiceStatus      string   `json:"vmServiceStatus"`
+	NestedVirtualization bool     `json:"nestedVirtualization"`
+	TPM                  bool     `json:"tpm"`
+	SecureBoot           bool     `json:"secureBoot"`
+	SecureBootTemplates  []string `json:"secureBootTemplates"`
+	VMQ                  bool     `json:"vmq"`
+	SRIOV                bool     `json:"sriov"`
+	IPsecOffload         bool     `json:"ipsecOffload"`
+	DynamicMemory        bool     `json:"dynamicMemory"`
+	ProcessorMigration   bool     `json:"processorMigration"`
+	HWThreadsPerCore     bool     `json:"hwThreadsPerCore"`
+	EncryptTraffic       bool     `json:"encryptTraffic"`
+	VBS                  bool     `json:"vbs"`
+	GPUPartition         bool     `json:"gpuPartition"`
+	Notes                []string `json:"notes,omitempty"`
 }
 
 type rawCapabilities struct {
@@ -138,11 +138,11 @@ func evaluateCapabilities(raw rawCapabilities) *HostCapabilities {
 		// 模块不可用时无法查询 cmdlet，回退为按系统版本判断，
 		// 避免因为读不到能力而把可用功能隐藏掉。
 		NestedVirtualization: build >= 17763 && (raw.NestedSupported || !raw.ModuleAvailable),
-		HWThreadsPerCore:   build >= 17763,
-		VBS:                build >= 17763,
-		TPM:                build >= 14393,
-		SecureBoot:         build >= 14393,
-		IPsecOffload:       server && build >= 14393,
+		HWThreadsPerCore:     build >= 17763,
+		VBS:                  build >= 17763,
+		TPM:                  build >= 14393,
+		SecureBoot:           build >= 14393,
+		IPsecOffload:         server && build >= 14393,
 	}
 	// 安全启动模板：标准客户端模板在 Windows 10 1607+ 都有；
 	// OpenSourceShieldedVM 仅服务器版且较新的系统提供。

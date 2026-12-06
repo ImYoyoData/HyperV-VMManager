@@ -154,7 +154,23 @@ try {
     if ([bool]$winFeature.Installed) { $featureState = 'Enabled' } else { $featureState = 'Disabled' }
     $featureKnown = $true
   } catch {
-    $featureKnown = $false
+    # 前两种方式都要求管理员权限（DISM 接口会直接拒绝非提权进程）。
+    # Win32_OptionalFeature 通过 WMI 读取，普通用户也能查询，作为最后兜底。
+    try {
+      $opt = Get-CimInstance -ClassName Win32_OptionalFeature -ErrorAction Stop |
+        Where-Object { $_.Name -eq 'Microsoft-Hyper-V-All' } | Select-Object -First 1
+      if ($opt) {
+        # InstallState: 1 = Enabled, 2 = Disabled, 3 = Absent
+        switch ([int]$opt.InstallState) {
+          1 { $featureState = 'Enabled' }
+          2 { $featureState = 'Disabled' }
+          default { $featureState = 'Absent' }
+        }
+        $featureKnown = $true
+      }
+    } catch {
+      $featureKnown = $false
+    }
   }
 }
 $module = Get-Module -ListAvailable Hyper-V | Sort-Object Version -Descending | Select-Object -First 1
@@ -456,51 +472,85 @@ func evaluateEnvironment(raw rawEnvironment) EnvironmentStatus {
 			Blocking: true,
 		})
 	case raw.HyperVFeatureKnown && hyperVFeatureEnabled(raw.HyperVFeatureState):
+		// 服务“不存在”和“存在但没启动”是两种完全不同的故障：
+		// 前者说明组件注册不完整（常见于安装被中断、被精简工具清理、
+		// 或只在其它功能里启用了虚拟化平台），重启电脑或启动服务都无效。
+		serviceMissing := strings.EqualFold(raw.VMServiceStatus, "Absent")
 		detail := "Hyper-V 功能已启用，但"
 		if !raw.HyperVModuleAvailable {
 			detail += " 未找到 Hyper-V PowerShell 模块"
 		}
-		if raw.VMServiceStatus != "Running" {
+		if serviceMissing {
+			detail += " 系统里没有注册 vmms（Hyper-V 虚拟机管理）服务"
+		} else if raw.VMServiceStatus != "Running" {
 			detail += fmt.Sprintf(" vmms 服务状态为 %s", raw.VMServiceStatus)
 		}
 		detail += "。"
-		addCheck(EnvironmentCheck{
+
+		check := EnvironmentCheck{
 			ID: "hyperv-feature", Title: "Hyper-V 组件", Status: CheckWarn,
-			Detail:      detail,
-			Action:      "open-services",
-			Blocking:    true,
-			NeedsReboot: true,
-			Impact:      "Hyper-V 已启用但服务未正常工作，虚拟机可能无法启动。",
-			FixSteps: []string{
+			Detail:   detail,
+			Action:   "open-services",
+			Blocking: true,
+		}
+		if serviceMissing {
+			check.Impact = "Hyper-V 组件注册不完整，无法创建或管理虚拟机；重启电脑不会自动修复。"
+			// 这里用一键启用而不是打开服务管理器：服务对象根本不存在，
+			// 在 services.msc 里找不到可启动的项，用户会卡住。
+			check.Action = "install-hyperv"
+			check.FixSteps = []string{
+				"先点击下方“一键启用 Hyper-V”，让应用重新注册组件。",
+				"命令完成后必须重启电脑。",
+				"重启后如果 vmms 服务仍然不存在，说明系统组件已被破坏或精简。",
+				"这种情况建议用“系统文件检查”修复：先执行 sfc /scannow，再执行 DISM /Online /Cleanup-Image /RestoreHealth。",
+				"如果修复无效，需要在“设置 → 系统 → 恢复”里选择“重置此电脑（保留个人文件）”，或使用原版镜像覆盖安装。",
+			}
+			check.Commands = []FixCommand{
+				{
+					Label:         "重新安装 Hyper-V 组件（会提示重启）",
+					Text:          "Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All -NoRestart",
+					RequiresAdmin: true,
+				},
+				{Label: "修复系统文件", Text: "sfc /scannow", RequiresAdmin: true},
+				{Label: "修复系统映像", Text: "DISM /Online /Cleanup-Image /RestoreHealth", RequiresAdmin: true},
+				{Label: "确认 vmms 服务是否已注册", Text: "Get-Service vmms, vmcompute | Select-Object Name, Status, StartType", RequiresAdmin: true},
+			}
+			check.NeedsReboot = true
+			check.DocURL = "https://learn.microsoft.com/zh-cn/virtualization/hyper-v-on-windows/quick-start/enable-hyper-v"
+		} else {
+			check.NeedsReboot = true
+			check.Impact = "Hyper-V 已启用但服务未正常工作，虚拟机可能无法启动。"
+			check.FixSteps = []string{
 				"先重启电脑，很多情况下组件注册需要重启后完成。",
 				"重启后仍不正常，打开“服务”（services.msc），找到 Hyper-V 虚拟机管理（vmms）。",
 				"右键 → 属性，把启动类型改为“自动”，点击“启动”。",
 				"回到本页面重新检查。",
-			},
-			Commands: []FixCommand{
+			}
+			check.Commands = []FixCommand{
 				{Label: "启动 Hyper-V 虚拟机管理服务", Text: "Start-Service vmms", RequiresAdmin: true},
 				{Label: "设为开机自动启动", Text: "Set-Service vmms -StartupType Automatic", RequiresAdmin: true},
 				{Label: "查看相关服务状态", Text: "Get-Service vmms, vmcompute, nvspwmi | Select-Object Name, Status, StartType", RequiresAdmin: true},
-			},
-		})
+			}
+		}
+		addCheck(check)
 	case raw.HyperVFeatureKnown && strings.EqualFold(raw.HyperVFeatureState, "Disabled"):
 		addCheck(EnvironmentCheck{
 			ID: "hyperv-feature", Title: "Hyper-V 组件", Status: CheckError,
 			Detail:      "Hyper-V 功能已安装但未启用。",
-			Action:      "open-features",
+			Action:      "install-hyperv",
 			Blocking:    true,
 			NeedsReboot: true,
 			Impact:      "无法创建或运行任何虚拟机。",
 			FixSteps: []string{
-				"点击下方按钮打开“启用或关闭 Windows 功能”，或在 PowerShell 中执行下面的命令。",
-				"勾选 Hyper-V（包含“Hyper-V 管理工具”和“Hyper-V 平台”）。",
-				"点击“确定”，等待 Windows 安装组件（可能需要几分钟到十几分钟）。",
-				"按提示重启电脑。",
+				"点击下方“一键启用 Hyper-V”，应用会自动启用功能并安装管理工具。",
+				"也可以在“启用或关闭 Windows 功能”里手动勾选 Hyper-V（包含管理工具和平台）。",
+				"安装过程可能需要几分钟到十几分钟，期间请不要关闭电脑。",
+				"完成后必须重启电脑。",
 				"重启后回到本页面，点击“重新检查”。",
 			},
 			Commands: []FixCommand{
 				{
-					Label:         "启用 Hyper-V（会提示重启）",
+					Label:         "手动启用 Hyper-V（会提示重启）",
 					Text:          "Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All",
 					RequiresAdmin: true,
 				},
@@ -579,8 +629,8 @@ func evaluateEnvironment(raw rawEnvironment) EnvironmentStatus {
 	default:
 		addCheck(EnvironmentCheck{
 			ID: "memory", Title: "物理内存", Status: CheckOK,
-			Detail:   fmt.Sprintf("物理内存 %d MB，足够运行虚拟机。", raw.TotalMemoryMB),
-			Action:   "none", Blocking: false,
+			Detail: fmt.Sprintf("物理内存 %d MB，足够运行虚拟机。", raw.TotalMemoryMB),
+			Action: "none", Blocking: false,
 		})
 	}
 
@@ -625,8 +675,8 @@ func evaluateEnvironment(raw rawEnvironment) EnvironmentStatus {
 	default:
 		addCheck(EnvironmentCheck{
 			ID: "disk", Title: "磁盘空间", Status: CheckOK,
-			Detail:   fmt.Sprintf("可用空间最大的磁盘 %s 有 %.1f GB。", freeDrive, freeGB),
-			Action:   "none", Blocking: false,
+			Detail: fmt.Sprintf("可用空间最大的磁盘 %s 有 %.1f GB。", freeDrive, freeGB),
+			Action: "none", Blocking: false,
 		})
 	}
 

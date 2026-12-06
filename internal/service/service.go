@@ -21,6 +21,7 @@ import (
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/lease"
 	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
@@ -29,7 +30,7 @@ import (
 )
 
 const (
-	appVersion   = "0.11.0"
+	appVersion   = "0.12.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -59,7 +60,6 @@ type HyperVService struct {
 	queue    *tasks.Queue
 	settings *settings.Store
 	api      *httpapi.Server
-	tunnel   *tunnel.Runner
 	client   *hyperv.Client
 
 	startOnce sync.Once
@@ -78,7 +78,12 @@ type HyperVService struct {
 	profileRunners map[string]*tunnel.Runner
 	profileConfigs map[string]settings.TunnelProfile
 
-	templateStore   *template.Store
+	templateStore *template.Store
+
+	// 租期管理：到期停机、宽容期、自动回收。
+	leaseStore  *lease.Store
+	leaseCancel context.CancelFunc
+	leaseWG     sync.WaitGroup
 
 	metrics      *metricStore
 	metricCancel context.CancelFunc
@@ -97,11 +102,11 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 	s := &HyperVService{
 		queue:           queue,
 		settings:        store,
-		tunnel:          tunnel.New(),
 		client:          hyperv.NewClient(),
 		profileRunners:  map[string]*tunnel.Runner{},
 		profileConfigs:  map[string]settings.TunnelProfile{},
 		templateStore:   template.NewStore(filepath.Join(store.DataDir(), "templates.json")),
+		leaseStore:      lease.NewStore(filepath.Join(store.DataDir(), "leases.json")),
 		metrics:         newMetricStore(filepath.Join(store.DataDir(), "metrics-history.json")),
 		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
 		forwardStatuses: map[string]portforward.Status{},
@@ -188,6 +193,7 @@ func (s *HyperVService) startCommon(ctx context.Context) {
 		s.applyTunnelProfiles(cfg.TunnelProfiles)
 		s.startPortForwardWatcher()
 		s.startMetricWatcher()
+		s.startLeaseWatcher()
 	})
 }
 
@@ -221,8 +227,8 @@ func (s *HyperVService) ServiceShutdown() error {
 	s.queue.Stop()
 	s.stopPortForwardWatcher()
 	s.stopMetricWatcher()
+	s.stopLeaseWatcher()
 	s.stopTunnelProfiles()
-	s.tunnel.Stop()
 	if s.api != nil {
 		s.api.Shutdown()
 	}
@@ -317,8 +323,8 @@ func (s *HyperVService) registerHandlers() {
 			return nil, err
 		}
 		return map[string]any{
-			"name":   req.VMName,
-			"action": req.Action,
+			"name":     req.VMName,
+			"action":   req.Action,
 			"snapshot": req.Name,
 		}, nil
 	})
@@ -363,7 +369,7 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 		Settings:     current,
 		IsAdmin:      hyperv.IsAdmin(),
 		DataDir:      s.settings.DataDir(),
-		Tunnel:       s.tunnel.Status(),
+		Tunnel:       s.GetTunnelStatus(),
 		TaskStats:    s.queue.Stats(),
 		AppVersion:   appVersion,
 		WailsVersion: wailsVersion,
@@ -585,10 +591,8 @@ func (s *HyperVService) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error
 			return nil, fmt.Errorf("临时导出目录无效: %w", err)
 		}
 	}
-	if err := s.ensureNoActiveTask(tasks.KindClone, req.NewName); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindClone, req.NewName, cloneTaskPayload{HostID: localHostID, Request: req})
+	// 检查与入队在队列锁内原子完成，避免连点导致重复提交同名任务。
+	return s.queue.SubmitUnique(localHostID, tasks.KindClone, req.NewName, cloneTaskPayload{HostID: localHostID, Request: req})
 }
 
 // SubmitCreate 提交新建任务。
@@ -645,10 +649,7 @@ func (s *HyperVService) SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, err
 			return nil, fmt.Errorf("虚拟硬盘目录无效: %w", err)
 		}
 	}
-	if err := s.ensureNoActiveTask(tasks.KindCreate, req.Name); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindCreate, req.Name, createTaskPayload{HostID: localHostID, Request: req})
+	return s.queue.SubmitUnique(localHostID, tasks.KindCreate, req.Name, createTaskPayload{HostID: localHostID, Request: req})
 }
 
 // SubmitEdit 提交编辑任务。
@@ -696,10 +697,7 @@ func (s *HyperVService) SubmitEdit(name string, req hyperv.EditRequest) (*tasks.
 		req.MemoryBuffer == nil && req.MemoryPriority == nil && len(req.NetworkAdapters) == 0 && req.Security == nil && len(req.IntegrationServices) == 0 {
 		return nil, errors.New("没有需要修改的内容")
 	}
-	if err := s.ensureNoActiveTask(tasks.KindEdit, name); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindEdit, name, editPayload{HostID: localHostID, Name: name, Request: req})
+	return s.queue.SubmitUnique(localHostID, tasks.KindEdit, name, editPayload{HostID: localHostID, Name: name, Request: req})
 }
 
 // SubmitDelete 提交删除任务。
@@ -708,10 +706,7 @@ func (s *HyperVService) SubmitDelete(name string, deleteFiles bool) (*tasks.Task
 	if name == "" {
 		return nil, errors.New("虚拟机名称不能为空")
 	}
-	if err := s.ensureNoActiveTask(tasks.KindDelete, name); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindDelete, name, deletePayload{HostID: localHostID, Name: name, DeleteFiles: deleteFiles})
+	return s.queue.SubmitUnique(localHostID, tasks.KindDelete, name, deletePayload{HostID: localHostID, Name: name, DeleteFiles: deleteFiles})
 }
 
 // SubmitPower 提交电源任务。
@@ -725,10 +720,7 @@ func (s *HyperVService) SubmitPower(name string, action string) (*tasks.Task, er
 	default:
 		return nil, fmt.Errorf("未知的电源操作: %s", action)
 	}
-	if err := s.ensureNoActiveTask(tasks.KindPower, name); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindPower, name, powerPayload{HostID: localHostID, Name: name, Action: action})
+	return s.queue.SubmitUnique(localHostID, tasks.KindPower, name, powerPayload{HostID: localHostID, Name: name, Action: action})
 }
 
 // SubmitCheckpoint 提交快照任务（创建 / 恢复 / 删除）。
@@ -756,10 +748,7 @@ func (s *HyperVService) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.T
 	}
 	// 快照操作会改动虚拟机磁盘状态，与同机的其他写操作串行执行即可，
 	// 这里只挡住同目标正在执行的快照任务，避免两个恢复操作互相覆盖。
-	if err := s.ensureNoActiveTask(tasks.KindCheckpoint, req.VMName); err != nil {
-		return nil, err
-	}
-	return s.queue.SubmitForHost(localHostID, tasks.KindCheckpoint, req.VMName, checkpointPayload{
+	return s.queue.SubmitUnique(localHostID, tasks.KindCheckpoint, req.VMName, checkpointPayload{
 		Request: req,
 	})
 }
@@ -769,16 +758,6 @@ func (s *HyperVService) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, err
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	return s.currentClient().ListCheckpoints(ctx, vmName)
-}
-
-func (s *HyperVService) ensureNoActiveTask(kind string, target string) error {
-	for _, task := range s.queue.List(200) {
-		if task.Kind == kind && task.Target == target &&
-			(task.Status == tasks.StatusQueued || task.Status == tasks.StatusRunning) {
-			return fmt.Errorf("该目标已有未完成的同类任务（%s），请等待完成后再提交", task.ID)
-		}
-	}
-	return nil
 }
 
 // ListTasks 返回任务列表。
@@ -1160,9 +1139,40 @@ func (s *HyperVService) applyWebAuth(value settings.Settings) {
 	})
 }
 
-// GetTunnelStatus 返回内网穿透运行状态。
+// GetTunnelStatus 返回内网穿透的整体状态。
+//
+// 多配置模型下每条穿透配置有独立的 runner（见 GetTunnelProfileStatuses），
+// 这个接口把它们的整体情况汇总成一个状态，供只需要"是否在运行"的调用方使用。
+// 之前这里直接返回一个从未 Apply 过的全局 runner，导致接口恒为未启用。
 func (s *HyperVService) GetTunnelStatus() tunnel.Status {
-	return s.tunnel.Status()
+	statuses := s.GetTunnelProfileStatuses()
+	if len(statuses) == 0 {
+		return tunnel.Status{}
+	}
+	aggregate := tunnel.Status{}
+	var firstError string
+	for _, status := range statuses {
+		if status.Enabled {
+			aggregate.Enabled = true
+		}
+		if status.Running {
+			aggregate.Running = true
+		}
+		if status.Connected {
+			aggregate.Connected = true
+			// 展示第一条已连接配置的地址，便于快速确认。
+			if aggregate.ServerAddr == "" {
+				aggregate.ServerAddr = status.ServerAddr
+				aggregate.RemoteAddr = status.RemoteAddr
+			}
+		}
+		if status.Error != "" && firstError == "" {
+			firstError = status.Error
+		}
+		aggregate.Proxies = append(aggregate.Proxies, status.Proxies...)
+	}
+	aggregate.Error = firstError
+	return aggregate
 }
 
 func randomHex(size int) string {

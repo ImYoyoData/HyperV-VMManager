@@ -188,6 +188,8 @@ code,
   flex: 0 0 236px;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border-soft);
+  /* 让内容区看起来浮在侧边栏之上，强化"这是一个独立面板"的层次。 */
+  box-shadow: 2px 0 8px rgba(0, 0, 0, 0.12);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1024,13 +1026,38 @@ code,
   --radius-sm: 8px;
   --radius-md: 10px;
   --radius-lg: 14px;
-  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.08);
-  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.12), 0 12px 32px rgba(0, 0, 0, 0.08);
+
+  /* ---- 层级阴影 ----
+     深色主题下背景（--bg）与面板（--panel）颜色很接近，只靠 1px 边框
+     几乎看不出边界。这里分三层：
+       soft     卡片、输入框等贴地元素
+       raised   面板、卡片组
+       floating 弹窗、抽屉、下拉菜单等真正浮起来的层
+     深色主题额外需要 --shadow-edge（亮色内描边）：纯黑阴影落在深色背景上
+     对比度极低，加一道微弱白边才能把面板"拉"出来。 */
+  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.20), 0 2px 6px rgba(0, 0, 0, 0.14);
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 14px rgba(0, 0, 0, 0.18);
+  --shadow-raised:
+    0 1px 2px rgba(0, 0, 0, 0.28),
+    0 4px 12px rgba(0, 0, 0, 0.22);
+  --shadow-floating:
+    0 2px 4px rgba(0, 0, 0, 0.32),
+    0 8px 24px rgba(0, 0, 0, 0.30),
+    0 24px 64px rgba(0, 0, 0, 0.28);
+  --shadow-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
 [data-theme="light"] {
-  --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.04);
-  --shadow-panel: 0 1px 2px rgba(16, 24, 40, 0.04), 0 12px 32px rgba(16, 24, 40, 0.06);
+  --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.06), 0 2px 6px rgba(16, 24, 40, 0.04);
+  --shadow-panel: 0 1px 2px rgba(16, 24, 40, 0.07), 0 4px 14px rgba(16, 24, 40, 0.06);
+  --shadow-raised:
+    0 1px 2px rgba(16, 24, 40, 0.06),
+    0 4px 12px rgba(16, 24, 40, 0.05);
+  --shadow-floating:
+    0 2px 4px rgba(16, 24, 40, 0.06),
+    0 8px 24px rgba(16, 24, 40, 0.08),
+    0 24px 64px rgba(16, 24, 40, 0.08);
+  --shadow-edge: inset 0 0 0 1px rgba(16, 24, 40, 0.04);
 }
 
 .sidebar {
@@ -1745,10 +1772,31 @@ code,
 .n-modal .n-card,
 .n-card.n-modal {
   background-color: var(--panel);
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+  /* 弹窗是最高层级，用 floating + 亮边描影；深色背景下纯阴影无法
+     与背景区分，描边负责把边框"画"出来。 */
+  box-shadow: var(--shadow-floating), var(--shadow-edge);
 }
 
 [data-theme="light"] .n-modal .n-card,
 [data-theme="light"] .n-card.n-modal {
-  box-shadow: 0 16px 48px rgba(16, 24, 40, 0.18);
+  box-shadow: var(--shadow-floating), var(--shadow-edge);
+}
+
+/* 抽屉从侧边滑出，需要往内侧投阴影才有层次。 */
+.n-drawer .n-drawer-content {
+  box-shadow: var(--shadow-floating), var(--shadow-edge);
+}
+
+/* 下拉菜单、自动完成、弹出框、气泡卡片都属于浮层，统一阴影。 */
+.n-dropdown-menu,
+.n-base-select-menu,
+.n-popover,
+.n-popselect-menu {
+  box-shadow: var(--shadow-floating), var(--shadow-edge);
+}
+
+/* 卡片组（总览页指标卡）与主面板。 */
+.panel,
+.stat-card {
+  box-shadow: var(--shadow-panel), var(--shadow-edge);
 }

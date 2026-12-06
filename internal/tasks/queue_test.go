@@ -6,6 +6,8 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,4 +331,97 @@ func TestQueueRespectsMaxParallel(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	close(release)
+}
+
+// 并发提交同名任务时，只有一个能成功入队。
+//
+// 这覆盖的是真实的重复提交场景：用户连点两次"批量部署"，
+// 或者两台设备同时点同一个"开机"按钮。旧实现是"先查后加"，
+// 两个请求都能通过检查，最终产生两条同名任务。
+func TestQueueSubmitUniqueRejectsConcurrentDuplicate(t *testing.T) {
+	queue, err := tasks.NewQueue(filepath.Join(t.TempDir(), "tasks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	queue.Register("demo", func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		<-release
+		return nil, nil
+	})
+
+	queue.Start(context.Background())
+	defer func() {
+		close(release)
+		queue.Stop()
+	}()
+
+	const workers = 12
+	var wg sync.WaitGroup
+	var success, failed atomic.Int32
+	errs := make([]string, workers)
+
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			if _, err := queue.SubmitUnique("", "demo", "same-vm", map[string]string{"n": "1"}); err != nil {
+				failed.Add(1)
+				errs[idx] = err.Error()
+				return
+			}
+			success.Add(1)
+		}(i)
+	}
+	wg.Wait()
+
+	if success.Load() != 1 {
+		t.Fatalf("并发提交同名任务应只成功 1 个，实际成功 %d 个，失败 %d 个", success.Load(), failed.Load())
+	}
+	if failed.Load() != workers-1 {
+		t.Fatalf("其余 %d 个请求都应被拒绝，实际拒绝 %d 个", workers-1, failed.Load())
+	}
+	for _, text := range errs {
+		if text == "" {
+			continue
+		}
+		if !strings.Contains(text, "已有未完成的同类任务") {
+			t.Fatalf("拒绝原因应说明已有同类任务，实际：%s", text)
+		}
+	}
+
+	// 不同目标不应被互相阻塞。
+	if _, err := queue.SubmitUnique("", "demo", "other-vm", map[string]string{"n": "2"}); err != nil {
+		t.Fatalf("不同目标应允许提交，实际：%v", err)
+	}
+	// 同类任务结束后，同一目标应能再次提交。
+	close(release)
+	release = make(chan struct{})
+	if _, err := queue.SubmitUnique("", "demo", "third-vm", nil); err != nil {
+		t.Fatalf("不同目标应允许提交，实际：%v", err)
+	}
+}
+
+// SubmitUnique 不应把"已结束的同名任务"当作冲突。
+func TestQueueSubmitUniqueAllowsAfterFinish(t *testing.T) {
+	queue, err := tasks.NewQueue(filepath.Join(t.TempDir(), "tasks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.Register("demo", func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	queue.Start(context.Background())
+	defer queue.Stop()
+
+	first, err := queue.SubmitUnique("", "demo", "vm-a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, queue, first.ID, tasks.StatusSucceeded, 5*time.Second)
+
+	// 前一个任务已结束，同名提交必须放行。
+	if _, err := queue.SubmitUnique("", "demo", "vm-a", nil); err != nil {
+		t.Fatalf("前序任务结束后应允许再次提交，实际：%v", err)
+	}
 }

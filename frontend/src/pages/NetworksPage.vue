@@ -266,12 +266,22 @@ function openCreateNAT() {
 }
 
 function openEditNAT(nat: NATNetwork) {
-  editingNAT.value = true;
-  natForm.name = nat.name;
-  natForm.switchName = nat.switchName || nat.name;
-  natForm.hostIP = nat.hostIP || "192.168.100.1";
-  natForm.prefixLength = Number(nat.prefix.split("/")[1] || 24);
-  showCreateNAT.value = true;
+  // Hyper-V 不支持原地修改 NAT，保存时会先删除再创建。
+  // 这里提前告知，避免用户以为是一次无损编辑。
+  dialog.info({
+    title: "修改 NAT 网络",
+    content: `Hyper-V 不支持直接修改 NAT 配置。保存时会先删除现有的 NAT「${nat.name}」再按新参数重建，期间该 NAT 下的虚拟机网络会短暂中断。`,
+    positiveText: "继续修改",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      editingNAT.value = true;
+      natForm.name = nat.name;
+      natForm.switchName = nat.switchName || nat.name;
+      natForm.hostIP = nat.hostIP || "192.168.100.1";
+      natForm.prefixLength = Number(nat.prefix.split("/")[1] || 24);
+      showCreateNAT.value = true;
+    },
+  });
 }
 
 async function createNAT() {
@@ -293,13 +303,23 @@ async function createNAT() {
   }
   creatingNAT.value = true;
   try {
+    const editing = editingNAT.value;
+    if (editing) {
+      // Hyper-V 的 NAT 只能创建/删除，没有"修改"。同名重复创建会直接报
+      // "已存在"，所以编辑必须先删再建。这一步会短暂中断该 NAT 的转发。
+      await HyperVService.RemoveNATNetwork(natForm.name.trim());
+    }
     await HyperVService.CreateNATNetwork({
       name: natForm.name.trim(),
       switchName: natForm.switchName.trim(),
       hostIP: natForm.hostIP.trim(),
       prefixLength: Number(natForm.prefixLength),
     });
-    message.success(editingNAT.value ? "NAT 网络已更新" : "NAT 网络创建成功");
+    message.success(
+      editing
+        ? "NAT 网络已重建（先删除旧实例，再按新参数创建）"
+        : "NAT 网络创建成功"
+    );
     showCreateNAT.value = false;
     await loadSwitches();
     await loadNAT();
@@ -649,6 +669,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+  /* 窄屏时名称和三个操作按钮会挤在一行，名称被压到不可读。 */
+  flex-wrap: wrap;
 }
 
 .nat-card-title {
@@ -663,6 +685,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .nat-mappings {
@@ -707,3 +730,10 @@ onMounted(() => {
 }
 
 </style>
+
+@media (max-width: 720px) {
+  .nat-card-actions {
+    width: 100%;
+    margin-top: 6px;
+  }
+}

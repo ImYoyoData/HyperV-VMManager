@@ -24,6 +24,8 @@ const switches = ref<VirtualSwitch[]>([]);
 const defaultsApplied = ref(false);
 const targetCapacity = ref<HostCapacity | null>(null);
 const capacityLoading = ref(false);
+// 容量读取失败时记录原因，让界面区分"未知"和"真的没有资源"。
+const capacityError = ref("");
 const nestedSupported = computed(() =>
   supportsNestedVirtualization(app.capabilities, app.hostInfo)
 );
@@ -233,8 +235,13 @@ async function loadCapacity() {
   capacityLoading.value = true;
   try {
     targetCapacity.value = await HyperVService.GetHostCapacity();
-  } catch {
+    capacityError.value = "";
+  } catch (err) {
+    // 读不到容量和"容量真的是 0"必须区分开：前者应显示"未知"，
+    // 否则界面会把 CPU/内存显示成"可用 0"并标红，让用户以为
+    // 宿主机已经没有资源了。
     targetCapacity.value = null;
+    capacityError.value = errorMessage(err);
   } finally {
     capacityLoading.value = false;
   }
@@ -479,6 +486,15 @@ onMounted(async () => {
             {{ targetDisk.drive }} 可用 {{ formatGB(targetDisk.freeBytes) }} / 共
             {{ formatGB(targetDisk.totalBytes) }}
           </div>
+          <n-alert
+            v-if="capacityError"
+            type="warning"
+            :bordered="false"
+            style="margin-bottom: 10px"
+          >
+            无法读取宿主机资源容量（{{ capacityError }}）。下面的 CPU / 内存建议不可用，
+            但不影响创建虚拟机。
+          </n-alert>
           <div class="form-hint">
             虚拟机最终目录：<span class="mono-text">{{ finalDirectory }}</span>
           </div>
@@ -534,6 +550,16 @@ onMounted(async () => {
               使用建议
             </n-button>
           </div>
+          <!-- 固定大小硬盘必须一次性写满，空间不够会在任务执行到一半时失败，
+               提前在这里挡住，避免用户等几分钟才看到失败。 -->
+          <n-alert
+            v-if="diskSpaceWarning"
+            type="error"
+            :bordered="false"
+            style="margin-bottom: 12px"
+          >
+            {{ diskSpaceWarning }}
+          </n-alert>
 
           <n-form-item
             v-if="form.diskMode !== 'new'"

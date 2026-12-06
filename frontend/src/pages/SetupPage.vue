@@ -130,12 +130,18 @@ function checkType(check: EnvironmentCheck): "success" | "warning" | "error" | "
 const installing = ref(false);
 
 /** 启用 Hyper-V 是不可逆的系统操作，必须让用户明确知道会发生什么。 */
-function installHyperV() {
+function installHyperV(repair = false) {
   dialog.warning({
-    title: "启用 Hyper-V 组件",
+    title: repair ? "修复 Hyper-V 组件" : "启用 Hyper-V 组件",
     content: () =>
       h("div", null, [
-        h("p", { style: "margin:0 0 8px" }, "将执行系统命令启用 Hyper-V，包括管理工具与虚拟化平台。"),
+        h(
+          "p",
+          { style: "margin:0 0 8px" },
+          repair
+            ? "Hyper-V 功能项显示已启用，但服务或管理工具缺失。将重新执行一次启用命令来补齐组件。"
+            : "将执行系统命令启用 Hyper-V，包括管理工具与虚拟化平台。"
+        ),
         h("p", { style: "margin:0 0 8px;font-weight:600" }, "请注意："),
         h("ul", { style: "margin:0;padding-left:18px;line-height:1.8" }, [
           h("li", null, "需要管理员权限，当前不是管理员时会失败。"),
@@ -144,7 +150,7 @@ function installHyperV() {
           h("li", null, "重启后需要回到本页面重新检查环境。"),
         ]),
       ]),
-    positiveText: "开始安装",
+    positiveText: repair ? "开始修复" : "开始安装",
     negativeText: "取消",
     onPositiveClick: async () => {
       installing.value = true;
@@ -306,6 +312,22 @@ function actionLabel(action: string): string {
 // 网页端无法启动桌面进程或弹出 UAC，这些操作直接隐藏，避免点了才报错。
 const desktopOnlyActions = new Set(["elevate", "open-features", "open-services"]);
 
+/**
+ * 检查项按钮文案。
+ *
+ * install-hyperv 有两种用途：
+ *   - 功能未启用（error）→ "一键启用"
+ *   - 已启用但组件残缺（warn）→ "修复"
+ * 两种情况按钮做的事一样，但文案必须区分：界面上已经写着"功能已启用"，
+ * 再让用户点"启用"会让人以为自己看错了。
+ */
+function checkActionLabel(check: EnvironmentCheck): string {
+  if (check.action === "install-hyperv") {
+    return check.status === "warn" ? "修复 Hyper-V 组件" : "一键启用 Hyper-V";
+  }
+  return actionLabel(check.action);
+}
+
 function actionVisible(action: string): boolean {
   return !(isBrowserMode && desktopOnlyActions.has(action));
 }
@@ -313,7 +335,7 @@ function actionVisible(action: string): boolean {
 async function runAction(check: EnvironmentCheck) {
   switch (check.action) {
     case "install-hyperv":
-      installHyperV();
+      installHyperV(check.status === "warn");
       return;
     case "elevate":
       try {
@@ -593,7 +615,7 @@ onMounted(() => {
           :disabled="check.action === 'install-hyperv' && installing"
           @click="runAction(check)"
         >
-          {{ actionLabel(check.action) }}
+          {{ checkActionLabel(check) }}
         </n-button>
       </div>
     </div>

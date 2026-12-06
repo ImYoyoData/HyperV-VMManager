@@ -177,12 +177,56 @@ func TestEvaluateEnvironmentHyperVDisabled(t *testing.T) {
 	}
 	found := false
 	for _, check := range status.Checks {
-		if check.ID == "hyperv-feature" && check.Action == "open-features" {
+		// 已安装但未启用时优先给"一键启用"，用户不用自己去翻 Windows 功能面板。
+		if check.ID == "hyperv-feature" && check.Action == "install-hyperv" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("应提供打开 Windows 功能的操作")
+		t.Fatal("应提供一键启用 Hyper-V 的操作")
+	}
+}
+
+// 后端产出的 action 必须都是前端认识的值，否则按钮点了会静默无反应。
+func TestEnvironmentCheckActionsAreKnown(t *testing.T) {
+	known := map[string]bool{
+		"none": true, "elevate": true, "install-hyperv": true,
+		"open-features": true, "open-services": true,
+		"bios": true, "upgrade-windows": true, "gpu-help": true,
+		"fix-enhanced-session": true,
+	}
+	// 覆盖多个分支组合，尽量让所有 action 都出现一次。
+	cases := []rawEnvironment{
+		baseRawEnvironment(),
+		func() rawEnvironment { r := baseRawEnvironment(); r.IsAdmin = false; return r }(),
+		func() rawEnvironment { r := baseRawEnvironment(); r.EditionID = "Core"; return r }(),
+		func() rawEnvironment {
+			r := baseRawEnvironment()
+			r.HyperVFeatureState = "Disabled"
+			r.HyperVFunctional = false
+			return r
+		}(),
+		func() rawEnvironment {
+			r := baseRawEnvironment()
+			r.HyperVFunctional = false
+			r.VMServiceStatus = "Absent"
+			return r
+		}(),
+		func() rawEnvironment {
+			r := baseRawEnvironment()
+			r.HypervisorPresent = false
+			r.VirtualizationFirmwareEnabled = false
+			return r
+		}(),
+		func() rawEnvironment { r := baseRawEnvironment(); r.FirmwareMode = "Legacy"; return r }(),
+		func() rawEnvironment { r := baseRawEnvironment(); r.EnhancedSessionEnabled = false; return r }(),
+	}
+	for i, raw := range cases {
+		for _, check := range evaluateEnvironment(raw).Checks {
+			if !known[check.Action] {
+				t.Fatalf("第 %d 组用例的 %s 使用了前端不认识的 action: %q", i, check.ID, check.Action)
+			}
+		}
 	}
 }
 
@@ -496,5 +540,92 @@ func TestNestedCheckDoesNotBlockReady(t *testing.T) {
 	status := evaluateEnvironment(raw)
 	if !status.Ready {
 		t.Fatalf("嵌套虚拟化不支持不应影响整体可用，实际 %s", status.Overall)
+	}
+}
+
+// 真实故障：Hyper-V 可选功能显示已启用，但 vmms 服务根本没有注册
+// （本机实测：Win32_OptionalFeature InstallState=1，但 vmms.exe 与
+// Hyper-V PowerShell 模块都不存在）。此时文案必须说明"重启不会修复"，
+// 并给出重装组件与修复系统文件的步骤，而不是让人去启动一个不存在的服务。
+func TestEvaluateEnvironmentServiceNotRegistered(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.HyperVFunctional = false
+	raw.HyperVModuleAvailable = false
+	raw.VMServiceStatus = "Absent"
+
+	status := evaluateEnvironment(raw)
+	if status.Ready {
+		t.Fatal("vmms 服务缺失时不应判定为 ready")
+	}
+
+	var check *EnvironmentCheck
+	for i := range status.Checks {
+		if status.Checks[i].ID == "hyperv-feature" {
+			check = &status.Checks[i]
+			break
+		}
+	}
+	if check == nil {
+		t.Fatal("缺少 hyperv-feature 检查项")
+	}
+	if check.Status != CheckWarn {
+		t.Fatalf("组件启用但服务缺失应为警告，实际 %s", check.Status)
+	}
+	if !strings.Contains(check.Detail, "没有注册 vmms") {
+		t.Fatalf("详情应说明服务未注册，实际：%s", check.Detail)
+	}
+	if !strings.Contains(check.Impact, "重启电脑不会自动修复") {
+		t.Fatalf("影响说明应指出重启无效，实际：%s", check.Impact)
+	}
+	if len(check.FixSteps) < 4 {
+		t.Fatalf("应给出完整的修复步骤，实际 %d 条", len(check.FixSteps))
+	}
+	// 必须包含重装组件与系统文件修复两类命令。
+	var hasReinstall, hasSfc bool
+	for _, cmd := range check.Commands {
+		if strings.Contains(cmd.Text, "Enable-WindowsOptionalFeature") {
+			hasReinstall = true
+		}
+		if strings.Contains(cmd.Text, "sfc /scannow") {
+			hasSfc = true
+		}
+	}
+	if !hasReinstall || !hasSfc {
+		t.Fatalf("应同时给出重装组件与系统文件修复命令，实际：%+v", check.Commands)
+	}
+}
+
+// 服务已注册但停止时，仍应给出"启动服务"的常规引导，
+// 不能被上面的缺失分支覆盖。
+func TestEvaluateEnvironmentServiceStopped(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.HyperVFunctional = false
+	raw.VMServiceStatus = "Stopped"
+
+	status := evaluateEnvironment(raw)
+	var check *EnvironmentCheck
+	for i := range status.Checks {
+		if status.Checks[i].ID == "hyperv-feature" {
+			check = &status.Checks[i]
+			break
+		}
+	}
+	if check == nil {
+		t.Fatal("缺少 hyperv-feature 检查项")
+	}
+	if strings.Contains(check.Detail, "没有注册") {
+		t.Fatal("服务存在但停止时不应说成未注册")
+	}
+	if !strings.Contains(check.Detail, "Stopped") {
+		t.Fatalf("详情应写明服务当前状态，实际：%s", check.Detail)
+	}
+	var hasStart bool
+	for _, cmd := range check.Commands {
+		if strings.Contains(cmd.Text, "Start-Service vmms") {
+			hasStart = true
+		}
+	}
+	if !hasStart {
+		t.Fatal("服务停止时应给出启动服务的命令")
 	}
 }

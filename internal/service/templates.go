@@ -45,18 +45,9 @@ func (s *HyperVService) RemoveTemplate(id string) error {
 //
 // 返回值包含成功的任务列表和逐条失败原因：部分失败是常态
 // （例如名称已被占用），不应该因为一条失败就回滚全部。
-type DeployResult struct {
-	Tasks  []tasks.Task      `json:"tasks"`
-	Errors []DeployItemError `json:"errors"`
-	Total  int               `json:"total"`
-}
-
-// DeployItemError 是某一条部署失败的原因。
-type DeployItemError struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
+//
+// DeployResult 定义在 template 包，避免 httpapi 依赖 service 造成循环引用。
+//
 // DeployTemplate 从模板批量创建虚拟机，每台生成一个独立任务。
 func (s *HyperVService) DeployTemplate(req template.DeployRequest) (*template.DeployResult, error) {
 	if err := req.ValidateDeploy(); err != nil {
@@ -65,6 +56,20 @@ func (s *HyperVService) DeployTemplate(req template.DeployRequest) (*template.De
 	item, ok := s.templateStore.Get(req.TemplateID)
 	if !ok {
 		return nil, errors.New("模板不存在，可能已被删除")
+	}
+
+	// 预检整批名称是否已被占用：重复点击“部署”时，逐条提交会产出一长串
+	// 完全相同的“已有未完成的同类任务”，用户看不出根因。
+	// 这里提前一次性拦下，给出可以直接照做的提示。
+	if busy := s.activeDeployNames(req); len(busy) > 0 {
+		shown := busy
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		return nil, fmt.Errorf(
+			"这批虚拟机里有 %d 个（如 %s）正在创建中，请等待任务完成，或换一个名称前缀再部署",
+			len(busy), strings.Join(shown, "、"),
+		)
 	}
 
 	result := &template.DeployResult{
@@ -153,4 +158,27 @@ func (s *HyperVService) deployOne(item template.Template, req template.DeployReq
 	default:
 		return nil, fmt.Errorf("未知的模板类型：%s", item.Kind)
 	}
+}
+
+// activeDeployNames 返回本批名称中已经有未完成任务的那些。
+func (s *HyperVService) activeDeployNames(req template.DeployRequest) []string {
+	active := map[string]bool{}
+	for _, task := range s.queue.List(200) {
+		if task.Kind != tasks.KindCreate && task.Kind != tasks.KindClone {
+			continue
+		}
+		if task.Status == tasks.StatusQueued || task.Status == tasks.StatusRunning {
+			active[task.Target] = true
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	var busy []string
+	for _, name := range req.Names() {
+		if active[name] {
+			busy = append(busy, name)
+		}
+	}
+	return busy
 }

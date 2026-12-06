@@ -37,8 +37,13 @@ const taskStore = useTaskStore();
 const refreshing = ref(false);
 
 const host = computed(() => app.hostInfo);
+// 只统计运行中的虚拟机：关机机器的"已分配内存"是保留值而非实际占用，
+// 混进来会让"还能不能再开一台"的判断失真。
 const assignedMemory = computed(() =>
-  vmStore.items.reduce((sum, vm) => sum + (vm.memoryAssignedMB || 0), 0)
+  vmStore.items.reduce(
+    (sum, vm) => sum + (vm.state === "Running" ? vm.memoryAssignedMB || 0 : 0),
+    0
+  )
 );
 
 

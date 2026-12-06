@@ -131,6 +131,9 @@ watch(
     if (draftSnapshot() === lastSavedDraft) return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
+      // 触发后必须置空，否则外部看到的是一个已经执行过的句柄，
+      // clearTimeout 对它无效，后续的"先取消再保存"就失去意义。
+      saveTimer = undefined;
       void save(false);
     }, 900);
   },

@@ -38,6 +38,11 @@ import type {
 } from "../../bindings/hypervvmmanager/internal/template/models";
 import type { HyperVInstallResult } from "../../bindings/hypervvmmanager/internal/hyperv/models";
 import type {
+  Lease,
+  ProvisionRequest,
+  ProvisionResult,
+} from "../../bindings/hypervvmmanager/internal/lease/models";
+import type {
   Status as TunnelStatus,
   ParsedConfig as TunnelParsedConfig,
   ServerInfo as TunnelServerInfo,
@@ -87,6 +92,9 @@ export type {
   DeployRequest,
   DeployResult,
   HyperVInstallResult,
+  Lease,
+  ProvisionRequest,
+  ProvisionResult,
 };
 
 /** 宿主机资源采样。 */
@@ -374,6 +382,23 @@ const webService = {
     webFetch(`/templates/${segment(id)}`, { method: "DELETE" }),
   DeployTemplate: (req: DeployRequest) =>
     postJSON<DeployResult>(`/templates/${segment(req.templateId)}/deploy`, req),
+
+  // ---------- 租期与自动回收 ----------
+  ListLeases: () => listItems<Lease>("/leases"),
+  SaveLease: (item: Lease) => postJSON<Lease>("/leases", item),
+  RemoveLease: (id: string) =>
+    webFetch(`/leases/${segment(id)}`, { method: "DELETE" }),
+  RenewLease: (id: string, days: number) =>
+    postJSON<Lease>(`/leases/${segment(id)}/renew`, { days }),
+  GetLeaseByVM: (vmName: string) =>
+    webFetch<Lease>(`/vms/${segment(vmName)}/lease`),
+  Provision: (req: ProvisionRequest) =>
+    postJSON<ProvisionResult>("/provision", req),
+  // 巡检整体健康状况：非空表示自动回收暂不可用。
+  GetLeaseHealth: async () => {
+    const response = await webFetch<{ items?: Lease[]; health?: string }>("/leases");
+    return response.health ?? "";
+  },
 
   InstallHyperV: (restart: boolean) =>
     postJSON<HyperVInstallResult>("/environment/install-hyperv", { restart }),

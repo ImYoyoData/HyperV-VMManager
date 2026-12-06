@@ -132,7 +132,9 @@ onMounted(async () => {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 30px 28px 24px;
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.25);
+  /* 深色主题下背景与面板颜色接近，纯黑阴影几乎看不出边界。
+     叠一层亮色内描边，把卡片从背景里"拉"出来。 */
+  box-shadow: var(--shadow-floating), var(--shadow-edge);
 }
 
 .login-brand {

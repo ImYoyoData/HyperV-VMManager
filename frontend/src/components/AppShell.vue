@@ -5,6 +5,7 @@ import { NIcon, useMessage, useNotification, type MenuOption } from "naive-ui";
 import { Events } from "@wailsio/runtime";
 import {
   AddCircleOutline,
+  AlarmOutline,
   BuildOutline,
   CopyOutline,
   CubeOutline,
@@ -90,6 +91,11 @@ const menuOptions = computed<MenuOption[]>(() => [
         label: "虚拟机模板",
         key: "/templates",
         icon: renderIcon(CubeOutline),
+      },
+      {
+        label: "租期管理",
+        key: "/leases",
+        icon: renderIcon(AlarmOutline),
       },
       // 浏览器远程桌面依赖网页服务端的中转端点；桌面端用 VMConnect。
       ...(isBrowserMode

@@ -145,6 +145,18 @@ func (r *DeployRequest) DeployName(index int) string {
 	return fmt.Sprintf("%s-%03d", strings.TrimSpace(r.NamePrefix), index)
 }
 
+// Names 返回本次部署会创建的全部名称，顺序与提交顺序一致。
+func (r *DeployRequest) Names() []string {
+	if r.Count < 1 {
+		return nil
+	}
+	out := make([]string, 0, r.Count)
+	for i := 1; i <= r.Count; i++ {
+		out = append(out, r.DeployName(i))
+	}
+	return out
+}
+
 // DeployItemError 是某一条部署失败的原因。
 type DeployItemError struct {
 	Name   string `json:"name"`

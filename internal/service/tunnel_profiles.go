@@ -148,7 +148,14 @@ func (s *HyperVService) SaveTunnelProfile(profile settings.TunnelProfile) (*sett
 		}
 	}
 	// 编辑时 Token 留空表示保持原值，避免脱敏后的界面把 Token 清掉。
+	//
+	// 但这有一个安全前提：必须仍然指向同一台 frps 服务器。否则任何人只要
+	// 把 ServerAddr 改成自己的地址、Token 留空，服务端就会把原 Token 回填，
+	// 随后 frpc 带着这个 Token 连到攻击者的服务器上。
 	if existing != nil && profile.Token == "" {
+		if !sameTunnelServer(*existing, profile) {
+			return nil, errors.New("服务器地址已变更，请重新填写穿透 Token；不会把原服务器的凭据发送到新地址")
+		}
 		profile.Token = existing.Token
 	}
 	if err := validateTunnelRemotePorts(current.TunnelProfiles, profile); err != nil {

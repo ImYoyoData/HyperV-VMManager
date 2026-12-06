@@ -1,6 +1,7 @@
 package hyperv
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,25 +16,30 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		t.Skip("仅 Windows 需要检查 PowerShell 语法")
 	}
 	scripts := map[string]string{
-		"create-disk":    buildScript(createDiskScript, true),
-		"create-vm":      buildScript(createVMScript, true),
-		"clone-export":   buildScript(cloneExportScript, true),
-		"clone-diff":     buildScript(cloneDifferencingScript, true),
-		"clone-import":   buildScript(cloneImportScript, true),
-		"edit":           buildScript(editVMScript, true),
-		"environment":    buildScript(environmentScript, true),
-		"nat-list":       buildScript(natScriptHelpers+portProxyFunctions+listNATScript, true),
-		"nat-create":     buildScript(natScriptHelpers+createNATScript, true),
-		"nat-remove":     buildScript(natScriptHelpers+removeNATScript, true),
-		"nat-add":        buildScript(natScriptHelpers+addNATMappingScript, true),
-		"nat-del":        buildScript(natScriptHelpers+removeNATMappingScript, true),
-		"portproxy-list": buildScript(portProxyFunctions+listPortProxyScript, true),
-		"portproxy-set":  buildScript(portProxyFunctions+applyPortProxyScript, true),
-		"switch-list":    buildScript(listSwitchesScript, true),
+		"create-disk":     buildScript(createDiskScript, true),
+		"create-vm":       buildScript(createVMScript, true),
+		"clone-export":    buildScript(cloneExportScript, true),
+		"clone-diff":      buildScript(cloneDifferencingScript, true),
+		"clone-import":    buildScript(cloneImportScript, true),
+		"edit":            buildScript(editVMScript, true),
+		"environment":     buildScript(environmentScript, true),
+		"nat-list":        buildScript(natScriptHelpers+portProxyFunctions+listNATScript, true),
+		"nat-create":      buildScript(natScriptHelpers+createNATScript, true),
+		"nat-remove":      buildScript(natScriptHelpers+removeNATScript, true),
+		"nat-add":         buildScript(natScriptHelpers+addNATMappingScript, true),
+		"nat-del":         buildScript(natScriptHelpers+removeNATMappingScript, true),
+		"portproxy-list":  buildScript(portProxyFunctions+listPortProxyScript, true),
+		"portproxy-set":   buildScript(portProxyFunctions+applyPortProxyScript, true),
+		"switch-list":     buildScript(listSwitchesScript, true),
 		"host-metrics":    buildScript(hostMetricScript, true),
 		"vm-metrics":      buildScript(metricsScript, true),
 		"checkpoint-list": buildScript(listCheckpointsScript, true),
 		"checkpoint-act":  buildScript(checkpointActionScript, true),
+		// 启用 Hyper-V 与读取功能状态：这两段脚本之前没有语法覆盖，
+		// 加上 -NoRestart 分支一起检查，避免只在真实调用时才报错。
+		"feature-state":         buildScript(featureStateScript, true),
+		"enable-hyperv":         buildScript(fmt.Sprintf(enableHyperVScript, "-NoRestart", "-NoRestart"), true),
+		"enable-hyperv-restart": buildScript(fmt.Sprintf(enableHyperVScript, "", ""), true),
 	}
 	for name, script := range scripts {
 		name, script := name, script

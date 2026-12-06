@@ -142,6 +142,22 @@ func (q *Queue) Submit(kind, target string, payload any) (*Task, error) {
 
 // SubmitForHost 提交绑定到指定主机的任务。
 func (q *Queue) SubmitForHost(hostID, kind, target string, payload any) (*Task, error) {
+	return q.submit(hostID, kind, target, payload, false)
+}
+
+// SubmitUnique 提交任务，并在同一把锁内拒绝同一目标上已有未完成的同类任务。
+//
+// 先查后加（ensureNoActiveTask + SubmitForHost）在并发下会同时通过检查，
+// 典型场景是用户连点两次批量部署：两次都会通过检查，最终提交两批同名任务，
+// 后一批必然在 PowerShell 层因“已存在同名虚拟机”失败。
+// 这里把检查放进与入队相同的临界区，保证原子性。
+//
+// 检查范围覆盖全部任务记录，不受 List 的 200 条窗口限制。
+func (q *Queue) SubmitUnique(hostID, kind, target string, payload any) (*Task, error) {
+	return q.submit(hostID, kind, target, payload, true)
+}
+
+func (q *Queue) submit(hostID, kind, target string, payload any, unique bool) (*Task, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("无法序列化任务参数: %w", err)
@@ -151,6 +167,12 @@ func (q *Queue) SubmitForHost(hostID, kind, target string, payload any) (*Task, 
 	if _, ok := q.handlers[kind]; !ok {
 		q.mu.Unlock()
 		return nil, fmt.Errorf("未知的任务类型: %s", kind)
+	}
+	if unique {
+		if existing := q.activeLocked(kind, target); existing != "" {
+			q.mu.Unlock()
+			return nil, fmt.Errorf("该目标已有未完成的同类任务（%s），请等待完成后再提交", existing)
+		}
 	}
 
 	now := time.Now()
@@ -548,6 +570,23 @@ func (q *Queue) emitSafe(task Task) {
 		_ = recover()
 	}()
 	fn(task)
+}
+
+// activeLocked 返回同一目标上未完成的同类任务 ID，没有则返回空字符串。
+// 调用方必须已持有 q.mu。
+//
+// 只扫描任务记录本身就是完整的：任务被裁掉代表已经是很久以前的记录，
+// 不可能仍在排队或运行。
+func (q *Queue) activeLocked(kind, target string) string {
+	for _, e := range q.entries {
+		if e.task.Kind != kind || e.task.Target != target {
+			continue
+		}
+		if e.task.Status == StatusQueued || e.task.Status == StatusRunning {
+			return e.task.ID
+		}
+	}
+	return ""
 }
 
 func (q *Queue) trimLocked() {

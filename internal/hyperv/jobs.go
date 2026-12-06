@@ -731,7 +731,7 @@ func (c *Client) Update(ctx context.Context, name string, req EditRequest, progr
 		"nestedVirtualization": req.NestedVirtualization,
 		"disks":                req.Disks,
 		"stopVMForDiskResize":  req.StopVMForDiskResize,
-		"isoPath":               req.ISOPath,
+		"isoPath":              req.ISOPath,
 		"notes":                req.Notes,
 		"automaticStartAction": req.AutomaticStartAction,
 		"automaticStartDelay":  req.AutomaticStartDelay,

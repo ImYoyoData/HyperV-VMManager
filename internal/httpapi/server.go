@@ -23,6 +23,7 @@ import (
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/captcha"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/lease"
 	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/rdp"
 	"hypervvmmanager/internal/settings"
@@ -108,6 +109,15 @@ type Backend interface {
 	SaveTemplate(item template.Template) (*template.Template, error)
 	RemoveTemplate(id string) error
 	DeployTemplate(req template.DeployRequest) (*template.DeployResult, error)
+
+	// 租期：到期停机、宽容期、自动回收。
+	ListLeases() []lease.Lease
+	SaveLease(item lease.Lease) (*lease.Lease, error)
+	RemoveLease(id string) error
+	RenewLease(id string, days int) (*lease.Lease, error)
+	GetLeaseByVM(vmName string) (*lease.Lease, bool)
+	GetLeaseHealth() string
+	Provision(req lease.ProvisionRequest) (*lease.ProvisionResult, error)
 
 	ListPortForwards() []portforward.Rule
 	GetPortForwardStatuses() map[string]portforward.Status
@@ -477,6 +487,18 @@ func isAdminPath(path string, method string) bool {
 	if strings.HasPrefix(path, "/api/v1/environment/install-hyperv") {
 		return true
 	}
+	// 穿透配置里保存着 frps 的 Token，属于凭据。write 级 Key 不应该
+	// 能读到或改动它，否则一个只有"提交任务"权限的 Key 就能把 Token
+	// 导向自己的服务器。
+	if strings.HasPrefix(path, "/api/v1/tunnel") {
+		return true
+	}
+	// 租期到期会自动删除虚拟机和虚拟硬盘，属于不可逆操作。
+	// 开通接口本身允许 write（付费平台需要它），但"改租期/续费/删记录"
+	// 必须 admin，避免一个只能开机的 Key 把别人的到期时间改掉。
+	if strings.HasPrefix(path, "/api/v1/leases") {
+		return true
+	}
 	return false
 }
 
@@ -572,10 +594,15 @@ func (s *Server) routes() http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /api/v1/host/metrics", func(w http.ResponseWriter, r *http.Request) {
-		updatedAt, errText := s.backend.GetMetricsStatus()
+		// 宿主机指标与虚拟机采样是两条独立通路：前者只依赖 WMI，即使没装
+		// Hyper-V 也能正常采集。因此不能复用虚拟机采样的错误文案，否则
+		// 总览页会在宿主机数据完全正常时显示"资源采样不可用"。
+		updatedAt := ""
+		for _, sample := range s.backend.GetHostMetrics() {
+			updatedAt = sample.Timestamp
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"updatedAt": updatedAt,
-			"error":     errText,
 			"latest":    s.backend.GetLatestHostMetric(),
 			"samples":   s.backend.GetHostMetrics(),
 		})
@@ -603,6 +630,34 @@ func (s *Server) routes() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/v1/templates/{id}/deploy", s.handleDeployTemplate)
+
+	// ---------- 租期与自动回收 ----------
+	mux.HandleFunc("GET /api/v1/leases", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":  s.backend.ListLeases(),
+			"health": s.backend.GetLeaseHealth(),
+		})
+	})
+	mux.HandleFunc("POST /api/v1/leases", s.handleSaveLease)
+	mux.HandleFunc("DELETE /api/v1/leases/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.backend.RemoveLease(r.PathValue("id")); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/v1/leases/{id}/renew", s.handleRenewLease)
+	mux.HandleFunc("GET /api/v1/vms/{name}/lease", func(w http.ResponseWriter, r *http.Request) {
+		item, ok := s.backend.GetLeaseByVM(r.PathValue("name"))
+		if !ok {
+			writeError(w, http.StatusNotFound, errors.New("该虚拟机没有设置租期"))
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+	})
+	// 开通：一次调用完成建机 + 设置租期，供付费平台对接。
+	mux.HandleFunc("POST /api/v1/provision", s.handleProvision)
+
 	mux.HandleFunc("GET /api/v1/skill.md", s.handleSkill)
 
 	// ---------- 虚拟机 ----------
@@ -1274,6 +1329,26 @@ POST /api/v1/vms
   按模板批量创建，返回 202 与 {"total":3,"tasks":[{"taskId","name"}],"errors":[{"name","reason"}]}。
   count 上限 50；部分失败会在 errors 中逐条说明，不影响其他条目。
 
+### 租期与自动回收
+对接付费平台的核心能力：开通即设置到期时间，到期自动停机，宽容期结束后可自动删除。
+
+- POST   /api/v1/provision                 一键开通（建机 + 设置租期）
+  请求：{"templateId":"tpl-1","name":"web-001","days":30,"graceDays":3,
+         "autoDelete":true,"start":true,"externalId":"ORDER-123"}
+  返回 202：{"taskId":"...","vmName":"web-001","lease":{...},"startTaskId":"..."}
+  write 权限即可调用；autoDelete 默认 false，需显式开启才会删除磁盘。
+- GET    /api/v1/leases                    租期列表（status 按当前时间实时推导）
+- POST   /api/v1/leases                    新增或更新租期（管理员权限）
+  字段：vmName、expiresAt（RFC3339）、graceDays、autoDelete、externalId、note
+- POST   /api/v1/leases/{id}/renew         续费 {"days":30}（管理员权限）
+  已过期的记录从当前时间开始计算，不会续完仍然过期。
+- DELETE /api/v1/leases/{id}               停止自动管理（不删除虚拟机，管理员权限）
+- GET    /api/v1/vms/{name}/lease          按虚拟机查询租期，没有则 404
+
+状态机：active（使用中）→ grace（已到期、已关机、宽容期内）
+      → reclaiming（提交删除）→ reclaimed（已删除）。
+宽容期内续费可回到 active；autoDelete=false 时停在 grace，由人工处理。
+
 ### 资源指标
 - GET /api/v1/metrics                  所有虚拟机的最新采样 {"updatedAt","error","items":{"<vm>":{...}}}
 - GET /api/v1/vms/{name}/metrics       单机历史采样（最近 10 分钟，5 秒一个点）
@@ -1808,7 +1883,7 @@ func writeError(w http.ResponseWriter, status int, err error) {
 }
 
 // extractQuotedOrWord 从 PowerShell 错误里取出被引用的命令名。
-// 兼容中文引号“”和英文引号""、''。
+// 兼容中文引号“”和英文引号""、”。
 func extractQuotedOrWord(text, after string) string {
 	idx := strings.Index(text, after)
 	if idx < 0 {
@@ -1874,6 +1949,45 @@ func looksLikeCmdlet(value string) bool {
 
 // 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
 // 这里只负责对外文案。
+// isActionableChinese 判断错误信息是否已经是一条可直接展示的中文说明。
+//
+// 我们自己抛出的业务错误都满足三个特征：含中文、含明确的处置动词
+// （请、先、然后、建议、可以等），且不含 PowerShell 的英文报错特征。
+// 满足时不应再做关键词改写——改写的结果通常更笼统。
+func isActionableChinese(text string) bool {
+	hasChinese := false
+	for _, r := range text {
+		if r >= 0x4e00 && r <= 0x9fff {
+			hasChinese = true
+			break
+		}
+	}
+	if !hasChinese {
+		return false
+	}
+	// 原始 PowerShell/系统错误在这里会被拦下，交给下面的规则翻译。
+	for _, loud := range []string{
+		"无法将", "项识别为", "CategoryInfo", "FullyQualifiedErrorId",
+		"At line:", "Exception", "exit status", "无法解析 PowerShell",
+		"Microsoft-Hyper-V", "Get-", "Set-", "Add-", "Remove-", "Enable-",
+		"Install-WindowsFeature", "not recognized", "Access is denied",
+		"系统找不到指定的",
+	} {
+		if strings.Contains(text, loud) {
+			return false
+		}
+	}
+	// 已经是给人看的说明：带引导动词或句末标点。
+	for _, hint := range []string{
+		"请", "先", "然后", "建议", "可以", "需要", "不要", "无法", "必须", "或",
+	} {
+		if strings.Contains(text, hint) {
+			return true
+		}
+	}
+	return false
+}
+
 // humanizeError 把底层实现细节（os / PowerShell / JSON 解析）翻译成
 // 用户能理解并据此行动的说明。原始错误仍然通过应用日志保留，
 // 这里只负责对外文案。
@@ -1884,6 +1998,14 @@ func humanizeError(err error) string {
 	raw := strings.TrimSpace(err.Error())
 	if raw == "" {
 		return ""
+	}
+
+	// 我们自己写的业务错误本来就是给人看的中文说明，直接放行。
+	// 否则下面的关键词匹配（例如 "Hyper-V 组件"、"找不到"）会把
+	// 更具体的指引替换成更笼统的一句话，反而降低可操作性。
+	// 判断依据：不含 ASCII 英文句子、且带有中文可操作词汇。
+	if isActionableChinese(raw) {
+		return raw
 	}
 
 	// 文件系统错误：权限和路径是最常见的两类。
@@ -1910,7 +2032,12 @@ func humanizeError(err error) string {
 			)
 		}
 		return "当前系统缺少必要的 Hyper-V 命令。通常是 Hyper-V 组件未安装，或服务端不是管理员权限。请在“环境检查”页按提示处理。"
-	case strings.Contains(raw, "Hyper-V 组件") || strings.Contains(raw, "Microsoft-Hyper-V"):
+	// 只匹配 PowerShell/DISM 的原始英文报错。不要用 "Hyper-V 组件" 这类
+	// 中文短语做判断：我们自己的错误提示里就含有这个词，会被误判成
+	// "组件未安装"并覆盖掉原本更具体的说明。
+	case strings.Contains(raw, "Microsoft-Hyper-V") ||
+		strings.Contains(raw, "Hyper-V Platform") ||
+		strings.Contains(raw, "Hyper-V 平台"):
 		return "Hyper-V 组件未安装或未启用。请在“环境检查”页按提示启用，然后重启电脑。"
 	}
 

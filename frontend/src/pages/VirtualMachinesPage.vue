@@ -142,6 +142,15 @@ watch(selectedVM, (vm) => {
   }
 });
 
+// 抽屉关闭时必须停掉采样轮询：之前只在组件卸载时停，用户看一次详情
+// 就留下一个永久定时器，持续对已关闭的虚拟机发请求。
+// 启动仍由 openDetail 负责，避免这里读到还没更新的 selectedName。
+watch(showDetail, (visible) => {
+  if (!visible) {
+    stopMetricPolling();
+  }
+});
+
 const showEdit = ref(false);
 const showDelete = ref(false);
 const editSource = ref<VM | null>(null);
@@ -281,6 +290,14 @@ function vmSwitch(vm: VM): string {
 }
 
 const columns: DataTableColumns<VM> = [
+  // 勾选列是批量启停、批量删除的入口。之前只有 checked-row-keys 绑定
+  // 而没有这一列，导致批量操作栏永远不出现，整段批量逻辑实际不可达。
+  // 窄屏下不固定，否则横向滚动时勾选框会挤掉名称列。
+  {
+    type: "selection",
+    key: "__selection",
+    width: 40,
+  },
   {
     title: "名称",
     key: "name",
@@ -719,20 +736,26 @@ async function batchPower(action: "start" | "stop") {
     negativeText: "取消",
     onPositiveClick: async () => {
       batchBusy.value = true;
+      // 并发提交：任务本身就是并行的，这里如果逐个 await，20 台就要等
+      // 20 次网络往返，用户会以为程序卡住。提交本身很轻，直接并发。
+      const results = await Promise.allSettled(
+        targets.map((vm) => HyperVService.SubmitPower(vm.name, action))
+      );
       let submitted = 0;
       const failures: string[] = [];
-      for (const vm of targets) {
-        try {
-          await HyperVService.SubmitPower(vm.name, action);
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
           submitted += 1;
-        } catch (err) {
-          failures.push(`${vm.name}：${errorMessage(err)}`);
+        } else {
+          failures.push(`${targets[index].name}：${errorMessage(result.reason)}`);
         }
-      }
+      });
       batchBusy.value = false;
       void taskStore.fetch();
       if (failures.length === 0) {
         message.success(`已提交 ${submitted} 个${label}任务，正在并行执行`);
+      } else if (submitted === 0) {
+        message.error(`全部 ${failures.length} 台提交失败：${failures[0]}`);
       } else {
         message.warning(
           `已提交 ${submitted} 个任务，${failures.length} 台失败：${failures[0]}${
@@ -795,6 +818,26 @@ async function handleAction(key: string, vm: VM) {
       return;
     case "delete":
       openDelete(vm);
+      return;
+    // 强制断电会立刻切断电源，未保存的数据直接丢失；重启会中断正在运行
+    // 的进程。两者都无法撤销，必须二次确认。
+    case "turnoff":
+      dialog.warning({
+        title: "强制断电",
+        content: `将立即切断「${vm.name}」的电源，不做正常关机流程。虚拟机内未保存的数据会丢失，文件系统也可能损坏。确定继续？`,
+        positiveText: "强制断电",
+        negativeText: "取消",
+        onPositiveClick: () => submitPower(vm, key),
+      });
+      return;
+    case "restart":
+      dialog.warning({
+        title: "重启虚拟机",
+        content: `将重启「${vm.name}」，虚拟机内的服务会短暂中断。确定继续？`,
+        positiveText: "重启",
+        negativeText: "取消",
+        onPositiveClick: () => submitPower(vm, key),
+      });
       return;
     default:
       await submitPower(vm, key);
@@ -1726,7 +1769,8 @@ async function restartElevated() {
     </n-data-table>
   </div>
 
-  <n-drawer v-model:show="showDetail" :width="560" placement="right">
+  <!-- 窄屏用全宽：固定 560px 在 480px 手机上会把右侧内容裁到屏幕外。 -->
+  <n-drawer v-model:show="showDetail" :width="view === 'mobile' ? '100%' : 560" placement="right">
     <n-drawer-content v-if="selectedVM" closable>
       <template #header>
         <div class="drawer-title">
@@ -1981,8 +2025,10 @@ async function restartElevated() {
 
       <div class="detail-section">
         <div class="detail-section-title">虚拟硬盘</div>
+        <!-- 详情读取失败时列表摘要里没有磁盘信息，不能断言"没有虚拟硬盘"，
+             否则用户会以为磁盘丢了。 -->
         <div v-if="(selectedVM.hardDrives ?? []).length === 0" class="empty-hint">
-          没有虚拟硬盘
+          {{ detailError ? "无法读取磁盘信息（详情加载失败）" : "没有虚拟硬盘" }}
         </div>
         <div v-for="disk in selectedVM.hardDrives ?? []" :key="disk.path" class="adapter-card">
           <div class="adapter-title">

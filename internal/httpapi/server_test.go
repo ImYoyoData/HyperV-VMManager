@@ -1,17 +1,18 @@
 package httpapi_test
 
 import (
-	"os"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
+	"hypervvmmanager/internal/lease"
 	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
@@ -135,6 +136,71 @@ func (f *fakeBackend) DeployTemplate(req template.DeployRequest) (*template.Depl
 func (f *fakeBackend) InstallHyperV(restart bool) (*hyperv.HyperVInstallResult, error) {
 	f.installCalls++
 	return &hyperv.HyperVInstallResult{Ok: true, NeedsReboot: !restart, Message: "已安装"}, nil
+}
+
+// ---------- 租期 ----------
+
+func (f *fakeBackend) ListLeases() []lease.Lease {
+	return []lease.Lease{{
+		ID:        "lease-1",
+		VMName:    "vm-1",
+		ExpiresAt: "2026-12-31T23:59:59Z",
+		GraceDays: 3,
+		Status:    lease.StatusActive,
+	}}
+}
+
+func (f *fakeBackend) SaveLease(item lease.Lease) (*lease.Lease, error) {
+	if strings.TrimSpace(item.VMName) == "" {
+		return nil, errors.New("虚拟机名称不能为空")
+	}
+	if item.ID == "" {
+		item.ID = "lease-saved"
+	}
+	return &item, nil
+}
+
+func (f *fakeBackend) RemoveLease(id string) error {
+	if id == "missing" {
+		return errors.New("租期记录不存在")
+	}
+	return nil
+}
+
+func (f *fakeBackend) RenewLease(id string, days int) (*lease.Lease, error) {
+	if id == "missing" {
+		return nil, errors.New("租期记录不存在，可能已被删除")
+	}
+	if days < 1 || days > 3650 {
+		return nil, errors.New("续费天数必须在 1 到 3650 之间")
+	}
+	return &lease.Lease{ID: id, VMName: "vm-1", Status: lease.StatusActive}, nil
+}
+
+func (f *fakeBackend) GetLeaseByVM(vmName string) (*lease.Lease, bool) {
+	if vmName == "vm-1" {
+		return &lease.Lease{ID: "lease-1", VMName: vmName, Status: lease.StatusActive}, true
+	}
+	return nil, false
+}
+
+func (f *fakeBackend) GetLeaseHealth() string { return "" }
+
+func (f *fakeBackend) Provision(req lease.ProvisionRequest) (*lease.ProvisionResult, error) {
+	if strings.TrimSpace(req.TemplateID) == "" {
+		return nil, errors.New("缺少模板 ID")
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		return nil, errors.New("虚拟机名称无效: 名称不能为空")
+	}
+	if req.Days < 1 || req.Days > 3650 {
+		return nil, errors.New("租期天数必须在 1 到 3650 之间")
+	}
+	return &lease.ProvisionResult{
+		TaskID: "T-PROVISION",
+		VMName: req.Name,
+		Lease:  lease.Lease{ID: "lease-new", VMName: req.Name, Status: lease.StatusActive},
+	}, nil
 }
 
 func (f *fakeBackend) GetVMMetrics(name string) []hyperv.VMMetric {
@@ -1028,5 +1094,150 @@ func TestHTTPAPIInstallHyperVRequiresAdmin(t *testing.T) {
 	}
 	if backend.installCalls != 1 {
 		t.Fatalf("应执行一次安装，实际 %d", backend.installCalls)
+	}
+}
+
+// 租期接口的完整路径：列表、保存、续费、按虚拟机查询、开通。
+func TestHTTPAPILeases(t *testing.T) {
+	backend := &fakeBackend{}
+	server := httpapi.New(backend, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: 0,
+		Username: "admin", Password: "secret",
+		APIKeys: []settings.APIKey{
+			{ID: "admin-key", Name: "admin", Token: "secret-token", Permission: settings.PermissionAdmin},
+			{ID: "write-key", Name: "writer", Token: "write-token", Permission: settings.PermissionWrite},
+		},
+	})
+	defer server.Shutdown()
+	if !status.Running {
+		t.Fatalf("启动失败: %s", status.Error)
+	}
+	base := "http://" + status.Address
+
+	// 列表
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/leases", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("列表应返回 200，实际 %d: %s", response.StatusCode, body)
+	}
+	var list struct {
+		Items []lease.Lease `json:"items"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].VMName != "vm-1" {
+		t.Fatalf("列表内容不正确: %+v", list.Items)
+	}
+
+	// 保存：缺少 VMName 应 400
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/leases", "secret-token", map[string]any{})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法请求应返回 400，实际 %d", response.StatusCode)
+	}
+
+	// 保存合法记录
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/leases", "secret-token", map[string]any{
+		"vmName": "vm-2", "expiresAt": "2026-12-31T23:59:59Z", "graceDays": 7,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("保存应返回 200，实际 %d: %s", response.StatusCode, body)
+	}
+
+	// 续费：非法天数
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/leases/lease-1/renew", "secret-token", map[string]any{"days": 0})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法续费天数应返回 400，实际 %d", response.StatusCode)
+	}
+	// 续费：记录不存在
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/leases/missing/renew", "secret-token", map[string]any{"days": 30})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("不存在的租期应返回 400，实际 %d", response.StatusCode)
+	}
+	// 续费成功
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/leases/lease-1/renew", "secret-token", map[string]any{"days": 30})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("续费应返回 200，实际 %d: %s", response.StatusCode, body)
+	}
+
+	// 按虚拟机查询：有记录 / 无记录
+	response, _ = doRequest(t, http.MethodGet, base+"/api/v1/vms/vm-1/lease", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("已有租期应返回 200，实际 %d", response.StatusCode)
+	}
+	response, _ = doRequest(t, http.MethodGet, base+"/api/v1/vms/vm-9/lease", "secret-token", nil)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("没有租期应返回 404，实际 %d", response.StatusCode)
+	}
+
+	// 删除记录
+	response, _ = doRequest(t, http.MethodDelete, base+"/api/v1/leases/lease-1", "secret-token", nil)
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("删除应返回 204，实际 %d", response.StatusCode)
+	}
+
+	// write 级 Key 不能改租期：到期会自动删虚拟机，属于不可逆操作。
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/leases", "write-token", map[string]any{
+		"vmName": "vm-3", "expiresAt": "2026-12-31T23:59:59Z",
+	})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("write Key 改租期应被拒绝，实际 %d", response.StatusCode)
+	}
+}
+
+// 开通接口：一次调用完成建机 + 设租期。
+func TestHTTPAPIProvision(t *testing.T) {
+	backend := &fakeBackend{}
+	server := httpapi.New(backend, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: 0,
+		Username: "admin", Password: "secret",
+		APIKeys: []settings.APIKey{
+			{ID: "admin-key", Name: "admin", Token: "secret-token", Permission: settings.PermissionAdmin},
+			{ID: "write-key", Name: "writer", Token: "write-token", Permission: settings.PermissionWrite},
+			{ID: "read-key", Name: "reader", Token: "read-token", Permission: settings.PermissionRead},
+		},
+	})
+	defer server.Shutdown()
+	if !status.Running {
+		t.Fatalf("启动失败: %s", status.Error)
+	}
+	base := "http://" + status.Address
+
+	// 付费平台用 write Key 即可开通（不需要 admin）。
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/provision", "write-token", map[string]any{
+		"templateId": "tpl-1", "name": "web-001", "days": 30, "graceDays": 3, "autoDelete": true,
+	})
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("开通应返回 202，实际 %d: %s", response.StatusCode, body)
+	}
+	var result lease.ProvisionResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.TaskID == "" || result.VMName != "web-001" {
+		t.Fatalf("开通结果不完整: %+v", result)
+	}
+
+	// 参数校验
+	bad := []map[string]any{
+		{"templateId": "", "name": "a", "days": 30},
+		{"templateId": "tpl-1", "name": "", "days": 30},
+		{"templateId": "tpl-1", "name": "a", "days": 0},
+		{"templateId": "tpl-1", "name": "a", "days": 4000},
+	}
+	for i, payload := range bad {
+		response, _ := doRequest(t, http.MethodPost, base+"/api/v1/provision", "write-token", payload)
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("第 %d 个非法请求应返回 400，实际 %d", i, response.StatusCode)
+		}
+	}
+
+	// 只读 Key 不能开通
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/provision", "read-token", map[string]any{
+		"templateId": "tpl-1", "name": "web-002", "days": 30,
+	})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("只读 Key 开通应被拒绝，实际 %d", response.StatusCode)
 	}
 }

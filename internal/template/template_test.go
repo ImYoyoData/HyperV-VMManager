@@ -154,6 +154,24 @@ func TestDeployNameAndValidation(t *testing.T) {
 	}
 }
 
+func TestDeployRequestNames(t *testing.T) {
+	req := template.DeployRequest{TemplateID: "t", Count: 3, NamePrefix: " web "}
+	names := req.Names()
+	want := []string{"web-001", "web-002", "web-003"}
+	if len(names) != len(want) {
+		t.Fatalf("名称数量 = %d，期望 %d", len(names), len(want))
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("第 %d 个名称 = %q，期望 %q", i, names[i], want[i])
+		}
+	}
+
+	// Count 非法时返回 nil，避免上层把空列表误当成"没有冲突"。
+	if got := (&template.DeployRequest{Count: 0}).Names(); got != nil {
+		t.Fatalf("Count=0 应返回 nil，实际 %v", got)
+	}
+}
 func TestCloneTemplateNormalizes(t *testing.T) {
 	store := template.NewStore(filepath.Join(t.TempDir(), "templates.json"))
 	item := template.Template{

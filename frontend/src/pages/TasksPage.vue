@@ -42,7 +42,9 @@ const taskStore = useTaskStore();
 const selectedId = ref("");
 const showDetail = ref(false);
 const logBox = ref<HTMLElement | null>(null);
-const canceling = ref("");
+// 用集合而不是单个字符串：同时取消多个任务时，单值会被后一个覆盖，
+// 前一个按钮的 loading 会提前消失，用户可以重复点击。
+const canceling = ref<Set<string>>(new Set());
 const clearing = ref(false);
 /** 用户往上滚看日志时暂停自动跟随，避免被新日志拽回底部。 */
 const followLogs = ref(true);
@@ -268,7 +270,7 @@ const columns: DataTableColumns<Task> = [
                     size: "tiny",
                     tertiary: true,
                     type: "error",
-                    loading: canceling.value === row.id,
+                    loading: canceling.value.has(row.id),
                     onClick: () => cancelTask(row),
                   },
                   { default: () => "取消" }
@@ -322,7 +324,7 @@ function cancelTask(task: Task) {
     positiveText: "取消任务",
     negativeText: "继续等待",
     onPositiveClick: async () => {
-      canceling.value = task.id;
+      canceling.value = new Set(canceling.value).add(task.id);
       try {
         await taskStore.cancel(task.id);
         // 这只是“请求已发送”，任务真正停下需要 worker 响应。
@@ -331,7 +333,9 @@ function cancelTask(task: Task) {
       } catch (err) {
         message.error(errorMessage(err));
       } finally {
-        canceling.value = "";
+        const next = new Set(canceling.value);
+        next.delete(task.id);
+        canceling.value = next;
       }
     },
   });
@@ -575,7 +579,7 @@ onBeforeUnmount(() => {
     </n-data-table>
   </div>
 
-  <n-drawer v-model:show="showDetail" :width="680" placement="right">
+  <n-drawer v-model:show="showDetail" :width="view === 'mobile' ? '100%' : 680" placement="right">
     <n-drawer-content v-if="selectedTask" closable>
       <template #header>
         <div class="drawer-title">
@@ -653,11 +657,13 @@ onBeforeUnmount(() => {
               <template #icon><n-icon :component="RefreshOutline" /></template>
               重新加载
             </n-button>
-            <n-button size="tiny" quaternary @click="copyLogs">
+            <!-- 详情还在加载时只有列表里的 20 条摘要日志，此时复制/下载会拿到
+                 不完整的内容，禁用掉避免误导。 -->
+            <n-button size="tiny" quaternary :disabled="detailLoading" @click="copyLogs">
               <template #icon><n-icon :component="CopyOutline" /></template>
               复制
             </n-button>
-            <n-button size="tiny" quaternary @click="downloadLogs">
+            <n-button size="tiny" quaternary :disabled="detailLoading" @click="downloadLogs">
               <template #icon><n-icon :component="DownloadOutline" /></template>
               下载
             </n-button>
@@ -696,7 +702,7 @@ onBeforeUnmount(() => {
             size="small"
             type="error"
             ghost
-            :loading="canceling === selectedTask.id"
+            :loading="canceling.has(selectedTask.id)"
             @click="cancelTask(selectedTask)"
           >
             取消任务
