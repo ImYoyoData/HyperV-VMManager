@@ -17,6 +17,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"hypervvmmanager/internal/httpapi"
+	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/service"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
@@ -91,8 +92,21 @@ func main() {
 	// 服务器模式常部署在容器 / systemd 下，标准输出可能被长期保留，
 	// 因此默认不回显明文密码，需要时显式开启。
 	printPassword := flag.Bool("print-password", false, "在服务器模式启动时打印网页登录密码")
+	// 自动化环境（CI、Windows 服务、容器）里无法响应 UAC 弹窗，
+	// 用这个开关跳过自动提权，保持以当前权限运行。
+	noElevate := flag.Bool("no-elevate", false, "不尝试以管理员身份重新启动")
 	flag.Parse()
 	if *headless || builtAsServer {
+		// 服务端构建没有管理员清单，普通权限下所有 Hyper-V 操作都会失败。
+		// 启动时自动请求提权；用户拒绝则继续以普通权限运行并在界面上提示。
+		if !*noElevate && !hyperv.IsAdmin() {
+			launched, err := hyperv.RelaunchElevated(os.Args[1:])
+			if launched {
+				log.Println("已以管理员身份重新启动，当前进程退出")
+				return
+			}
+			log.Printf("未能以管理员身份启动：%v", err)
+		}
 		runHeadless(*printPassword)
 		return
 	}

@@ -171,18 +171,30 @@ const columns: DataTableColumns<Lease> = [
   {
     title: "虚拟机",
     key: "vmName",
-    width: 170,
+    width: 176,
     fixed: "left",
-    render: (row) =>
-      h("div", null, [
+    render: (row) => {
+      // 订单号与备注放在名称下方，比单独占一列更省横向空间，
+      // 也便于一眼看出这台虚拟机属于哪张订单。
+      const subParts: string[] = [];
+      if (row.externalId) subParts.push(row.externalId);
+      if (row.note) subParts.push(row.note);
+      return h("div", null, [
         h("div", { class: "cell-strong" }, row.vmName),
-        row.note ? h("div", { class: "vm-sub" }, row.note) : null,
-      ]),
+        subParts.length > 0
+          ? h(
+              "div",
+              { class: "vm-sub mono-text", title: subParts.join(" · ") },
+              subParts.join(" · ")
+            )
+          : null,
+      ]);
+    },
   },
   {
     title: "状态",
     key: "status",
-    width: 92,
+    width: 84,
     render: (row) =>
       h(
         NTag,
@@ -194,7 +206,7 @@ const columns: DataTableColumns<Lease> = [
     {
       title: "到期时间",
       key: "expiresAt",
-      width: 160,
+      width: 148,
       render: (row) => h("span", null, formatDateTime(row.expiresAt)),
     },
     { hideOnMobile: true }
@@ -202,7 +214,7 @@ const columns: DataTableColumns<Lease> = [
   {
     title: "剩余",
     key: "remaining",
-    width: 150,
+    width: 138,
     render: (row) =>
       h(
         "span",
@@ -214,7 +226,7 @@ const columns: DataTableColumns<Lease> = [
     {
       title: "自动回收",
       key: "grace",
-      width: 150,
+      width: 140,
       render: (row) =>
         h(
           "span",
@@ -224,20 +236,10 @@ const columns: DataTableColumns<Lease> = [
     },
     { hideOnMobile: true }
   ),
-  responsive(
-    {
-      title: "订单号",
-      key: "externalId",
-      width: 130,
-      ellipsis: { tooltip: true },
-      render: (row) => h("span", { class: "mono-text" }, row.externalId || "—"),
-    },
-    { hideOnMobile: true, hideOnTablet: true }
-  ),
   {
     title: "操作",
     key: "actions",
-    width: 190,
+    width: 176,
     fixed: "right",
     render: (row) =>
       h("div", { class: "row-actions" }, [
@@ -527,6 +529,7 @@ async function submitEditLease() {
         size="small"
         :row-key="(row: Lease) => row.id"
         :pagination="{ pageSize: 20 }"
+        :scroll-x="862"
       >
         <template #empty>
           <div class="empty-state">

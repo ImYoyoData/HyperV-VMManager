@@ -205,6 +205,14 @@ Release 中也提供 `HyperV-VMManager-server.exe`（Windows x64，无窗口）�
 启动后会打印网页地址、登录用户名和密码（来自 `settings.json`）。浏览器登录需要完成服务端校验的滑块验证；
 服务端停止后网页会立即断开，重新启动后原任务历史和配置仍然保留。
 
+服务端默认会在启动时通过 UAC 请求管理员权限：Hyper-V 的所有操作都要求提权，
+普通权限下建机、开机、删除会全部失败。自动化环境（CI、容器、由服务管理器以
+SYSTEM 身份运行的服务）无法响应 UAC 弹窗，用 `-no-elevate` 跳过：
+
+```powershell
+.\bin\hyperv-vmmanager-server.exe -headless -no-elevate
+```
+
 ## 构建
 
 ```powershell
