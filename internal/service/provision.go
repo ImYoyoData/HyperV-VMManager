@@ -9,7 +9,6 @@ import (
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/lease"
-	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/template"
 )
 
@@ -109,6 +108,3 @@ func (s *HyperVService) ProvisionFromTemplate(templateID, name string, days int,
 		AutoDelete: autoDelete,
 	})
 }
-
-// 断言：租期回收依赖删除任务，任务类型必须存在。
-var _ = tasks.KindDelete

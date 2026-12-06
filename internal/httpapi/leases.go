@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"errors"
 	"net/http"
 
 	"hypervvmmanager/internal/lease"
@@ -56,6 +55,3 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, result)
 }
-
-// 断言错误类型可用，避免 errors 导入被优化掉。
-var _ = errors.New

@@ -10,7 +10,6 @@ import (
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/lease"
-	"hypervvmmanager/internal/tasks"
 )
 
 // leaseTickInterval 是租期巡检间隔。
@@ -288,9 +287,6 @@ func (s *HyperVService) forgetLeaseForVM(vmName string) {
 		applog.Warn("清理租期记录失败 %s: %v", vmName, err)
 	}
 }
-
-// 断言任务类型常量存在，避免租期回收引用了错误的 Kind。
-var _ = tasks.KindDelete
 
 var (
 	errInvalidLeaseDays = errors.New("续费天数必须在 1 到 3650 之间")
