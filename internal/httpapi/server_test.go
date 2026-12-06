@@ -23,6 +23,7 @@ type fakeBackend struct {
 	lastDeleteFiles bool
 	summaryCalls    int
 	lastNAT         hyperv.CreateNATRequest
+	envRefreshes    int
 }
 
 func (f *fakeBackend) ListVMs() ([]hyperv.VM, error) {
@@ -94,6 +95,11 @@ func (f *fakeBackend) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Tas
 
 func (f *fakeBackend) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error) {
 	return []hyperv.Checkpoint{{Name: "clean", ID: "cp-1", IsCurrent: true}}, nil
+}
+
+func (f *fakeBackend) RefreshEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
+	f.envRefreshes++
+	return f.GetEnvironmentStatus()
 }
 
 func (f *fakeBackend) ResolveVMRDPAddress(vmName, networkName string) (string, error) {
@@ -802,5 +808,28 @@ func TestExtractCmdletNameFromPowerShellError(t *testing.T) {
 		if !strings.Contains(got, tc.want) {
 			t.Fatalf("%q 应包含命令名 %q，实际 %q", tc.raw, tc.want, got)
 		}
+	}
+}
+
+func TestHTTPAPIEnvironmentRefreshSkipsCache(t *testing.T) {
+	backend, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 普通请求走缓存路径，不触发刷新。
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/environment", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("环境检查应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+	if backend.envRefreshes != 0 {
+		t.Fatalf("普通请求不应触发强制刷新，实际 %d 次", backend.envRefreshes)
+	}
+
+	// refresh=1 必须绕过缓存。
+	response, body = doRequest(t, http.MethodGet, base+"/api/v1/environment?refresh=1", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("强制刷新应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+	if backend.envRefreshes != 1 {
+		t.Fatalf("refresh=1 应触发一次强制刷新，实际 %d 次", backend.envRefreshes)
 	}
 }

@@ -75,6 +75,7 @@ type Backend interface {
 	ResolveVMRDPAddress(vmName, networkName string) (string, error)
 
 	GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
+	RefreshEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
 	GetEnhancedSessionStatus() (*hyperv.EnhancedSessionStatus, error)
 	SetEnhancedSession(enabled bool) error
 	GetHostCapacity() (*hyperv.HostCapacity, error)
@@ -652,7 +653,16 @@ func (s *Server) routes() http.Handler {
 
 	// ---------- 环境 / 增强会话 ----------
 	mux.HandleFunc("GET /api/v1/environment", func(w http.ResponseWriter, r *http.Request) {
-		status, err := s.backend.GetEnvironmentStatus()
+		// refresh=1 跳过缓存；页面正常进入走缓存，避免每次 3-8 秒的 PowerShell。
+		var (
+			status *hyperv.EnvironmentStatus
+			err    error
+		)
+		if r.URL.Query().Get("refresh") == "1" {
+			status, err = s.backend.RefreshEnvironmentStatus()
+		} else {
+			status, err = s.backend.GetEnvironmentStatus()
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -1173,6 +1183,16 @@ POST /api/v1/vms
 - PATCH /api/v1/vms/{name}
 - DELETE /api/v1/vms/{name}?deleteFiles=false
 - POST /api/v1/vms/{name}/power  {"action":"start"}
+
+### 快照（检查点）
+- GET  /api/v1/vms/{name}/checkpoints            列出快照（按创建时间倒序）
+- POST /api/v1/vms/{name}/checkpoints            {"action":"create|restore|delete","name":"clean","description":"可选"}
+  创建可在虚拟机运行时执行；恢复会丢弃创建快照后的磁盘改动，需要先关机。
+
+### 浏览器远程桌面（WebSocket）
+- GET /api/v1/vms/{name}/console/check          预检，返回 {"address":"192.168.x.x:3389"}
+- GET /api/v1/vms/{name}/console                升级为 WebSocket，承载 RDCleanPath + RDP 字节流
+  中转由本服务直连虚拟机 3389，不需要另配端口转发；需要 write 及以上权限。
 
 ### 端口转发
 - GET /api/v1/portforwards

@@ -151,6 +151,83 @@ const groups: ApiGroup[] = [
   -H "Content-Type: application/json" \\
   -d '{"action":"start"}'`,
       },
+      {
+        method: "GET",
+        path: "/api/v1/vms/{name}/checkpoints",
+        title: "快照列表",
+        description: "返回虚拟机的全部检查点，按创建时间倒序。",
+        params: [
+          { name: "name", type: "string（路径）", required: "是", description: "虚拟机名称" },
+        ],
+        response: `{"items":[{"name":"clean","id":"...","createdAt":"2026-12-06T10:00:00Z","isCurrent":false}]}`,
+        example: `curl http://127.0.0.1:17890/api/v1/vms/win11/checkpoints \
+  -H "Authorization: Bearer <token>"`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/vms/{name}/checkpoints",
+        title: "创建 / 恢复 / 删除快照",
+        description:
+          "创建可在运行中执行；恢复和删除需要虚拟机关机（恢复会丢弃创建快照后的磁盘改动）。",
+        params: [
+          { name: "name", type: "string（路径）", required: "是", description: "虚拟机名称" },
+        ],
+        body: [
+          {
+            name: "action",
+            type: "string",
+            required: "是",
+            description: "create 创建 | restore 恢复 | delete 删除",
+          },
+          { name: "name", type: "string", required: "是", description: "快照名称" },
+          {
+            name: "description",
+            type: "string",
+            required: "否",
+            description: "快照说明，仅在创建时使用",
+          },
+        ],
+        response: `202 Accepted，返回 queued 状态的任务对象`,
+        example: `curl -X POST http://127.0.0.1:17890/api/v1/vms/win11/checkpoints \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"create","name":"clean","description":"装好系统后"}'`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/vms/{name}/console/check",
+        title: "远程桌面预检",
+        description:
+          "检查虚拟机是否可连接远程桌面，返回其 RDP 地址。关机或没有 IP 时返回 409 和可读原因。",
+        params: [
+          { name: "name", type: "string（路径）", required: "是", description: "虚拟机名称" },
+          {
+            name: "network",
+            type: "string（查询）",
+            required: "否",
+            description: "多网卡时按虚拟交换机筛选网卡",
+          },
+        ],
+        response: `{"address":"192.168.100.20:3389","port":3389}`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/vms/{name}/console",
+        title: "浏览器远程桌面（WebSocket）",
+        description:
+          "WebSocket 端点，承载 RDCleanPath 握手与 TLS 之后的 RDP 字节流。中转由本服务直连虚拟机 3389，不需要另配端口转发。需要 write 及以上权限。",
+        params: [
+          { name: "name", type: "string（路径）", required: "是", description: "虚拟机名称" },
+          {
+            name: "network",
+            type: "string（查询）",
+            required: "否",
+            description: "多网卡时按虚拟交换机筛选网卡",
+          },
+        ],
+        response: `协议为 WebSocket 二进制帧，不是普通 JSON`,
+      },
+
     ],
   },
   {

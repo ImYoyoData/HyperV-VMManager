@@ -293,6 +293,7 @@ const webService = {
   GetHostInfo: () => webFetch<HostInfo>("/host"),
   GetCapabilities: () => webFetch<HostCapabilities>("/capabilities"),
   GetEnvironmentStatus: () => webFetch<EnvironmentStatus>("/environment"),
+  RefreshEnvironmentStatus: () => webFetch<EnvironmentStatus>("/environment?refresh=1"),
   GetHostCapacity: () => webFetch<HostCapacity>("/capacity"),
   GetEnhancedSessionStatus: () => webFetch<EnhancedSessionStatus>("/enhanced-session"),
   SetEnhancedSession: (enabled: boolean) => postJSON("/enhanced-session", { enabled }),
@@ -449,6 +450,7 @@ export const HyperVService = (
 ) as unknown as typeof WailsHyperVService & {
   ListDirectory(path: string): Promise<DirectoryListing>;
   CheckVMConsole(name: string, network?: string): Promise<{ address: string; port: number }>;
+  RefreshEnvironmentStatus(): Promise<EnvironmentStatus>;
   ListCheckpoints(name: string): Promise<Checkpoint[]>;
   SubmitCheckpoint(
     name: string,

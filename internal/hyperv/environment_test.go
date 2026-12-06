@@ -448,3 +448,53 @@ func TestAIHelperPromptIncludesFailedChecksAndCommands(t *testing.T) {
 		t.Fatal("AI 提示词应包含启用 Hyper-V 的命令")
 	}
 }
+
+// 新增：嵌套虚拟化检查应当出现，并且只有 Build >= 17763 才判定为可用。
+func TestNestedVirtualizationCheck(t *testing.T) {
+	raw := baseRawEnvironment()
+	status := evaluateEnvironment(raw)
+	var nested *EnvironmentCheck
+	for i := range status.Checks {
+		if status.Checks[i].ID == "nested" {
+			nested = &status.Checks[i]
+			break
+		}
+	}
+	if nested == nil {
+		t.Fatal("缺少嵌套虚拟化检查项")
+	}
+	if nested.Status != CheckOK {
+		t.Fatalf("Build 26100 应支持嵌套虚拟化，实际 %s", nested.Status)
+	}
+	if nested.Blocking {
+		t.Fatal("嵌套虚拟化是可选能力，不应阻断裂")
+	}
+	if len(nested.Commands) == 0 {
+		t.Fatal("嵌套虚拟化检查应提供可复制命令")
+	}
+
+	// 旧版本应给出警告而不是错误（不影响基础使用）。
+	raw.BuildNumber = "17134.1"
+	status = evaluateEnvironment(raw)
+	for _, check := range status.Checks {
+		if check.ID != "nested" {
+			continue
+		}
+		if check.Status != CheckWarn {
+			t.Fatalf("旧版本应为警告，实际 %s", check.Status)
+		}
+		if check.Blocking {
+			t.Fatal("旧版本嵌套虚拟化不应阻断")
+		}
+	}
+}
+
+// 新增：嵌套虚拟化检查不能让整体 ready 变成 false。
+func TestNestedCheckDoesNotBlockReady(t *testing.T) {
+	raw := baseRawEnvironment()
+	raw.BuildNumber = "17134.1"
+	status := evaluateEnvironment(raw)
+	if !status.Ready {
+		t.Fatalf("嵌套虚拟化不支持不应影响整体可用，实际 %s", status.Overall)
+	}
+}
