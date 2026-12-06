@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useDialog, useMessage } from "naive-ui";
 import {
@@ -126,6 +126,52 @@ function checkType(check: EnvironmentCheck): "success" | "warning" | "error" | "
   }
 }
 
+// ---------- 一键启用 Hyper-V ----------
+const installing = ref(false);
+
+/** 启用 Hyper-V 是不可逆的系统操作，必须让用户明确知道会发生什么。 */
+function installHyperV() {
+  dialog.warning({
+    title: "启用 Hyper-V 组件",
+    content: () =>
+      h("div", null, [
+        h("p", { style: "margin:0 0 8px" }, "将执行系统命令启用 Hyper-V，包括管理工具与虚拟化平台。"),
+        h("p", { style: "margin:0 0 8px;font-weight:600" }, "请注意："),
+        h("ul", { style: "margin:0;padding-left:18px;line-height:1.8" }, [
+          h("li", null, "需要管理员权限，当前不是管理员时会失败。"),
+          h("li", null, "组件安装通常需要几分钟，期间 PowerShell 窗口会在后台运行。"),
+          h("li", null, "安装完成后必须重启电脑才能生效。"),
+          h("li", null, "重启后需要回到本页面重新检查环境。"),
+        ]),
+      ]),
+    positiveText: "开始安装",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      installing.value = true;
+      try {
+        const result = await HyperVService.InstallHyperV(false);
+        if (result.needsReboot) {
+          dialog.success({
+            title: "组件已安装，需要重启",
+            content: result.message,
+            positiveText: "我知道了",
+            onPositiveClick: () => {
+              void setup.check({ force: true });
+            },
+          });
+        } else {
+          message.success(result.message);
+          await setup.check({ force: true });
+        }
+      } catch (err) {
+        message.error(errorMessage(err));
+      } finally {
+        installing.value = false;
+      }
+    },
+  });
+}
+
 // ---------- 检查项展开与命令复制 ----------
 /** 默认展开用户手动点开的项；错误项始终展开，不需要点击。 */
 const expandedIds = ref<Set<string>>(new Set());
@@ -246,6 +292,8 @@ function actionLabel(action: string): string {
       return "查看版本升级建议";
     case "gpu-help":
       return "查看显存分配说明";
+    case "install-hyperv":
+      return "一键启用 Hyper-V";
     default:
       return "";
   }
@@ -258,7 +306,11 @@ function actionVisible(action: string): boolean {
   return !(isBrowserMode && desktopOnlyActions.has(action));
 }
 
-async function runAction(check: EnvironmentCheck) {  switch (check.action) {
+async function runAction(check: EnvironmentCheck) {
+  switch (check.action) {
+    case "install-hyperv":
+      installHyperV();
+      return;
     case "elevate":
       try {
         await HyperVService.RestartElevated();
@@ -531,7 +583,10 @@ onMounted(() => {
         <n-button
           v-if="check.action !== 'none' && actionLabel(check.action) && actionVisible(check.action)"
           size="tiny"
-          tertiary
+          :type="check.action === 'install-hyperv' ? 'primary' : 'default'"
+          :tertiary="check.action !== 'install-hyperv'"
+          :loading="check.action === 'install-hyperv' && installing"
+          :disabled="check.action === 'install-hyperv' && installing"
           @click="runAction(check)"
         >
           {{ actionLabel(check.action) }}

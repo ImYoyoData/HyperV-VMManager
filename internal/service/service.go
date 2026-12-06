@@ -24,11 +24,12 @@ import (
 	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
+	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
 )
 
 const (
-	appVersion   = "0.9.0"
+	appVersion   = "0.10.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -77,6 +78,12 @@ type HyperVService struct {
 	profileRunners map[string]*tunnel.Runner
 	profileConfigs map[string]settings.TunnelProfile
 
+	templateStore   *template.Store
+
+	metrics      *metricStore
+	metricCancel context.CancelFunc
+	metricWG     sync.WaitGroup
+
 	forwardStore    *portforward.Store
 	forwardSaveMu   sync.Mutex
 	forwardMu       sync.Mutex
@@ -94,6 +101,8 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 		client:          hyperv.NewClient(),
 		profileRunners:  map[string]*tunnel.Runner{},
 		profileConfigs:  map[string]settings.TunnelProfile{},
+		templateStore:   template.NewStore(filepath.Join(store.DataDir(), "templates.json")),
+		metrics:         newMetricStore(),
 		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
 		forwardStatuses: map[string]portforward.Status{},
 	}
@@ -178,6 +187,7 @@ func (s *HyperVService) startCommon(ctx context.Context) {
 		}
 		s.applyTunnelProfiles(cfg.TunnelProfiles)
 		s.startPortForwardWatcher()
+		s.startMetricWatcher()
 	})
 }
 
@@ -210,6 +220,7 @@ func (s *HyperVService) ServiceShutdown() error {
 	applog.Info("应用退出")
 	s.queue.Stop()
 	s.stopPortForwardWatcher()
+	s.stopMetricWatcher()
 	s.stopTunnelProfiles()
 	s.tunnel.Stop()
 	if s.api != nil {

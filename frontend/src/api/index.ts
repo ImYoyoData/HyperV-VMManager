@@ -90,6 +90,68 @@ export interface DirectoryListing {
   entries: DirectoryEntry[];
 }
 
+/** 虚拟机资源使用采样。 */
+export interface VMMetric {
+  timestamp: string;
+  cpuUsagePercent: number;
+  memoryAssignedMB: number;
+  memoryDemandMB: number;
+  memoryUsagePercent: number;
+  networkInBytes: number;
+  networkOutBytes: number;
+  diskReadBytes: number;
+  diskWriteBytes: number;
+  uptimeSeconds: number;
+  state: string;
+}
+
+export interface MetricsStatus {
+  updatedAt: string;
+  error?: string;
+  items?: Record<string, VMMetric>;
+}
+
+export interface VMMetricHistory {
+  name: string;
+  updatedAt: string;
+  error?: string;
+  samples: VMMetric[] | null;
+}
+
+/** 虚拟机模板。 */
+export interface VMTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  kind: "create" | "clone";
+  create?: CreateRequest | null;
+  clone?: CloneRequest | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeployRequest {
+  count: number;
+  namePrefix: string;
+  directory?: string;
+  startAfterCreate?: boolean;
+  memoryStartupMB?: number;
+  cpuCount?: number;
+}
+
+export interface DeployResult {
+  total: number;
+  tasks: { taskId: string; name: string }[];
+  errors: { name: string; reason: string }[];
+}
+
+export interface HyperVInstallResult {
+  ok: boolean;
+  needsReboot: boolean;
+  message: string;
+  restarted?: boolean;
+}
+
 /** 虚拟机快照（检查点）。 */
 export interface Checkpoint {
   name: string;
@@ -305,6 +367,20 @@ const webService = {
     webFetch<{ address: string; port: number }>(
       `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
     ),
+  GetAllMetrics: () => webFetch<MetricsStatus>("/metrics"),
+  GetVMMetrics: (name: string) =>
+    webFetch<VMMetricHistory>(`/vms/${segment(name)}/metrics`),
+
+  ListTemplates: () => listItems<VMTemplate>("/templates"),
+  SaveTemplate: (item: VMTemplate) => postJSON<VMTemplate>("/templates", item),
+  RemoveTemplate: (id: string) =>
+    webFetch(`/templates/${segment(id)}`, { method: "DELETE" }),
+  DeployTemplate: (id: string, req: DeployRequest) =>
+    postJSON<DeployResult>(`/templates/${segment(id)}/deploy`, req),
+
+  InstallHyperV: (restart: boolean) =>
+    postJSON<HyperVInstallResult>("/environment/install-hyperv", { restart }),
+
   ListCheckpoints: async (name: string) => {
     const result = await webFetch<{ items: Checkpoint[] | null }>(
       `/vms/${segment(name)}/checkpoints`
@@ -451,6 +527,13 @@ export const HyperVService = (
   ListDirectory(path: string): Promise<DirectoryListing>;
   CheckVMConsole(name: string, network?: string): Promise<{ address: string; port: number }>;
   RefreshEnvironmentStatus(): Promise<EnvironmentStatus>;
+  GetAllMetrics(): Promise<MetricsStatus>;
+  GetVMMetrics(name: string): Promise<VMMetricHistory>;
+  ListTemplates(): Promise<VMTemplate[]>;
+  SaveTemplate(item: VMTemplate): Promise<VMTemplate>;
+  RemoveTemplate(id: string): Promise<void>;
+  DeployTemplate(id: string, req: DeployRequest): Promise<DeployResult>;
+  InstallHyperV(restart: boolean): Promise<HyperVInstallResult>;
   ListCheckpoints(name: string): Promise<Checkpoint[]>;
   SubmitCheckpoint(
     name: string,

@@ -27,6 +27,7 @@ import (
 	"hypervvmmanager/internal/rdp"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
+	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
 )
 
@@ -94,6 +95,17 @@ type Backend interface {
 	UpdateAPIKeyWeb(id, name, permission string) (*settings.APIKey, error)
 	DeleteAPIKeyWeb(id string) error
 	RegenerateAPIKeyTokenWeb(id string) (*settings.APIKey, error)
+
+	InstallHyperV(restart bool) (*hyperv.HyperVInstallResult, error)
+
+	GetVMMetrics(name string) []hyperv.VMMetric
+	GetAllVMMetrics() map[string]hyperv.VMMetric
+	GetMetricsStatus() (string, string)
+
+	ListTemplates() []template.Template
+	SaveTemplate(item template.Template) (*template.Template, error)
+	RemoveTemplate(id string) error
+	DeployTemplate(req template.DeployRequest) (*template.DeployResult, error)
 
 	ListPortForwards() []portforward.Rule
 	GetPortForwardStatuses() map[string]portforward.Status
@@ -459,6 +471,10 @@ func isAdminPath(path string, method string) bool {
 	if strings.HasPrefix(path, "/api/v1/apikeys") {
 		return true
 	}
+	// 启用 Hyper-V 会改动操作系统组件并可能重启，必须是管理员权限。
+	if strings.HasPrefix(path, "/api/v1/environment/install-hyperv") {
+		return true
+	}
 	return false
 }
 
@@ -544,6 +560,38 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/portforwards/reconcile", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.backend.ReconcilePortForwards())
 	})
+	mux.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		latest := s.backend.GetAllVMMetrics()
+		updatedAt, errText := s.backend.GetMetricsStatus()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"updatedAt": updatedAt,
+			"error":     errText,
+			"items":     latest,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/vms/{name}/metrics", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		history := s.backend.GetVMMetrics(name)
+		updatedAt, errText := s.backend.GetMetricsStatus()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":      name,
+			"updatedAt": updatedAt,
+			"error":     errText,
+			"samples":   history,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/templates", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.backend.ListTemplates()})
+	})
+	mux.HandleFunc("POST /api/v1/templates", s.handleSaveTemplate)
+	mux.HandleFunc("DELETE /api/v1/templates/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.backend.RemoveTemplate(r.PathValue("id")); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/v1/templates/{id}/deploy", s.handleDeployTemplate)
 	mux.HandleFunc("GET /api/v1/skill.md", s.handleSkill)
 
 	// ---------- 虚拟机 ----------
@@ -668,6 +716,24 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, status)
+	})
+	mux.HandleFunc("POST /api/v1/environment/install-hyperv", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Restart bool `json:"restart"`
+		}
+		// 允许空请求体，默认不重启。
+		if r.ContentLength > 0 {
+			if err := decodeJSON(w, r, &body); err != nil {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+		}
+		result, err := s.backend.InstallHyperV(body.Restart)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 	})
 	mux.HandleFunc("GET /api/v1/enhanced-session", func(w http.ResponseWriter, r *http.Request) {
 		status, err := s.backend.GetEnhancedSessionStatus()
@@ -1189,6 +1255,24 @@ POST /api/v1/vms
 - POST /api/v1/vms/{name}/checkpoints            {"action":"create|restore|delete","name":"clean","description":"可选"}
   创建可在虚拟机运行时执行；恢复会丢弃创建快照后的磁盘改动，需要先关机。
 
+### 虚拟机模板
+- GET    /api/v1/templates                          模板列表
+- POST   /api/v1/templates                          新增或更新模板（带 id 为更新）
+- DELETE /api/v1/templates/{id}                     删除模板
+- POST   /api/v1/templates/{id}/deploy              {"count":3,"namePrefix":"web"}
+  按模板批量创建，返回 202 与 {"total":3,"tasks":[{"taskId","name"}],"errors":[{"name","reason"}]}。
+  count 上限 50；部分失败会在 errors 中逐条说明，不影响其他条目。
+
+### 资源指标
+- GET /api/v1/metrics                  所有虚拟机的最新采样 {"updatedAt","error","items":{"<vm>":{...}}}
+- GET /api/v1/vms/{name}/metrics       单机历史采样（最近 10 分钟，5 秒一个点）
+  采样来自 Measure-VM；Hyper-V 不可用时 error 给出可读原因，items 为空。
+
+### 环境检查
+- GET /api/v1/environment              环境检查（结果缓存 30 秒）
+- GET /api/v1/environment?refresh=1    跳过缓存强制重检
+- POST /api/v1/environment/install-hyperv  {"restart":false} 启用 Hyper-V（管理员权限）
+
 ### 浏览器远程桌面（WebSocket）
 - GET /api/v1/vms/{name}/console/check          预检，返回 {"address":"192.168.x.x:3389"}
 - GET /api/v1/vms/{name}/console                升级为 WebSocket，承载 RDCleanPath + RDP 字节流
@@ -1318,6 +1402,44 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAccepted(w, task)
+}
+
+func (s *Server) handleSaveTemplate(w http.ResponseWriter, r *http.Request) {
+	var item template.Template
+	if err := decodeJSON(w, r, &item); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	saved, err := s.backend.SaveTemplate(item)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request) {
+	var req template.DeployRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// 路径参数优先于请求体，避免两者不一致时行为难以预测。
+	req.TemplateID = r.PathValue("id")
+	result, err := s.backend.DeployTemplate(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// 全部失败时返回 400，让调用方不必解析中文错误发现"一台都没建成"。
+	if len(result.Tasks) == 0 && len(result.Errors) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  fmt.Sprintf("全部 %d 台创建失败：%s", len(result.Errors), result.Errors[0].Reason),
+			"result": result,
+		})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, result)
 }
 
 // handleCheckpoint 提交快照任务：创建、恢复或删除。

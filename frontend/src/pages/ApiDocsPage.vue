@@ -231,6 +231,81 @@ const groups: ApiGroup[] = [
     ],
   },
   {
+    title: "虚拟机模板",
+    description: "把一套建机参数存成模板，按数量批量创建。",
+    endpoints: [
+      {
+        method: "GET",
+        path: "/api/v1/templates",
+        title: "模板列表",
+        description: "返回全部模板，包含建机参数。",
+        response: `{"items":[{"id":"tpl-...","name":"Windows 11 开发机","kind":"create","create":{...}}]}`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/templates",
+        title: "新增或更新模板",
+        description: "带 id 为更新，不带 id 为新增。kind=create 用 create 字段，kind=clone 用 clone 字段。",
+        body: [
+          { name: "name", type: "string", required: "是", description: "模板名称" },
+          { name: "kind", type: "string", required: "是", description: "create 空硬盘新建 | clone 差异磁盘克隆" },
+          { name: "create", type: "object", required: "否", description: "kind=create 时的建机参数，字段同新建接口" },
+          { name: "clone", type: "object", required: "否", description: "kind=clone 时指定 sourceName 与 diskMode" },
+        ],
+        response: `200 OK，返回保存后的模板（含生成的 id）`,
+      },
+      {
+        method: "DELETE",
+        path: "/api/v1/templates/{id}",
+        title: "删除模板",
+        description: "只删除模板本身，不影响已用它创建的虚拟机。",
+        response: `204 No Content`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/templates/{id}/deploy",
+        title: "批量创建",
+        description: "按模板创建 N 台虚拟机，每台一个并行任务。部分失败不影响其他条目。",
+        body: [
+          { name: "count", type: "number", required: "是", description: "数量，1-50" },
+          { name: "namePrefix", type: "string", required: "是", description: "名称前缀，生成 web-001、web-002" },
+          { name: "directory", type: "string", required: "否", description: "覆盖模板的存储目录" },
+          { name: "memoryStartupMB", type: "number", required: "否", description: "覆盖启动内存，0 表示沿用模板" },
+          { name: "cpuCount", type: "number", required: "否", description: "覆盖 CPU 核数，0 表示沿用模板" },
+        ],
+        response: `202 Accepted：{"total":3,"tasks":[{"taskId","name"}],"errors":[{"name","reason"}]}`,
+        example: `curl -X POST http://127.0.0.1:17890/api/v1/templates/tpl-abc/deploy \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"count":3,"namePrefix":"web"}'`,
+      },
+    ],
+  },
+  {
+    title: "资源指标",
+    description: "后台每 5 秒采样一次，每台保留最近 10 分钟历史。",
+    endpoints: [
+      {
+        method: "GET",
+        path: "/api/v1/metrics",
+        title: "所有虚拟机最新采样",
+        description: "按虚拟机名索引，只返回最新一个采样点。",
+        response: `{"updatedAt":"2026-12-06T10:00:00Z","error":"","items":{"win11":{"cpuUsagePercent":12.5,"memoryAssignedMB":4096,...}}}`,
+      },
+      {
+        method: "GET",
+        path: "/api/v1/vms/{name}/metrics",
+        title: "单机历史采样",
+        description: "返回按时间升序的采样数组，用于画趋势图。Hyper-V 不可用时 error 给出可读原因，samples 为空。",
+        params: [
+          { name: "name", type: "string（路径）", required: "是", description: "虚拟机名称" },
+        ],
+        response: `{"name":"win11","updatedAt":"...","samples":[{"timestamp":"...","cpuUsagePercent":12.5,...}]}`,
+      },
+    ],
+  },
+
+  {
     title: "异步任务：新建 / 克隆 / 编辑 / 删除",
     description:
       "所有写操作进入任务队列，返回 202 与任务对象。不同虚拟机的任务并行执行，同一虚拟机内串行；用任务 ID 轮询进度。",

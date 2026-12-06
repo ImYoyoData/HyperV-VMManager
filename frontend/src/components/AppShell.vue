@@ -7,6 +7,7 @@ import {
   AddCircleOutline,
   BuildOutline,
   CopyOutline,
+  CubeOutline,
   DesktopOutline,
   DocumentTextOutline,
   GitNetworkOutline,
@@ -84,6 +85,11 @@ const menuOptions = computed<MenuOption[]>(() => [
         label: "克隆虚拟机",
         key: "/clone",
         icon: renderIcon(CopyOutline),
+      },
+      {
+        label: "虚拟机模板",
+        key: "/templates",
+        icon: renderIcon(CubeOutline),
       },
       // 浏览器远程桌面依赖网页服务端的中转端点；桌面端用 VMConnect。
       ...(isBrowserMode

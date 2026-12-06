@@ -15,6 +15,7 @@ import (
 	"hypervvmmanager/internal/portforward"
 	"hypervvmmanager/internal/settings"
 	"hypervvmmanager/internal/tasks"
+	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
 )
 
@@ -24,6 +25,7 @@ type fakeBackend struct {
 	summaryCalls    int
 	lastNAT         hyperv.CreateNATRequest
 	envRefreshes    int
+	installCalls    int
 }
 
 func (f *fakeBackend) ListVMs() ([]hyperv.VM, error) {
@@ -95,6 +97,58 @@ func (f *fakeBackend) SubmitCheckpoint(req hyperv.CheckpointRequest) (*tasks.Tas
 
 func (f *fakeBackend) ListCheckpoints(vmName string) ([]hyperv.Checkpoint, error) {
 	return []hyperv.Checkpoint{{Name: "clean", ID: "cp-1", IsCurrent: true}}, nil
+}
+
+func (f *fakeBackend) ListTemplates() []template.Template {
+	return []template.Template{{ID: "tpl-1", Name: "测试模板", Kind: template.KindCreate}}
+}
+
+func (f *fakeBackend) SaveTemplate(item template.Template) (*template.Template, error) {
+	if strings.TrimSpace(item.Name) == "" {
+		return nil, errors.New("模板名称不能为空")
+	}
+	item.ID = "tpl-saved"
+	return &item, nil
+}
+
+func (f *fakeBackend) RemoveTemplate(id string) error {
+	if id == "missing" {
+		return errors.New("模板不存在")
+	}
+	return nil
+}
+
+func (f *fakeBackend) DeployTemplate(req template.DeployRequest) (*template.DeployResult, error) {
+	if err := req.ValidateDeploy(); err != nil {
+		return nil, err
+	}
+	result := &template.DeployResult{Total: req.Count}
+	for i := 1; i <= req.Count; i++ {
+		result.Tasks = append(result.Tasks, template.DeployedTask{
+			TaskID: "T-DEPLOY-" + string(rune('0'+i)),
+			Name:   req.DeployName(i),
+		})
+	}
+	return result, nil
+}
+
+func (f *fakeBackend) InstallHyperV(restart bool) (*hyperv.HyperVInstallResult, error) {
+	f.installCalls++
+	return &hyperv.HyperVInstallResult{Ok: true, NeedsReboot: !restart, Message: "已安装"}, nil
+}
+
+func (f *fakeBackend) GetVMMetrics(name string) []hyperv.VMMetric {
+	return []hyperv.VMMetric{{Timestamp: "2026-12-06T10:00:00Z", CPUUsagePercent: 12.5}}
+}
+
+func (f *fakeBackend) GetAllVMMetrics() map[string]hyperv.VMMetric {
+	return map[string]hyperv.VMMetric{
+		"vm1": {Timestamp: "2026-12-06T10:00:00Z", CPUUsagePercent: 12.5, State: "Running"},
+	}
+}
+
+func (f *fakeBackend) GetMetricsStatus() (string, string) {
+	return "2026-12-06T10:00:00Z", ""
 }
 
 func (f *fakeBackend) RefreshEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
@@ -831,5 +885,138 @@ func TestHTTPAPIEnvironmentRefreshSkipsCache(t *testing.T) {
 	}
 	if backend.envRefreshes != 1 {
 		t.Fatalf("refresh=1 应触发一次强制刷新，实际 %d 次", backend.envRefreshes)
+	}
+}
+
+func TestHTTPAPITemplates(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	// 列表
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/templates", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("模板列表应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+
+	// 保存
+	response, body = doRequest(t, http.MethodPost, base+"/api/v1/templates", "secret-token",
+		map[string]any{"name": "新模板", "kind": "create"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("保存模板应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+
+	// 空名称应拒绝
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/templates", "secret-token",
+		map[string]any{"name": "", "kind": "create"})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("空名称应返回 400，实际 %d", response.StatusCode)
+	}
+
+	// 删除不存在
+	response, _ = doRequest(t, http.MethodDelete, base+"/api/v1/templates/missing", "secret-token", nil)
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("删除不存在的模板应返回 400，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIDeployTemplate(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/templates/tpl-1/deploy", "secret-token",
+		map[string]any{"count": 3, "namePrefix": "web"})
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("部署应返回 202，实际 %d：%s", response.StatusCode, body)
+	}
+	var result struct {
+		Total int `json:"total"`
+		Tasks []struct {
+			Name string `json:"name"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("解析部署结果失败: %v", err)
+	}
+	if result.Total != 3 || len(result.Tasks) != 3 {
+		t.Fatalf("部署结果 = %+v", result)
+	}
+	if result.Tasks[0].Name != "web-001" {
+		t.Fatalf("首个名称 = %q", result.Tasks[0].Name)
+	}
+
+	// 数量超限应拒绝
+	response, _ = doRequest(t, http.MethodPost, base+"/api/v1/templates/tpl-1/deploy", "secret-token",
+		map[string]any{"count": 999, "namePrefix": "web"})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("超限数量应返回 400，实际 %d", response.StatusCode)
+	}
+}
+
+func TestHTTPAPIMetrics(t *testing.T) {
+	_, base, shutdown := startServer(t)
+	defer shutdown()
+
+	response, body := doRequest(t, http.MethodGet, base+"/api/v1/metrics", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("指标列表应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "updatedAt") {
+		t.Fatalf("指标响应缺少 updatedAt: %s", body)
+	}
+
+	response, body = doRequest(t, http.MethodGet, base+"/api/v1/vms/vm1/metrics", "secret-token", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("单机指标应返回 200，实际 %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "samples") {
+		t.Fatalf("单机指标缺少 samples: %s", body)
+	}
+}
+
+func TestHTTPAPIInstallHyperVRequiresAdmin(t *testing.T) {
+	// 单独起一个带只读 Key 的服务，验证权限拦截。
+	backend := &fakeBackend{}
+	server := httpapi.New(backend, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: 0,
+		Username: "admin", Password: "secret",
+		APIKeys: []settings.APIKey{
+			{ID: "admin-key", Name: "admin", Token: "secret-token", Permission: settings.PermissionAdmin},
+			{ID: "read-key", Name: "readonly", Token: "read-token", Permission: settings.PermissionRead},
+		},
+	})
+	defer server.Shutdown()
+	if !status.Running {
+		t.Fatalf("启动失败: %s", status.Error)
+	}
+	base := "http://" + status.Address
+
+	// 只读 Key 不允许启用 Hyper-V（会改动操作系统）。
+	request, err := http.NewRequest(http.MethodPost, base+"/api/v1/environment/install-hyperv", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer read-token")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("只读 Key 应被拒绝，实际 %d", response.StatusCode)
+	}
+	if backend.installCalls != 0 {
+		t.Fatal("被拒绝的请求不应执行安装")
+	}
+
+	// admin Key 可以通过（fake 返回成功）。
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/environment/install-hyperv", "secret-token",
+		map[string]any{"restart": false})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("管理员应能启用，实际 %d：%s", response.StatusCode, body)
+	}
+	if backend.installCalls != 1 {
+		t.Fatalf("应执行一次安装，实际 %d", backend.installCalls)
 	}
 }

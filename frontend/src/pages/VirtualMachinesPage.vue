@@ -25,6 +25,7 @@ import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type {
   Checkpoint,
   EditRequest,
+  VMMetric,
   PortForwardRule,
   VM,
   VirtualSwitch,
@@ -441,6 +442,95 @@ const columns: DataTableColumns<VM> = [
   },
 ] as DataTableColumns<VM>;
 
+// ---------- 资源使用 ----------
+const metricSamples = ref<VMMetric[]>([]);
+const metricsUpdatedAt = ref("");
+const metricsError = ref("");
+/** 详情抽屉打开时定时拉取最近 10 分钟采样。 */
+let metricTimer: ReturnType<typeof setInterval> | undefined;
+
+const currentMetric = computed<VMMetric | null>(() => {
+  if (metricSamples.value.length === 0) return null;
+  return metricSamples.value[metricSamples.value.length - 1];
+});
+
+/** 只取最近 2 分钟的采样画趋势，超过 24 个点时按步长抽稀。 */
+const trendSamples = computed(() => {
+  const samples = metricSamples.value.slice(-24);
+  return samples.filter((sample) => sample.state === "Running");
+});
+
+/** 生成 SVG 折线路径；没有数据时返回空串，模板据此隐藏图表。 */
+const cpuTrendPath = computed(() => {
+  const samples = trendSamples.value;
+  if (samples.length < 2) return "";
+  const width = 300;
+  const height = 60;
+  const step = width / (samples.length - 1);
+  return samples
+    .map((sample, index) => {
+      const value = Math.min(Math.max(sample.cpuUsagePercent, 0), 100);
+      const x = (index * step).toFixed(1);
+      // SVG 的 y 轴向下，100% 在顶部。
+      const y = (height - (value / 100) * height).toFixed(1);
+      return `${index === 0 ? "M" : "L"}${x},${y}`;
+    })
+    .join(" ");
+});
+
+function metricLevel(value: number, warn: number, danger: number): string {
+  if (value >= danger) return "level-danger";
+  if (value >= warn) return "level-warn";
+  return "level-ok";
+}
+
+function formatMetricTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+/** 把字节数格式化成 KB/MB/GB，采样值可能很大。 */
+function formatBytes(value: number): string {
+  if (!value || value <= 0) return "0";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = value;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size.toFixed(size >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+async function loadMetrics(vmName: string) {
+  try {
+    const history = await HyperVService.GetVMMetrics(vmName);
+    if (selectedName.value !== vmName) return;
+    metricSamples.value = history.samples ?? [];
+    metricsUpdatedAt.value = history.updatedAt ?? "";
+    metricsError.value = history.error ?? "";
+  } catch (err) {
+    if (selectedName.value === vmName) {
+      metricsError.value = errorMessage(err);
+    }
+  }
+}
+
+function stopMetricPolling() {
+  if (metricTimer) clearInterval(metricTimer);
+  metricTimer = undefined;
+}
+
+function startMetricPolling(vmName: string) {
+  stopMetricPolling();
+  // 采样本身 5 秒一次，这里跟着 5 秒刷新即可；页面不可见时跳过。
+  metricTimer = setInterval(() => {
+    if (document.hidden) return;
+    void loadMetrics(vmName);
+  }, 5000);
+}
+
 // ---------- 快照 ----------
 const checkpoints = ref<Checkpoint[]>([]);
 const checkpointsLoading = ref(false);
@@ -758,9 +848,14 @@ async function openDetail(vm: VM) {
   selectedName.value = vm.name;
   showDetail.value = true;
   detailError.value = "";
-  // 先清空上一次的快照，避免串台。
+  // 先清空上一次的快照与指标，避免串台。
   checkpoints.value = [];
+  metricSamples.value = [];
+  metricsUpdatedAt.value = "";
+  metricsError.value = "";
   void loadCheckpoints(vm.name);
+  void loadMetrics(vm.name);
+  startMetricPolling(vm.name);
 
   detailLoading.value = true;
   try {
@@ -1492,6 +1587,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer);
+  stopMetricPolling();
 });
 
 function onCheckedChange(keys: Array<string | number>) {
@@ -1744,6 +1840,76 @@ async function restartElevated() {
             打开端口转发
           </n-button>
         </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title metric-title-row">
+          <span>资源使用</span>
+          <span v-if="metricsUpdatedAt" class="cell-muted metric-updated">
+            更新于 {{ formatMetricTime(metricsUpdatedAt) }}
+          </span>
+        </div>
+        <div v-if="metricsError" class="form-hint" style="color: var(--warning)">
+          资源采样异常：{{ metricsError }}
+        </div>
+        <div v-if="!currentMetric" class="form-hint">
+          还没有采样数据。后台每 5 秒采集一次，虚拟机运行几秒后这里会显示 CPU 与内存使用。
+        </div>
+        <template v-else>
+          <div class="metric-grid">
+            <div class="metric-card">
+              <div class="metric-label">CPU</div>
+              <div class="metric-value">{{ currentMetric.cpuUsagePercent.toFixed(1) }}%</div>
+              <div class="metric-bar">
+                <div
+                  class="metric-bar-fill"
+                  :class="metricLevel(currentMetric.cpuUsagePercent, 70, 90)"
+                  :style="{ width: Math.min(currentMetric.cpuUsagePercent, 100) + '%' }"
+                ></div>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">内存</div>
+              <div class="metric-value">
+                {{ formatMB(currentMetric.memoryAssignedMB) }}
+              </div>
+              <div class="metric-hint">
+                需求 {{ formatMB(currentMetric.memoryDemandMB) }}
+                <span v-if="currentMetric.memoryUsagePercent > 0">
+                  · {{ currentMetric.memoryUsagePercent.toFixed(0) }}%
+                </span>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">网络</div>
+              <div class="metric-value metric-value-small">
+                ↓ {{ formatBytes(currentMetric.networkInBytes) }}
+              </div>
+              <div class="metric-hint">↑ {{ formatBytes(currentMetric.networkOutBytes) }}</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">磁盘</div>
+              <div class="metric-value metric-value-small">
+                读 {{ formatBytes(currentMetric.diskReadBytes) }}
+              </div>
+              <div class="metric-hint">写 {{ formatBytes(currentMetric.diskWriteBytes) }}</div>
+            </div>
+          </div>
+
+          <!-- CPU 趋势：用 SVG 折线，避免引入图表库 -->
+          <div v-if="cpuTrendPath" class="metric-chart">
+            <div class="metric-chart-label">CPU 趋势（最近 2 分钟）</div>
+            <svg viewBox="0 0 300 60" preserveAspectRatio="none" class="metric-svg">
+              <line x1="0" y1="15" x2="300" y2="15" class="chart-grid" />
+              <line x1="0" y1="30" x2="300" y2="30" class="chart-grid" />
+              <line x1="0" y1="45" x2="300" y2="45" class="chart-grid" />
+              <path :d="cpuTrendPath" class="chart-line" />
+            </svg>
+            <div class="metric-chart-scale">
+              <span>100%</span><span>0%</span>
+            </div>
+          </div>
+        </template>
       </div>
 
       <div class="detail-section">
@@ -2393,6 +2559,123 @@ async function restartElevated() {
 
 .host-switch-label {
   flex: 0 0 auto;
+}
+
+.metric-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.metric-updated {
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.metric-card {
+  padding: 9px 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-inset);
+}
+
+.metric-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+.metric-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-value-small {
+  font-size: 12.5px;
+}
+
+.metric-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.metric-bar {
+  margin-top: 6px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+
+.metric-bar-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.metric-bar-fill.level-ok {
+  background: var(--success);
+}
+
+.metric-bar-fill.level-warn {
+  background: var(--warning);
+}
+
+.metric-bar-fill.level-danger {
+  background: var(--danger);
+}
+
+.metric-chart {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-inset);
+  position: relative;
+}
+
+.metric-chart-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.metric-svg {
+  width: 100%;
+  height: 60px;
+  display: block;
+}
+
+.chart-grid {
+  stroke: var(--border-soft);
+  stroke-width: 0.5;
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.metric-chart-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--muted);
+  margin-top: -18px;
+  padding: 0 2px;
+  pointer-events: none;
 }
 
 .checkpoint-title-row {
