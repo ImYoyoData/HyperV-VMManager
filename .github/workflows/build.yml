@@ -9,6 +9,13 @@ on:
 permissions:
   contents: write
 
+# 同一分支连续推送时只保留最新一次构建。
+# 否则多次推送会产生多个并行 run：先推的 run 可能最后完成，
+# 用旧代码产出的安装包覆盖掉新版本的 Release 资产。
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build ${{ matrix.name }}
