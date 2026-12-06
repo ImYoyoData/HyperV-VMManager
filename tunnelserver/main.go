@@ -30,7 +30,7 @@ import (
 
 const displayName = "HyperV 内网穿透服务端"
 
-var version = "0.8.0"
+var version = "0.9.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)

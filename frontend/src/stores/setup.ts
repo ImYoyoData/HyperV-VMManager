@@ -45,7 +45,9 @@ export const useSetupStore = defineStore("setup", {
 
       const run = (async () => {
         try {
-          const status = await HyperVService.GetEnvironmentStatus();
+          const status = options.force
+            ? await HyperVService.RefreshEnvironmentStatus()
+            : await HyperVService.GetEnvironmentStatus();
           if (!status) {
             throw new Error("服务未返回环境检测结果");
           }

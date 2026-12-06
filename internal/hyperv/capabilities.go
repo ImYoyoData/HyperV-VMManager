@@ -43,6 +43,9 @@ type rawCapabilities struct {
 	VMQ              bool   `json:"vmq"`
 	SRIOV            bool   `json:"sriov"`
 	GPUPartition     bool   `json:"gpuPartition"`
+	// 嵌套虚拟化除系统版本外还要求 CPU 暴露虚拟化扩展。
+	NestedSupported  bool   `json:"nestedSupported"`
+	NestedExtensions string `json:"nestedExtensions"`
 }
 
 const capabilitiesScript = `
@@ -73,6 +76,23 @@ try {
   } catch { }
 }
 
+# 嵌套虚拟化：先确认 Set-VMProcessor 是否提供 ExposeVirtualizationExtensions 参数，
+# 再结合 CPU 是否暴露了必要的虚拟化扩展。宁可判定为“支持”也不误报不支持，
+# 因为误判会直接把可用的功能从界面上隐藏掉。
+$nestedSupported = $false
+$nestedExtensions = ""
+try {
+  $cmd = Get-Command Set-VMProcessor -ErrorAction Stop
+  if ($cmd.Parameters.ContainsKey('ExposeVirtualizationExtensions')) {
+    $nestedSupported = $true
+  }
+} catch { }
+try {
+  $proc = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+  # Intel 需要 VT-x + EPT，AMD 需要 AMD-V + RVI/NPT。
+  if ($proc.VirtualizationFirmwareEnabled) { $nestedExtensions = "firmware-enabled" }
+} catch { }
+
 Write-HvResult ([ordered]@{
   computerName = "$env:COMPUTERNAME"
   buildNumber = [int]$build
@@ -84,6 +104,8 @@ Write-HvResult ([ordered]@{
   vmq = $vmq
   sriov = $sriov
   gpuPartition = $gpuPartition
+  nestedSupported = $nestedSupported
+  nestedExtensions = $nestedExtensions
 })
 `
 
@@ -113,7 +135,9 @@ func evaluateCapabilities(raw rawCapabilities) *HostCapabilities {
 		DynamicMemory:      true,
 		ProcessorMigration: build >= 14393,
 		EncryptTraffic:     build >= 14393,
-		NestedVirtualization: build >= 17763,
+		// 模块不可用时无法查询 cmdlet，回退为按系统版本判断，
+		// 避免因为读不到能力而把可用功能隐藏掉。
+		NestedVirtualization: build >= 17763 && (raw.NestedSupported || !raw.ModuleAvailable),
 		HWThreadsPerCore:   build >= 17763,
 		VBS:                build >= 17763,
 		TPM:                build >= 14393,

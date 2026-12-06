@@ -693,6 +693,37 @@ func evaluateEnvironment(raw rawEnvironment) EnvironmentStatus {
 	}
 	addCheck(gpuCheck)
 
+	// 8.5 嵌套虚拟化（只在系统支持时出现，属于可选能力）
+	if majorBuild(raw.BuildNumber) >= 17763 {
+		addCheck(EnvironmentCheck{
+			ID: "nested", Title: "嵌套虚拟化", Status: CheckOK,
+			Detail:   "系统版本支持嵌套虚拟化，可以在虚拟机里再运行 Hyper-V、WSL2 或容器。",
+			Action:   "none",
+			Blocking: false,
+			FixSteps: []string{
+				"新建或编辑虚拟机时，在“高级 / 处理器”里勾选“嵌套虚拟化”。",
+				"开启后应用会自动为该虚拟机的网卡启用 MAC 地址欺骗，否则内层网络的地址会被丢弃。",
+				"Windows 11 客户机还需要 vTPM 与安全启动才能安装 Hyper-V 角色。",
+			},
+			Commands: []FixCommand{
+				{Label: "为指定虚拟机开启嵌套虚拟化（示例：win11）", Text: "Set-VMProcessor -VMName 'win11' -ExposeVirtualizationExtensions $true", RequiresAdmin: true},
+				{Label: "同时开启网卡 MAC 欺骗（嵌套网络的必需项）", Text: "Get-VMNetworkAdapter -VMName 'win11' | Set-VMNetworkAdapter -MacAddressSpoofing On", RequiresAdmin: true},
+			},
+		})
+	} else {
+		addCheck(EnvironmentCheck{
+			ID: "nested", Title: "嵌套虚拟化", Status: CheckWarn,
+			Detail:   fmt.Sprintf("当前系统 Build %s 低于 17763，不支持嵌套虚拟化。", raw.BuildNumber),
+			Action:   "none",
+			Blocking: false,
+			Impact:   "无法在虚拟机里再运行 Hyper-V、WSL2 或 Docker 等依赖虚拟化的软件。",
+			FixSteps: []string{
+				"把宿主机升级到 Windows 10 1809（Build 17763）或更高版本。",
+				"如果只是需要容器，可以考虑直接在宿主机上运行，或使用 WSL2。",
+			},
+		})
+	}
+
 	// 9. 增强会话
 	enhancedSupported := raw.InstallationType != "Server Core" && raw.TermServicePresent
 	switch {

@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	appVersion   = "0.8.0"
+	appVersion   = "0.9.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -66,6 +66,12 @@ type HyperVService struct {
 	capMu        sync.Mutex
 	capabilities *hyperv.HostCapabilities
 	capReadAt    time.Time
+
+	// 环境检查要跑一段较慢的 PowerShell（读功能状态、磁盘、GPU 等），
+	// 缓存起来避免每次页面刷新都重新跑；用户点“重新检查”时强制刷新。
+	envMu     sync.Mutex
+	envStatus *hyperv.EnvironmentStatus
+	envReadAt time.Time
 
 	profileMu      sync.Mutex
 	profileRunners map[string]*tunnel.Runner
@@ -398,11 +404,35 @@ func (s *HyperVService) GetHostInfo() (*hyperv.HostInfo, error) {
 	return s.currentClient().HostInfo(ctx)
 }
 
+// environmentCacheTTL 是环境检查结果的缓存时长。
+// 环境变化（装组件、改 BIOS）本身需要重启，短时间缓存不会掩盖问题。
+const environmentCacheTTL = 30 * time.Second
+
 // GetEnvironmentStatus 检查 Windows 版本、虚拟化、Hyper-V 组件与增强会话。
+// 结果会缓存 30 秒，避免每次进入页面都跑一遍较慢的 PowerShell。
 func (s *HyperVService) GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+	if s.envStatus != nil && time.Since(s.envReadAt) < environmentCacheTTL {
+		return s.envStatus, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	return s.currentClient().EnvironmentStatus(ctx)
+	status, err := s.currentClient().EnvironmentStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.envStatus = status
+	s.envReadAt = time.Now()
+	return status, nil
+}
+
+// RefreshEnvironmentStatus 跳过缓存重新检查，供“重新检查”按钮调用。
+func (s *HyperVService) RefreshEnvironmentStatus() (*hyperv.EnvironmentStatus, error) {
+	s.envMu.Lock()
+	s.envStatus = nil
+	s.envMu.Unlock()
+	return s.GetEnvironmentStatus()
 }
 
 // ListVMs 返回虚拟机列表。
