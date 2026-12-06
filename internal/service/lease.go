@@ -176,7 +176,7 @@ func (s *HyperVService) reconcileOne(item lease.Lease, now time.Time, vmStates m
 
 	case lease.StatusReclaiming:
 		// 宽容期结束且开启了自动删除：删除虚拟机与虚拟硬盘。
-		if _, err := s.SubmitDelete(item.VMName, true); err != nil {
+		if _, err := s.submitDelete(item.VMName, true, true); err != nil {
 			if strings.Contains(err.Error(), "已有未完成的同类任务") {
 				return
 			}

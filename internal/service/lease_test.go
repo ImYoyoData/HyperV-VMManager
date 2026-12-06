@@ -132,3 +132,46 @@ func TestRenewRejectsInvalidDays(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// 手工删除虚拟机后租期记录应被清掉；租期回收触发的删除则要保留，
+// 以便前端展示 reclaimed 状态。
+func TestLeaseRecordCleanupSemantics(t *testing.T) {
+	store := newTestLeaseStore(t)
+	now := time.Now()
+
+	// 手工删除：模拟 handler 里 !ByLease 分支的行为。
+	manual, err := store.Save(lease.Lease{
+		VMName: "manual-delete", ExpiresAt: now.AddDate(0, 0, 30).Format(time.RFC3339),
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveByVM(manual.VMName); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.GetByVM(manual.VMName); ok {
+		t.Fatal("手工删除后租期记录应被清理")
+	}
+
+	// 租期回收：记录保留并标记 reclaimed。
+	recycled, err := store.Save(lease.Lease{
+		VMName: "lease-delete", ExpiresAt: now.AddDate(0, 0, -10).Format(time.RFC3339),
+		GraceDays: 1, AutoDelete: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Update(recycled.ID, now, func(l *lease.Lease) {
+		l.Status = lease.StatusReclaimed
+		l.ReclaimedAt = now.Format(time.RFC3339)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := store.GetByVM(recycled.VMName)
+	if !ok {
+		t.Fatal("租期回收后记录应保留")
+	}
+	if got.Status != lease.StatusReclaimed {
+		t.Fatalf("回收后状态应为 reclaimed，实际 %s", got.Status)
+	}
+}

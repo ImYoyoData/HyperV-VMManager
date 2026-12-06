@@ -288,6 +288,9 @@ func (s *HyperVService) registerHandlers() {
 		if err := client.Delete(ctx, req.Name, req.DeleteFiles, rep.Progress); err != nil {
 			return nil, err
 		}
+		// 虚拟机已删除，对应的租期记录也要清掉，否则租期列表会一直挂着
+		// 一台不存在的虚拟机。
+		s.forgetLeaseForVM(req.Name)
 		return map[string]any{"name": req.Name, "deletedFiles": req.DeleteFiles, "host": req.HostID}, nil
 	})
 
@@ -350,6 +353,9 @@ type deletePayload struct {
 	HostID      string `json:"hostID"`
 	Name        string `json:"name"`
 	DeleteFiles bool   `json:"deleteFiles"`
+	// ByLease 表示这次删除是租期回收触发的。
+	// 回收要保留租期记录以展示 reclaimed 状态，手工删除才清理记录。
+	ByLease bool `json:"byLease,omitempty"`
 }
 
 type powerPayload struct {
@@ -702,11 +708,21 @@ func (s *HyperVService) SubmitEdit(name string, req hyperv.EditRequest) (*tasks.
 
 // SubmitDelete 提交删除任务。
 func (s *HyperVService) SubmitDelete(name string, deleteFiles bool) (*tasks.Task, error) {
+	return s.submitDelete(name, deleteFiles, false)
+}
+
+// submitDelete 提交删除任务。byLease 标记删除来源，用于决定是否清理租期记录。
+func (s *HyperVService) submitDelete(name string, deleteFiles bool, byLease bool) (*tasks.Task, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, errors.New("虚拟机名称不能为空")
 	}
-	return s.queue.SubmitUnique(localHostID, tasks.KindDelete, name, deletePayload{HostID: localHostID, Name: name, DeleteFiles: deleteFiles})
+	return s.queue.SubmitUnique(localHostID, tasks.KindDelete, name, deletePayload{
+		HostID:      localHostID,
+		Name:        name,
+		DeleteFiles: deleteFiles,
+		ByLease:     byLease,
+	})
 }
 
 // SubmitPower 提交电源任务。
