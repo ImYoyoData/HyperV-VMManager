@@ -220,3 +220,33 @@ func TestReclaimFailedIsTerminal(t *testing.T) {
 		t.Fatalf("回收失败状态不应被时间推进，实际 %s", got)
 	}
 }
+
+// 续费必须清零回收失败计数，否则下一次到期会直接判定失败。
+func TestRenewResetsReclaimAttempts(t *testing.T) {
+	store := lease.NewStore(filepath.Join(t.TempDir(), "leases.json"))
+	now := fixedNow()
+	saved, err := store.Save(lease.Lease{
+		VMName: "vm-1", ExpiresAt: now.AddDate(0, 0, -30).Format(time.RFC3339),
+		GraceDays: 1, AutoDelete: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Update(saved.ID, now, func(l *lease.Lease) {
+		l.Status = lease.StatusReclaimFailed
+		l.ReclaimAttempts = 5
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	renewed, err := store.Renew(saved.ID, now.AddDate(0, 0, 30), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed.ReclaimAttempts != 0 {
+		t.Fatalf("续费后失败计数应清零，实际 %d", renewed.ReclaimAttempts)
+	}
+	if renewed.Status != lease.StatusActive {
+		t.Fatalf("续费后状态应为 active，实际 %s", renewed.Status)
+	}
+}

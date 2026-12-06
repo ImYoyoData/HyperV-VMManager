@@ -328,6 +328,10 @@ func (s *Store) Renew(id string, newExpiry time.Time, now time.Time) (Lease, err
 		}
 		item.LastError = ""
 		item.ReclaimedAt = ""
+		// 续费相当于重新开始一轮租期：必须清零失败计数，否则此前因
+		// reclaim-failed 停下的记录会带着满额计数，下次一到期就直接
+		// 判定失败、不再尝试删除。
+		item.ReclaimAttempts = 0
 	})
 	if err != nil {
 		return Lease{}, err
