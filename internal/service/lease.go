@@ -19,6 +19,12 @@ import (
 // 又不会让 PowerShell 调用占满宿主机。
 const leaseTickInterval = time.Minute
 
+// maxReclaimAttempts 是自动删除的最大尝试次数。
+//
+// 超过后停止重试并标记为 reclaim-failed，由人工处理：
+// 继续重试既解决不了文件占用问题，又会让日志每分钟刷一条。
+const maxReclaimAttempts = 5
+
 // startLeaseWatcher 启动租期巡检。
 func (s *HyperVService) startLeaseWatcher() {
 	if s.leaseStore == nil {
@@ -175,6 +181,16 @@ func (s *HyperVService) reconcileOne(item lease.Lease, now time.Time, vmStates m
 		applog.Info("租期到期：已提交 %s 的关机任务，进入宽容期", item.VMName)
 
 	case lease.StatusReclaiming:
+		// 有上限地重试：删除反复失败（磁盘被占用、文件被锁定）时不能每分钟
+		// 无限提交，否则日志刷屏且用户永远看到"回收中"却不知道卡在哪。
+		if item.ReclaimAttempts >= maxReclaimAttempts {
+			_, _, _ = s.leaseStore.Update(item.ID, now, func(l *lease.Lease) {
+				l.Status = lease.StatusReclaimFailed
+			})
+			applog.Warn("租期回收连续失败 %d 次，已停止重试：%s", item.ReclaimAttempts, item.VMName)
+			return
+		}
+
 		// 宽容期结束且开启了自动删除：删除虚拟机与虚拟硬盘。
 		if _, err := s.submitDelete(item.VMName, true, true); err != nil {
 			if strings.Contains(err.Error(), "已有未完成的同类任务") {
@@ -182,6 +198,7 @@ func (s *HyperVService) reconcileOne(item lease.Lease, now time.Time, vmStates m
 			}
 			_, _, _ = s.leaseStore.Update(item.ID, now, func(l *lease.Lease) {
 				l.LastError = "提交删除任务失败：" + err.Error()
+				l.ReclaimAttempts++
 			})
 			applog.Warn("租期回收失败 %s: %v", item.VMName, err)
 			return
@@ -189,8 +206,9 @@ func (s *HyperVService) reconcileOne(item lease.Lease, now time.Time, vmStates m
 		_, _, _ = s.leaseStore.Update(item.ID, now, func(l *lease.Lease) {
 			l.Status = lease.StatusReclaiming
 			l.LastError = ""
+			l.ReclaimAttempts++
 		})
-		applog.Info("租期回收：已提交 %s 的删除任务（含虚拟硬盘）", item.VMName)
+		applog.Info("租期回收：已提交 %s 的删除任务（含虚拟硬盘），第 %d 次", item.VMName, item.ReclaimAttempts)
 	}
 }
 

@@ -34,6 +34,8 @@ const (
 	StatusGrace = "grace"
 	// StatusReclaiming 宽容期结束，正在提交删除任务。
 	StatusReclaiming = "reclaiming"
+	// StatusReclaimFailed 自动删除连续失败，需要人工处理。
+	StatusReclaimFailed = "reclaim-failed"
 	// StatusReclaimed 已删除（含磁盘）。
 	StatusReclaimed = "reclaimed"
 	// StatusCanceled 已取消租期管理，不再自动处理。
@@ -60,6 +62,8 @@ type Lease struct {
 	// CreatedAt / UpdatedAt 是记录时间。
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
+	// ReclaimAttempts 记录已提交的删除次数，用于避免无限重试。
+	ReclaimAttempts int `json:"reclaimAttempts,omitempty"`
 	// ReclaimedAt 是实际回收时间。
 	ReclaimedAt string `json:"reclaimedAt,omitempty"`
 	// LastError 记录最近一次自动处理失败的原因，便于排查。
@@ -127,7 +131,7 @@ func (l Lease) RemainingSeconds(now time.Time) int64 {
 // 否则按时间推进：active → expired → grace → reclaiming。
 func (l Lease) DerivedStatus(now time.Time) string {
 	switch l.Status {
-	case StatusCanceled, StatusReclaimed, StatusReclaiming:
+	case StatusCanceled, StatusReclaimed, StatusReclaiming, StatusReclaimFailed:
 		return l.Status
 	}
 	if now.After(l.GraceDeadline()) {

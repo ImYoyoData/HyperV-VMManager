@@ -42,6 +42,11 @@ export interface Lease {
     "updatedAt": string;
 
     /**
+     * ReclaimAttempts 记录已提交的删除次数，用于避免无限重试。
+     */
+    "reclaimAttempts"?: number;
+
+    /**
      * ReclaimedAt 是实际回收时间。
      */
     "reclaimedAt"?: string;

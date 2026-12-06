@@ -103,6 +103,8 @@ function statusType(status: string): "success" | "warning" | "error" | "default"
       return "warning";
     case "reclaiming":
       return "info";
+    case "reclaim-failed":
+      return "error";
     case "reclaimed":
       return "default";
     case "canceled":
@@ -122,6 +124,8 @@ function statusLabel(status: string): string {
       return "宽容期";
     case "reclaiming":
       return "回收中";
+    case "reclaim-failed":
+      return "回收失败";
     case "reclaimed":
       return "已回收";
     case "canceled":

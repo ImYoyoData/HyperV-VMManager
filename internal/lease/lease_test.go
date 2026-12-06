@@ -210,3 +210,13 @@ func TestRemainingSeconds(t *testing.T) {
 		t.Fatalf("已过期时剩余秒数应为负数，实际 %d", got)
 	}
 }
+
+// 回收失败达到上限后应停在 reclaim-failed，不再被时间推进回 reclaiming。
+func TestReclaimFailedIsTerminal(t *testing.T) {
+	now := fixedNow()
+	item := newLease(now.AddDate(0, 0, -30).Format(time.RFC3339), 1, true)
+	item.Status = lease.StatusReclaimFailed
+	if got := item.DerivedStatus(now); got != lease.StatusReclaimFailed {
+		t.Fatalf("回收失败状态不应被时间推进，实际 %s", got)
+	}
+}
