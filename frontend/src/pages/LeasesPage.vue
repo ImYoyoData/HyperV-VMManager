@@ -404,12 +404,6 @@ function confirmRemove(item: Lease) {
 
 const editingLease = ref<Lease | null>(null);
 
-function openEdit(item: Lease) {
-  editingLease.value = { ...item };
-  showProvision.value = false;
-  showEditor.value = true;
-}
-
 // ---------- 手动编辑租期 ----------
 const showEditor = ref(false);
 const saving = ref(false);
@@ -520,9 +514,7 @@ async function submitEditLease() {
       <n-alert type="info" :bordered="false" style="margin-bottom: 16px">
         <div style="line-height: 1.8">
           到期后应用会自动关机并进入宽容期，宽容期内续费即可恢复使用。
-          <template v-if="true">
-            开启「自动删除」的记录在宽容期结束后会删除虚拟机及其全部虚拟硬盘，此操作不可恢复。
-          </template>
+          开启「自动删除」的记录在宽容期结束后会删除虚拟机及其全部虚拟硬盘，此操作不可恢复。
         </div>
       </n-alert>
 
