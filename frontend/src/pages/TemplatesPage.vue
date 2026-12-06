@@ -10,10 +10,12 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import { HyperVService, errorMessage } from "../api";
 import type { DeployResult, VMTemplate, VM } from "../api";
+import { useAppStore } from "../stores/app";
 import { useVMStore } from "../stores/vms";
 import { useTaskStore } from "../stores/tasks";
 
 const message = useMessage();
+const app = useAppStore();
 const vmStore = useVMStore();
 const taskStore = useTaskStore();
 
@@ -78,13 +80,22 @@ function stateLabel(state: string): string {
   }
 }
 
+async function ensureSettings() {
+  // 首次进入或刷新后 settings 可能还是 null，先补齐再预填默认目录。
+  if (!app.settings) await app.init();
+}
+
 function openCreate() {
+  void ensureSettings().then(() => {
+    if (!form.directory) form.directory = app.settings?.storageRoot ?? "";
+  });
   editing.value = null;
   form.name = "";
   form.description = "";
   form.kind = "create";
   form.generation = 2;
-  form.directory = "";
+  // 用设置里的默认存储目录预填：placeholder 不算值，留空会直接校验失败。
+  form.directory = app.settings?.storageRoot ?? "";
   form.startupMB = 4096;
   form.cpuCount = 4;
   form.diskSizeGB = 80;
@@ -119,7 +130,9 @@ function openEdit(item: VMTemplate) {
 function validateForm(): string {
   if (!form.name.trim()) return "请填写模板名称";
   if (form.kind === "create") {
-    if (!form.directory.trim()) return "请填写默认存储目录";
+    if (!form.directory.trim()) {
+      return "请填写默认存储目录。可以在「设置 → 默认虚拟机配置」里配置默认值，避免每次手工填写";
+    }
     if (form.startupMB < 256) return "启动内存不能小于 256 MB";
     if (form.cpuCount < 1 || form.cpuCount > 128) return "CPU 核数必须在 1 到 128 之间";
     if (form.diskSizeGB < 1) return "硬盘大小至少 1 GB";
@@ -188,8 +201,17 @@ async function save() {
     const saved = await HyperVService.SaveTemplate(item);
     message.success(editing.value ? "模板已更新" : "模板已创建");
     showEditor.value = false;
-    void saved;
-    await load();
+    // 直接用返回值更新本地列表，避免再发一次请求；列表为空时退回完整加载。
+    if (saved) {
+      const index = templates.value.findIndex((t) => t.id === saved.id);
+      if (index >= 0) {
+        templates.value[index] = saved;
+      } else {
+        templates.value = [...templates.value, saved];
+      }
+    } else {
+      await load();
+    }
   } catch (err) {
     formError.value = errorMessage(err);
   } finally {

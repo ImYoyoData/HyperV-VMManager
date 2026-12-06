@@ -1726,3 +1726,29 @@ code,
     position: static;
   }
 }
+
+/* ------------------------------------------------------------
+   弹窗可读性
+   问题：Naive UI 的卡片式弹窗在某些页面会透出下方内容（背景色
+   依赖 --n-modal-color，若被页面级变量覆盖会变成透明）。
+   这里显式给遮罩和卡片上不透明背景，保证任何页面都能看清。
+   ------------------------------------------------------------ */
+.n-modal-mask {
+  background-color: rgba(6, 8, 12, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+[data-theme="light"] .n-modal-mask {
+  background-color: rgba(17, 24, 39, 0.32);
+}
+
+.n-modal .n-card,
+.n-card.n-modal {
+  background-color: var(--panel);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="light"] .n-modal .n-card,
+[data-theme="light"] .n-card.n-modal {
+  box-shadow: 0 16px 48px rgba(16, 24, 40, 0.18);
+}
