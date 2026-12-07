@@ -88,11 +88,11 @@ const clipboardReadable = computed(
 
 let session: RdpSessionHandle | null = null;
 let unbindInput: (() => void) | null = null;
-let resizeObserver: ResizeObserver | undefined;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 let clipboardTimer: ReturnType<typeof setInterval> | undefined;
 let latencyTimer: ReturnType<typeof setInterval> | undefined;
 let frameTimer: ReturnType<typeof setInterval> | undefined;
+let frameSampleCanvas: HTMLCanvasElement | null = null;
 let fsBarTimer: ReturnType<typeof setTimeout> | undefined;
 let lastLocalText = "";
 let lastRemoteText = "";
@@ -419,10 +419,10 @@ function stageSize(): { width: number; height: number } {
 }
 
 function resizeRemote() {
-  if (!session || minimized.value) return;
+  if (!session || minimized.value || !firstFrame.value) return;
   if (resizeTimer) clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    if (!session) return;
+    if (!session || !firstFrame.value) return;
     const size = stageSize();
     // 只让 WASM 客户端处理分辨率变化；不要再手动改 canvas.width/height，
     // 那样会清空画布，静态桌面会变成一片黑屏。
@@ -470,8 +470,6 @@ function showFullscreenBar() {
 function toggleMaximize() {
   maximized.value = !maximized.value;
   if (maximized.value && minimized.value) emit("restore");
-  void nextTick(resizeRemote);
-  setTimeout(resizeRemote, 300);
 }
 
 function toggleMinimize() {
@@ -585,27 +583,26 @@ function stopFrameWatcher() {
 function canvasHasPixels(): boolean {
   const element = canvas.value;
   if (!element || element.width <= 0 || element.height <= 0) return false;
-  let context: CanvasRenderingContext2D | null = null;
   try {
-    context = element.getContext("2d");
-  } catch {
-    // 其他渲染上下文无法读取像素，按已出画面处理，避免误报黑屏。
-    return true;
-  }
-  if (!context) return true;
-  try {
-    // 采样顶部、中间和底部各一行，能覆盖任务栏/窗口/文字。
-    // 逐行读取比整张 getImageData 便宜很多，也不会干扰 WASM 渲染。
-    const rows = [2, Math.floor(element.height / 2), Math.max(0, element.height - 2)];
-    for (const y of rows) {
-      const data = context.getImageData(0, y, element.width, 1).data;
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i + 3] !== 0 && (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0)) {
-          return true;
-        }
+    // 不直接读原画布的 context：WASM 可能使用 2D、bitmaprenderer 或 WebGL。
+    // 缩放画到一张 32×32 的临时画布上再读像素，任何上下文类型都能检测。
+    if (!frameSampleCanvas) {
+      frameSampleCanvas = document.createElement("canvas");
+      frameSampleCanvas.width = 32;
+      frameSampleCanvas.height = 32;
+    }
+    const context = frameSampleCanvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return true;
+    context.clearRect(0, 0, 32, 32);
+    context.drawImage(element, 0, 0, 32, 32);
+    const data = context.getImageData(0, 0, 32, 32).data;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] !== 0 && (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0)) {
+        return true;
       }
     }
   } catch {
+    // 无法读取时不要卡住用户，按已出画面处理。
     return true;
   }
   return false;
@@ -729,7 +726,6 @@ function startResize(event: PointerEvent) {
   const up = () => {
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", up);
-    resizeRemote();
   };
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);
@@ -765,11 +761,6 @@ function changeAccount() {
 
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
-  window.addEventListener("resize", resizeRemote);
-  if (stageWrap.value) {
-    resizeObserver = new ResizeObserver(() => resizeRemote());
-    resizeObserver.observe(stageWrap.value);
-  }
   void loadSavedCredential();
 });
 
@@ -777,9 +768,7 @@ onBeforeUnmount(() => {
   disconnect();
   if (resizeTimer) clearTimeout(resizeTimer);
   if (fsBarTimer) clearTimeout(fsBarTimer);
-  resizeObserver?.disconnect();
   document.removeEventListener("fullscreenchange", onFullscreenChange);
-  window.removeEventListener("resize", resizeRemote);
 });
 </script>
 

@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	appVersion   = "0.13.0"
+	appVersion   = "0.13.1"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
