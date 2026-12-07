@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	appVersion   = "0.14.0"
+	appVersion   = "0.14.1"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -218,14 +218,7 @@ func (s *HyperVService) startCommon(ctx context.Context) {
 		s.startMetricWatcher()
 		s.startLeaseWatcher()
 		if s.api != nil {
-			s.api.Apply(httpapi.Config{
-				Enabled:       cfg.Web.Enabled,
-				ListenAddress: cfg.Web.ListenAddress,
-				Port:          cfg.Web.Port,
-				Username:      cfg.Web.Username,
-				Password:      cfg.Web.Password,
-				APIKeys:       cfg.APIKeys,
-			})
+			s.api.Apply(s.webConfig(cfg))
 		}
 		// 旧版凭据是“当前用户”范围加密的，后台服务（SYSTEM）解不开。
 		// 桌面端启动时在后台改成本机范围，确保开机后能自动登录。
@@ -1238,11 +1231,10 @@ func (s *HyperVService) validateAPIKeyRequest(request APIKeyRequest) error {
 	return nil
 }
 
-func (s *HyperVService) applyWebConfig(value settings.Settings) {
-	if s.api == nil {
-		return
-	}
-	cfg := httpapi.Config{
+// webConfig 把设置映射成网页服务的运行时配置。启动、保存和更新凭据
+// 共用同一份映射，避免漏掉 HTTPS 等字段。
+func (s *HyperVService) webConfig(value settings.Settings) httpapi.Config {
+	return httpapi.Config{
 		Enabled:       value.Web.Enabled,
 		ListenAddress: value.Web.ListenAddress,
 		Port:          value.Web.Port,
@@ -1260,6 +1252,13 @@ func (s *HyperVService) applyWebConfig(value settings.Settings) {
 			CacheDir:     filepath.Join(s.settings.DataDir(), "certs"),
 		},
 	}
+}
+
+func (s *HyperVService) applyWebConfig(value settings.Settings) {
+	if s.api == nil {
+		return
+	}
+	cfg := s.webConfig(value)
 	// 延迟重启，避免当前 HTTP 请求被 Shutdown 截断。
 	go func() {
 		time.Sleep(250 * time.Millisecond)
@@ -1273,14 +1272,7 @@ func (s *HyperVService) applyWebAuth(value settings.Settings) {
 	if s.api == nil {
 		return
 	}
-	s.api.UpdateAuth(httpapi.Config{
-		Enabled:       value.Web.Enabled,
-		ListenAddress: value.Web.ListenAddress,
-		Port:          value.Web.Port,
-		Username:      value.Web.Username,
-		Password:      value.Web.Password,
-		APIKeys:       value.APIKeys,
-	})
+	s.api.UpdateAuth(s.webConfig(value))
 }
 
 // GetTunnelStatus 返回内网穿透的整体状态。
