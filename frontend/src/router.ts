@@ -1,9 +1,9 @@
 import { createRouter, createWebHashHistory } from "vue-router";
+import { checkWebAuth, isWebMode } from "./api";
 
 const router = createRouter({
   history: createWebHashHistory(),
-  routes: [
-    {
+  routes: [    {
       path: "/login",
       name: "login",
       component: () => import("./pages/LoginPage.vue"),
@@ -110,6 +110,18 @@ const router = createRouter({
       meta: { title: "页面不存在" },
     },
   ],
+});
+
+// 网页端先确认登录状态，再决定是否加载业务页面：
+// 未登录时直接显示登录页，不会先跑一轮主机/环境检测。
+router.beforeEach(async (to) => {
+  if (to.meta.public) return true;
+  if (!isWebMode) return true;
+  const authenticated = await checkWebAuth();
+  if (!authenticated) {
+    return { name: "login", query: { redirect: to.fullPath } };
+  }
+  return true;
 });
 
 export default router;

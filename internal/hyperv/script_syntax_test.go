@@ -35,6 +35,7 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		"vm-metrics":      buildScript(metricsScript, true),
 		"checkpoint-list": buildScript(listCheckpointsScript, true),
 		"checkpoint-act":  buildScript(checkpointActionScript, true),
+		"guest-dhcp":      buildScript(configureGuestDHCPScript, true),
 		// 启用 Hyper-V 与读取功能状态：这两段脚本之前没有语法覆盖，
 		// 加上 -NoRestart 分支一起检查，避免只在真实调用时才报错。
 		"feature-state":         buildScript(featureStateScript, true),

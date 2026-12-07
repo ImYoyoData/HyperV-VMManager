@@ -111,24 +111,27 @@ type APIKey struct {
 
 // Settings 是应用级配置，对应原 TUI 脚本的 $defaults。
 type Settings struct {
-	StorageRoot            string          `json:"storageRoot"`
-	LogDir                 string          `json:"logDir"`
-	DefaultGeneration      int             `json:"defaultGeneration"`
-	DefaultMemoryStartupMB int64           `json:"defaultMemoryStartupMB"`
-	DefaultDynamicMemory   bool            `json:"defaultDynamicMemory"`
-	DefaultMemoryMinimumMB int64           `json:"defaultMemoryMinimumMB"`
-	DefaultMemoryMaximumMB int64           `json:"defaultMemoryMaximumMB"`
-	DefaultCPUCount        int             `json:"defaultCPUCount"`
-	DefaultBandwidthMbps   int             `json:"defaultBandwidthMbps"`
-	AutoRefreshSeconds     int             `json:"autoRefreshSeconds"`
-	Theme                  string          `json:"theme"`         // system | light | dark
-	CloseBehavior          string          `json:"closeBehavior"` // ask | close | tray
-	AutoStart              bool            `json:"autoStart"`
-	Web                    WebConfig       `json:"web"`
-	Tunnel                 TunnelConfig    `json:"tunnel"`
-	TunnelProfiles         []TunnelProfile `json:"tunnelProfiles,omitempty"`
-	APIKeys                []APIKey        `json:"apiKeys,omitempty"`
-	API                    APIConfig       `json:"api,omitempty"` // 旧版字段，仅迁移使用
+	StorageRoot            string `json:"storageRoot"`
+	LogDir                 string `json:"logDir"`
+	DefaultGeneration      int    `json:"defaultGeneration"`
+	DefaultMemoryStartupMB int64  `json:"defaultMemoryStartupMB"`
+	DefaultDynamicMemory   bool   `json:"defaultDynamicMemory"`
+	DefaultMemoryMinimumMB int64  `json:"defaultMemoryMinimumMB"`
+	DefaultMemoryMaximumMB int64  `json:"defaultMemoryMaximumMB"`
+	DefaultCPUCount        int    `json:"defaultCPUCount"`
+	DefaultBandwidthMbps   int    `json:"defaultBandwidthMbps"`
+	AutoRefreshSeconds     int    `json:"autoRefreshSeconds"`
+	Theme                  string `json:"theme"`         // system | light | dark
+	CloseBehavior          string `json:"closeBehavior"` // ask | close | tray
+	AutoStart              bool   `json:"autoStart"`
+	// BootStart 开启后由应用自动创建 Windows 计划任务，在开机时（登录前）
+	// 以 SYSTEM 运行后台网页服务；桌面窗口仍然需要登录后才能显示。
+	BootStart      bool            `json:"bootStart"`
+	Web            WebConfig       `json:"web"`
+	Tunnel         TunnelConfig    `json:"tunnel"`
+	TunnelProfiles []TunnelProfile `json:"tunnelProfiles,omitempty"`
+	APIKeys        []APIKey        `json:"apiKeys,omitempty"`
+	API            APIConfig       `json:"api,omitempty"` // 旧版字段，仅迁移使用
 }
 
 // Defaults 返回默认配置。网页控制台默认开启，账号 admin，密码随机生成。
@@ -200,13 +203,27 @@ type Store struct {
 	settings Settings
 }
 
+// dataDirOverride 由 -data-dir 命令行参数设置。
+// 开机计划任务以 SYSTEM 运行时，用它可以继续读写当前用户的数据目录，
+// 从而恢复端口映射、穿透配置和已保存的账号。
+var dataDirOverride string
+
+// SetDataDirOverride 指定应用数据目录。空字符串表示使用默认的
+// %AppData%\HyperV-VMManager。
+func SetDataDirOverride(dir string) {
+	dataDirOverride = strings.TrimSpace(dir)
+}
+
 // NewStore 打开（或创建）设置文件。
 func NewStore() (*Store, error) {
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		return nil, err
+	dataDir := strings.TrimSpace(dataDirOverride)
+	if dataDir == "" {
+		configDir, err := os.UserConfigDir()
+		if err != nil {
+			return nil, err
+		}
+		dataDir = filepath.Join(configDir, "HyperV-VMManager")
 	}
-	dataDir := filepath.Join(configDir, "HyperV-VMManager")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -450,6 +467,10 @@ func normalize(value Settings) Settings {
 	}
 	if value.DefaultBandwidthMbps < 0 {
 		value.DefaultBandwidthMbps = 0
+	}
+	// 开机后台服务和登录后桌面自启不能同时开启。
+	if value.BootStart {
+		value.AutoStart = false
 	}
 	if value.AutoRefreshSeconds < 2 || value.AutoRefreshSeconds > 300 {
 		value.AutoRefreshSeconds = 10

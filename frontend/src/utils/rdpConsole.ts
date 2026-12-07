@@ -32,6 +32,16 @@ export interface RdpConnectOptions {
   onClipboardText?: (text: string) => void;
   onCursor?: (cursor: string) => void;
   onStatus?: (text: string) => void;
+  /** 是否允许把本机剪贴板同步到虚拟机；关闭时只接收远端内容。 */
+  shouldSyncClipboard?: () => boolean;
+  /** 远程剪贴板出现可下载文件时触发（目前用于提示，不自动下载）。 */
+  onRemoteFiles?: (files: { name: string; fileSize: number }[]) => void;
+}
+
+export interface RdpFileDescriptor {
+  name: string;
+  size: number;
+  lastModified?: number;
 }
 
 export interface RdpSessionHandle {
@@ -39,6 +49,8 @@ export interface RdpSessionHandle {
   close(): void;
   releaseInputs(): void;
   resize(width: number, height: number): void;
+  /** 通过 CLIPRDR 发起文件复制；虚拟机内按 Ctrl+V 即可粘贴到资源管理器。 */
+  sendFiles(files: File[]): number;
 }
 
 let wasmReady: Promise<unknown> | null = null;
@@ -85,6 +97,9 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // 只作为中转授权的占位符。
   builder.authToken("hvvm-console");
   builder.desktopSize(new DesktopSize(options.width, options.height));
+  // 先给画布一个有效尺寸，避免 WASM 渲染器初始化时画布还是默认的 300×150。
+  canvas.width = Math.max(1, Math.round(options.width));
+  canvas.height = Math.max(1, Math.round(options.height));
   builder.renderCanvas(canvas);
   // RDP 服务器普遍使用自签名证书；WASM 客户端通过 RDCleanPath 拿到证书链，
   // 这里不启用严格校验，与 VMConnect 的行为一致。
@@ -110,15 +125,84 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     }
   });
 
-  // WASM 客户端要求这个回调必须存在（剪贴板通道协商时会调用它），
-  // 这里把本机剪贴板同步过去；读取被拒绝时发送空内容而不是抛错。
+  // 文件传输走 CLIPRDR 的"复制文件"通道：
+  // 浏览器发起复制后，虚拟机的剪贴板里就会出现这些文件，
+  // 在虚拟机资源管理器里按 Ctrl+V 即可保存到本地磁盘。
+  const uploadedFiles = new Map<number, File>();
+  let nextFileIndex = 0;
   let connectedSession: Session | null = null;
+
+  builder.extension(
+    new Extension("files_available_callback", (files: { name?: string; fileSize?: number }[]) => {
+      try {
+        if (Array.isArray(files) && files.length > 0) {
+          options.onRemoteFiles?.(
+            files.map((file, index) => ({
+              name: file.name || `file_${index}`,
+              fileSize: Number(file.fileSize) || 0,
+            }))
+          );
+        }
+      } catch {
+        // 远程文件列表只是附加能力，失败不影响桌面。
+      }
+    })
+  );
+
+  builder.extension(
+    new Extension("file_contents_request_callback", async (request: {
+      streamId: number;
+      index: number;
+      flags: number;
+      position: number;
+      size: number;
+    }) => {
+      const active = connectedSession;
+      if (!active) return;
+      const submit = (isError: boolean, data: Uint8Array) => {
+        try {
+          active.invokeExtension(
+            new Extension("submit_file_contents", {
+              stream_id: request.streamId,
+              is_error: isError,
+              data,
+            })
+          );
+        } catch {
+          // 会话已断开时忽略。
+        }
+      };
+      const file = uploadedFiles.get(Number(request.index));
+      if (!file) {
+        submit(true, new Uint8Array(0));
+        return;
+      }
+      try {
+        if (request.flags & 0x00000001) {
+          // 客户端先请求 8 字节文件大小（小端 uint64）。
+          const sizeBytes = new Uint8Array(8);
+          new DataView(sizeBytes.buffer).setBigUint64(0, BigInt(file.size), true);
+          submit(false, sizeBytes);
+        } else if (request.flags & 0x00000002) {
+          const start = Math.max(0, Number(request.position) || 0);
+          const length = Math.max(0, Number(request.size) || 0);
+          const buffer = await file.slice(start, start + length).arrayBuffer();
+          submit(false, new Uint8Array(buffer));
+        }
+      } catch {
+        submit(true, new Uint8Array(0));
+      }
+    })
+  );
+
+  // WASM 客户端要求这个回调必须存在（剪贴板通道协商时会调用它）。
+  // 只有用户打开"剪贴板同步"时才把本机内容推过去，否则发送空内容。
   builder.forceClipboardUpdateCallback(() => {
     void (async () => {
       const active = connectedSession;
       if (!active) return;
       try {
-        const text = await readText();
+        const text = options.shouldSyncClipboard?.() === false ? "" : await readText();
         const data = new ClipboardData();
         if (text) data.addText("text/plain", text);
         await active.onClipboardPaste(data);
@@ -137,9 +221,6 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     throw new Error(describeIronError(err));
   }
   connectedSession = session;
-  const size = session.desktopSize();
-  canvas.width = size.width;
-  canvas.height = size.height;
   onStatus?.("已连接");
   return {
     session,
@@ -163,6 +244,20 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
       } catch {
         // 部分服务器不支持动态分辨率，忽略即可。
       }
+    },
+    sendFiles(files: File[]): number {
+      if (files.length === 0) return 0;
+      const descriptors = files.map((file) => {
+        const index = nextFileIndex++;
+        uploadedFiles.set(index, file);
+        return {
+          name: file.name,
+          size: file.size,
+          lastModified: file.lastModified,
+        };
+      });
+      session.invokeExtension(new Extension("initiate_file_copy", descriptors));
+      return descriptors.length;
     },
   };
 }
@@ -269,6 +364,12 @@ export function bindInput(
   const onKeyDown = (e: KeyboardEvent) => {
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
+    // Ctrl/Cmd+V 交给页面里的 paste 事件处理：这样能拿到本机剪贴板里的
+    // 文件并走 CLIPRDR 文件传输，也能在非 HTTPS 环境下可靠地粘贴文字。
+    // 这里不发送按键，避免虚拟机先粘贴一次旧剪贴板内容。
+    const isPasteShortcut =
+      e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
+    if (isPasteShortcut) return;
     e.preventDefault();
     e.stopPropagation();
     send(DeviceEvent.keyPressed(scancode));
@@ -276,6 +377,9 @@ export function bindInput(
   const onKeyUp = (e: KeyboardEvent) => {
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
+    const isPasteShortcut =
+      e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
+    if (isPasteShortcut) return;
     e.preventDefault();
     e.stopPropagation();
     send(DeviceEvent.keyReleased(scancode));
@@ -328,11 +432,13 @@ export function bindInput(
   };
 }
 
-/** 把浏览器剪贴板文本送进虚拟机。 */
-export async function sendClipboard(handle: RdpSessionHandle | null): Promise<boolean> {
+/** 把文本送进虚拟机剪贴板。 */
+export async function sendClipboardText(
+  handle: RdpSessionHandle | null,
+  text: string
+): Promise<boolean> {
   if (!handle) return false;
   try {
-    const text = await readText();
     const data = new ClipboardData();
     if (text) data.addText("text/plain", text);
     await handle.session.onClipboardPaste(data);
@@ -340,4 +446,26 @@ export async function sendClipboard(handle: RdpSessionHandle | null): Promise<bo
   } catch {
     return false;
   }
+}
+
+/** 向虚拟机发送一次 Ctrl+V 组合键（先同步剪贴板，再调用它）。 */
+export function sendPasteShortcut(handle: RdpSessionHandle | null): void {
+  if (!handle) return;
+  const tx = new InputTransaction();
+  tx.addEvent(DeviceEvent.keyPressed(0x1d)); // ControlLeft
+  tx.addEvent(DeviceEvent.keyPressed(0x2f)); // KeyV
+  tx.addEvent(DeviceEvent.keyReleased(0x2f));
+  tx.addEvent(DeviceEvent.keyReleased(0x1d));
+  try {
+    handle.session.applyInputs(tx);
+  } catch {
+    // 会话断开时忽略。
+  }
+}
+
+/** 把浏览器剪贴板文本送进虚拟机。 */
+export async function sendClipboard(handle: RdpSessionHandle | null): Promise<boolean> {
+  if (!handle) return false;
+  const text = await readText();
+  return sendClipboardText(handle, text);
 }

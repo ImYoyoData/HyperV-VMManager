@@ -64,6 +64,7 @@ const form = reactive({
   theme: "system",
   closeBehavior: "ask",
   autoStart: false,
+  bootStart: false,
   web: {
     enabled: true,
     listenAddress: "127.0.0.1",
@@ -124,6 +125,14 @@ watch(
 );
 
 watch(
+  () => form.bootStart,
+  (enabled) => {
+    // 开机后台服务和登录后桌面自启会跑两个实例，开启一个时自动关掉另一个。
+    if (enabled) form.autoStart = false;
+  }
+);
+
+watch(
   form,
   () => {
     if (!hydrated) return;
@@ -160,6 +169,7 @@ async function save(notify = false) {
   if (snapshot === lastSavedDraft && !passwordChanged) {
     return;
   }
+  const bootStartChanged = form.bootStart !== Boolean(app.settings?.bootStart);
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -183,6 +193,7 @@ async function save(notify = false) {
       // 这里沿用服务端当前值，避免浏览器保存任何设置时把它们重置成默认值。
       closeBehavior: isBrowserMode ? (app.settings?.closeBehavior ?? form.closeBehavior) : form.closeBehavior,
       autoStart: isBrowserMode ? (app.settings?.autoStart ?? form.autoStart) : form.autoStart,
+      bootStart: form.bootStart,
       web: { ...form.web },
       // 穿透配置在独立页面管理，这里原样保留，避免设置页覆盖。
       tunnel: app.settings.tunnel,
@@ -195,9 +206,20 @@ async function save(notify = false) {
     if (notify) {
       message.success("设置已保存");
     }
+    if (bootStartChanged) {
+      message.success(
+        form.bootStart
+          ? "已创建开机启动计划任务：开机后会自动启动后台网页服务、端口映射和内网穿透"
+          : "已删除开机启动计划任务"
+      );
+    }
   } catch (err) {
     saveError.value = errorMessage(err);
     message.error(saveError.value);
+    if (bootStartChanged) {
+      // 计划任务没创建/删除成功时，把开关恢复到服务端实际状态。
+      form.bootStart = Boolean(app.settings?.bootStart);
+    }
   } finally {
     saving.value = false;
   }
@@ -672,7 +694,7 @@ onMounted(() => {
       <div class="panel-header">
         <div>
           <div class="card-title">外观与关闭行为</div>
-          <div class="card-subtitle">主题默认跟随系统；关闭行为可在首次关闭时选择后记住</div>
+          <div class="card-subtitle">主题默认跟随系统；关闭行为、登录自启和开机后台服务都在这里配置</div>
         </div>
       </div>
 
@@ -711,6 +733,30 @@ onMounted(() => {
             </HelpTip>
           </template>
           <n-switch v-model:value="form.autoStart" />
+        </n-form-item>
+        <n-form-item>
+          <template #label>
+            开机启动（无需登录）
+            <HelpTip>
+              <p>开启后，软件会自动创建一个 Windows 计划任务，开机时以 SYSTEM 身份运行后台网页服务。</p>
+              <p>这样在登录 Windows 之前，网页控制台、端口映射和内网穿透就会开始恢复。</p>
+              <p>桌面窗口本身仍然需要登录后才能显示；开启后会关闭“登录后自动启动桌面程序”，避免两个实例冲突。</p>
+              <p>后台服务运行期间，再打开桌面程序会提示“已经在运行”，请直接使用网页控制台；需要桌面窗口时先关闭此选项并重启电脑。</p>
+              <p>计划任务会使用当前用户的数据目录，因此网页密码、端口转发规则和穿透配置与现在保持一致。</p>
+              <p>建议在桌面端开启此选项，软件会同时移除旧的“登录后自动启动”注册表项，避免登录时又弹一次“程序已在运行”。</p>
+              <p>如果之前手动配过计划任务，请先删除旧的，避免开机时启动两个实例。</p>
+              <p>关闭开关只会删除计划任务；当前正在运行的后台服务会继续工作，直到重启电脑或手动结束进程。</p>
+              <p>如果移动了程序文件，请重新保存一次此设置，让计划任务指向新的路径。</p>
+              <p>升级到新版本目录后，先打开旧版本的网页控制台关闭开机启动，再在新版本里重新开启即可完成切换。</p>
+            </HelpTip>
+          </template>
+          <div class="boot-start-row">
+            <n-switch v-model:value="form.bootStart" :disabled="!form.web.enabled && !form.bootStart" />
+            <span class="form-hint">
+              登录前启动后台网页服务、端口映射和内网穿透
+              <template v-if="!form.web.enabled">（需要先启用网页服务端）</template>
+            </span>
+          </div>
         </n-form-item>
 
       </n-form>
@@ -1046,6 +1092,13 @@ onMounted(() => {
 
 .about-meta a {
   color: var(--primary);
+}
+
+.boot-start-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 900px) {

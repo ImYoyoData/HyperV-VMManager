@@ -21,7 +21,7 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import { HyperVService, errorMessage, isBrowserMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode, setVMNetworkDHCP } from "../api";
 import type {
   Checkpoint,
   EditRequest,
@@ -33,6 +33,7 @@ import type {
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
+import { useRdpSessionStore } from "../stores/rdpSessions";
 import {
   formatDateTime,
   formatDuration,
@@ -66,6 +67,7 @@ const dialog = useDialog();
 
 const app = useAppStore();
 const vmStore = useVMStore();
+const sessionStore = useRdpSessionStore();
 const taskStore = useTaskStore();
 
 const search = ref("");
@@ -90,13 +92,13 @@ async function openConsole(vm: VM) {
   }
 }
 
-/** 浏览器内的远程桌面：新开页面，避免任务页轮询把它拖慢。 */
+/** 浏览器内的远程桌面：直接在全局会话层打开窗口，切换页面也不会断开。 */
 function openWebConsole(vm: VM) {
-  const route = router.resolve({
-    name: "console",
-    query: { vm: vm.name },
-  });
-  window.open(route.href, "_blank", "noopener");
+  if (vm.state !== "Running") {
+    message.warning(`「${vm.name}」当前不是运行状态，请先启动并登录系统`);
+    return;
+  }
+  sessionStore.open(vm);
 }
 
 const stateOptions = [
@@ -154,6 +156,7 @@ watch(showDetail, (visible) => {
 const showEdit = ref(false);
 const showDelete = ref(false);
 const editSource = ref<VM | null>(null);
+const dhcpApplying = ref(false);
 const editLoading = ref(false);
 const savingEdit = ref(false);
 const editBaseline = ref("");
@@ -997,6 +1000,33 @@ async function openEdit(vm: VM) {
     if (requestID === editRequestID) {
       editLoading.value = false;
     }
+  }
+}
+
+/** 通过 PowerShell Direct 把来宾系统网卡切换为 DHCP。 */
+async function applyGuestDHCP() {
+  const source = editSource.value;
+  if (!source) return;
+  dhcpApplying.value = true;
+  try {
+    const result = await setVMNetworkDHCP(source.name);
+    const addresses = (result.addresses ?? [])
+      .filter((item) => item.ip)
+      .map((item) => `${item.interfaceAlias}: ${item.ip}`)
+      .join("，");
+    if (addresses) {
+      message.success(`已切换为自动获取 IP：${addresses}`);
+    } else {
+      message.success("已让虚拟机重新获取 IP，请稍等几秒后在列表里刷新查看");
+    }
+    // 来宾 IP 变化后，刷新一次详情，让网络页显示新的地址。
+    setTimeout(() => {
+      void vmStore.fetchDetail(source.name);
+    }, 2500);
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    dhcpApplying.value = false;
   }
 }
 
@@ -2235,6 +2265,26 @@ async function restartElevated() {
         </n-tab-pane>
 
         <n-tab-pane name="network" tab="网络">
+          <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
+            NAT 内部网络已经内置 DHCP。虚拟机内的网卡保持“自动获取 IP”即可；
+            如果克隆出来的机器还保留源机的静态 IP，点下面按钮自动切换为 DHCP，
+            之后克隆的机器会直接从内置 DHCP 拿到新地址。
+          </n-alert>
+          <div class="dhcp-action">
+            <n-button
+              size="small"
+              type="primary"
+              :loading="dhcpApplying"
+              :disabled="editSource?.state !== 'Running'"
+              @click="applyGuestDHCP"
+            >
+              一键设置为自动获取 IP
+            </n-button>
+            <span class="form-hint">
+              通过 PowerShell Direct 进入虚拟机执行，需要先在“账号”里保存该虚拟机的 Windows 管理员账号密码；
+              虚拟机必须正在运行。
+            </span>
+          </div>
           <div v-if="editForm.networkAdapters.length === 0" class="empty-hint">
             这台虚拟机没有网络适配器。
           </div>
@@ -2941,6 +2991,18 @@ async function restartElevated() {
   border-radius: 8px;
   padding: 12px 14px;
   margin-bottom: 12px;
+  background: var(--surface-inset);
+}
+
+.dhcp-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
   background: var(--surface-inset);
 }
 

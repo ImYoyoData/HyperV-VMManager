@@ -373,3 +373,9 @@ type HostCapacity struct {
 	AvailableMemoryMB int64       `json:"availableMemoryMB"`
 	Disks             []DiskSpace `json:"disks"`
 }
+
+// VMLatency 是管理服务到虚拟机远程桌面端口的连接耗时。
+type VMLatency struct {
+	Address      string  `json:"address"`
+	Milliseconds float64 `json:"milliseconds"`
+}

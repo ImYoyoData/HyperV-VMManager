@@ -22,13 +22,14 @@ import {
   TvOutline,
 } from "@vicons/ionicons5";
 import { TaskFinished } from "../../bindings/events";
-import { HyperVService, errorMessage, isBrowserMode, isWebMode, webLogout, webMe } from "../api";
+import { HyperVService, errorMessage, isBrowserMode, isWebMode, resetWebAuth, webLogout, webMe } from "../api";
 import type { Task } from "../api";
 import { useAppStore } from "../stores/app";
 import { useVMStore } from "../stores/vms";
 import { onWebTaskFinished, useTaskStore } from "../stores/tasks";
 import { useSetupStore } from "../stores/setup";
 import TitleBar from "./TitleBar.vue";
+import RemoteDesktopLayer from "./RemoteDesktopLayer.vue";
 import { useThemeStore, type ThemeMode } from "../stores/theme";
 import {
   taskKindLabel,
@@ -208,6 +209,7 @@ let offTaskFinished: (() => void) | undefined;
 
 function onUnauthorized() {
   if (isWebMode) {
+    resetWebAuth();
     void router.replace("/login");
   }
 }
@@ -241,17 +243,22 @@ onMounted(async () => {
   window.addEventListener("hvvm:unauthorized", onUnauthorized);
 
   try {
-    // 首屏数据与环境检查互不依赖，并行执行可以把启动等待缩短近一半。
-    await Promise.all([app.init(), setup.check()]);
+    // 首屏只等待基础数据；环境检查使用服务端缓存（软件启动时通常已经检查过），
+    // 放到后台执行，避免登录后卡在"正在检查运行环境"几秒钟。
+    await app.init();
     if (app.settings?.theme) {
       themeStore.setMode(app.settings.theme as ThemeMode);
-    }
-    if (!setup.ready && !setup.skipped && route.path !== "/setup") {
-      await router.replace("/setup");
     }
   } finally {
     initializing.value = false;
   }
+
+  void (async () => {
+    await setup.check();
+    if (!setup.ready && !setup.skipped && route.path !== "/setup") {
+      await router.replace("/setup");
+    }
+  })();
 
   void vmStore.fetch();
   void taskStore.fetch();
@@ -365,11 +372,13 @@ async function restartElevated() {
 
     </div>
 
+    <RemoteDesktopLayer />
+
     <div v-if="initializing" class="boot-screen">
       <img src="/logo.svg" class="boot-mark" alt="" />
-      <div class="boot-title">正在检查运行环境</div>
+      <div class="boot-title">正在加载管理界面</div>
       <div class="boot-desc">
-        读取 Windows 版本、CPU 虚拟化、Hyper-V 组件与增强会话状态...
+        登录状态确认后直接进入；环境检查会在后台复用上次结果，只有需要时才重新检测。
       </div>
       <n-spin size="small" />
     </div>

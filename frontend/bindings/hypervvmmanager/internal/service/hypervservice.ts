@@ -12,6 +12,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as dhcp$0 from "../dhcp/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as httpapi$0 from "../httpapi/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -34,6 +37,9 @@ import * as template$0 from "../template/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as tunnel$0 from "../tunnel/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as vault$0 from "../vault/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -151,6 +157,13 @@ export function GetBootstrap(): $CancellablePromise<$models.Bootstrap | null> {
  */
 export function GetCapabilities(): $CancellablePromise<hyperv$0.HostCapabilities | null> {
     return $Call.ByID(3796251312);
+}
+
+/**
+ * GetDHCPStatus 返回内部 NAT 网络 DHCP 服务的状态与当前租约。
+ */
+export function GetDHCPStatus(): $CancellablePromise<dhcp$0.Status> {
+    return $Call.ByID(2947003179);
 }
 
 /**
@@ -281,6 +294,13 @@ export function GetVM(name: string): $CancellablePromise<hyperv$0.VM | null> {
 }
 
 /**
+ * GetVMCredential 返回一台虚拟机的完整凭据，供网页端自动登录使用。
+ */
+export function GetVMCredential(vmName: string): $CancellablePromise<vault$0.Secret | null> {
+    return $Call.ByID(518561286, vmName);
+}
+
+/**
  * GetVMMetrics 返回指定虚拟机的历史采样（最多最近 10 分钟）。
  */
 export function GetVMMetrics(name: string): $CancellablePromise<hyperv$0.VMMetric[] | null> {
@@ -382,6 +402,13 @@ export function ListTemplates(): $CancellablePromise<template$0.Template[] | nul
 }
 
 /**
+ * ListVMCredentials 返回已保存的虚拟机凭据摘要（不含密码）。
+ */
+export function ListVMCredentials(): $CancellablePromise<vault$0.View[] | null> {
+    return $Call.ByID(4236603167);
+}
+
+/**
  * ListVMSummaries 返回轻量虚拟机列表，供自动刷新和仪表盘统计使用。
  */
 export function ListVMSummaries(): $CancellablePromise<hyperv$0.VM[] | null> {
@@ -393,6 +420,14 @@ export function ListVMSummaries(): $CancellablePromise<hyperv$0.VM[] | null> {
  */
 export function ListVMs(): $CancellablePromise<hyperv$0.VM[] | null> {
     return $Call.ByID(3318166628);
+}
+
+/**
+ * MeasureVMLatency 对虚拟机 3389 端口做一次短 TCP 连接，返回连接耗时。
+ * 前端把它和浏览器到管理服务的往返时间相加，作为远程桌面延迟指示。
+ */
+export function MeasureVMLatency(vmName: string, networkName: string): $CancellablePromise<hyperv$0.VMLatency | null> {
+    return $Call.ByID(1480262319, vmName, networkName);
 }
 
 /**
@@ -477,6 +512,14 @@ export function ReconcilePortForwards(): $CancellablePromise<{ [_ in string]?: p
 }
 
 /**
+ * RefreshDHCP 重新读取 NAT 网络并同步 DHCP 服务，返回最新状态。
+ * 网页端在新建/删除 NAT 后可以调用它立即生效。
+ */
+export function RefreshDHCP(): $CancellablePromise<dhcp$0.Status> {
+    return $Call.ByID(2831731854);
+}
+
+/**
  * RefreshEnvironmentStatus 跳过缓存重新检查，供“重新检查”按钮调用。
  */
 export function RefreshEnvironmentStatus(): $CancellablePromise<hyperv$0.EnvironmentStatus | null> {
@@ -548,6 +591,13 @@ export function RemoveTunnelProfile(id: string): $CancellablePromise<settings$0.
  */
 export function RemoveTunnelProfileProxy(profileID: string, proxyName: string): $CancellablePromise<settings$0.Settings | null> {
     return $Call.ByID(58028331, profileID, proxyName);
+}
+
+/**
+ * RemoveVMCredential 删除一台虚拟机的凭据。
+ */
+export function RemoveVMCredential(vmName: string): $CancellablePromise<void> {
+    return $Call.ByID(2115608958, vmName);
 }
 
 /**
@@ -632,10 +682,27 @@ export function SaveTunnelProfileProxy(profileID: string, proxy: settings$0.Tunn
 }
 
 /**
+ * SaveVMCredential 保存一台虚拟机的账号密码。
+ * password 为空时保留原密码，方便只修改用户名或域。
+ */
+export function SaveVMCredential(vmName: string, username: string, domain: string, password: string): $CancellablePromise<vault$0.View | null> {
+    return $Call.ByID(1988543951, vmName, username, domain, password);
+}
+
+/**
  * SetEnhancedSession 开启或关闭增强会话。
  */
 export function SetEnhancedSession(enabled: boolean): $CancellablePromise<void> {
     return $Call.ByID(759040284, enabled);
+}
+
+/**
+ * SetVMNetworkDHCP 让虚拟机内部的 Windows 网卡切换为自动获取 IP。
+ * 使用已保存的虚拟机账号，通过 PowerShell Direct 在来宾系统里执行，
+ * 适用于克隆后仍保留源虚拟机静态 IP 的情况。
+ */
+export function SetVMNetworkDHCP(vmName: string): $CancellablePromise<hyperv$0.GuestDHCPResult | null> {
+    return $Call.ByID(134289564, vmName);
 }
 
 /**

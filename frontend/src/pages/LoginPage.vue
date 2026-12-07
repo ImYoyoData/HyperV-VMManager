@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useMessage } from "naive-ui";
 import { LockClosedOutline, PersonOutline } from "@vicons/ionicons5";
 import SliderCaptcha from "../components/SliderCaptcha.vue";
-import { errorMessage, isWebMode, webLogin, webMe } from "../api";
+import { errorMessage, isWebMode, webLogin } from "../api";
 
 const router = useRouter();
 const message = useMessage();
@@ -43,15 +43,6 @@ async function submit() {
     loading.value = false;
   }
 }
-
-onMounted(async () => {
-  try {
-    await webMe();
-    await router.replace("/");
-  } catch {
-    // 未登录，保留登录页
-  }
-});
 </script>
 
 <template>

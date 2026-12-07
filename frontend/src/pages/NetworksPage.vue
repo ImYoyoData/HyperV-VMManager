@@ -11,7 +11,7 @@ import {
 } from "naive-ui";
 import { AddCircleOutline, BuildOutline, RefreshOutline } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
-import { HyperVService, errorMessage, isBrowserMode } from "../api";
+import { HyperVService, errorMessage, isBrowserMode, isWebMode, getDHCPStatus, refreshDHCP } from "../api";
 import {
   adaptColumns,
   pageSizeForView,
@@ -20,6 +20,7 @@ import {
   useViewport,
 } from "../utils/responsive";
 import type {
+  DHCPStatus,
   HostNetworkAdapter,
   NATNetwork,
   VirtualSwitch,
@@ -69,6 +70,16 @@ const rawColumns: DataTableColumns<VirtualSwitch> = [
           switchTypeLabel(row.switchType)
         )
       ),
+  },
+  {
+    title: "自动分配 IP",
+    key: "dhcp",
+    width: 160,
+    render: (row) => {
+      const text = switchDHCPLabel(row);
+      const enabled = text.includes("已开启") || text.includes("系统 DHCP");
+      return h("span", { class: enabled ? "cell-strong" : "cell-muted" }, text);
+    },
   },
   responsive(
     {
@@ -212,7 +223,7 @@ async function createSwitch() {
 function confirmRemove(item: VirtualSwitch) {
   dialog.warning({
     title: "删除虚拟交换机",
-    content: `确定删除交换机「${item.name}」吗？仍有虚拟机网卡连接时无法删除。`,
+    content: `确定删除交换机「${item.name}」吗？只会检查虚拟机的网卡，主机虚拟网卡不会阻止删除；如果报错，会列出仍连接着的虚拟机名称。`,
     positiveText: "删除",
     negativeText: "取消",
     onPositiveClick: async () => {
@@ -232,6 +243,8 @@ function confirmRemove(item: VirtualSwitch) {
 const natNetworks = ref<NATNetwork[]>([]);
 const natLoading = ref(false);
 const natError = ref("");
+const dhcp = ref<DHCPStatus>({ running: false });
+const dhcpLoading = ref(false);
 
 const showCreateNAT = ref(false);
 const creatingNAT = ref(false);
@@ -253,6 +266,54 @@ async function loadNAT() {
     natNetworks.value = [];
   } finally {
     natLoading.value = false;
+  }
+  await loadDHCP();
+}
+
+async function loadDHCP() {
+  try {
+    dhcp.value = await getDHCPStatus();
+  } catch (err) {
+    dhcp.value = { running: false, error: errorMessage(err) };
+  }
+}
+
+/** 交换机是否具备自动分配 IP 能力。Hyper-V 类型本身不带 DHCP。 */
+function switchDHCPLabel(row: VirtualSwitch): string {
+  if (row.name === "Default Switch") {
+    return "系统 DHCP（NAT）";
+  }
+  const nat = natNetworks.value.find(
+    (item) => item.switchName === row.name || item.name === row.name
+  );
+  if (nat) {
+    const natSwitch = nat.switchName || nat.name;
+    if (dhcp.value.running && dhcp.value.switchName === natSwitch) {
+      return "DHCP 已开启";
+    }
+    return "NAT 已配置，DHCP 未运行";
+  }
+  if (row.switchType === "Internal") {
+    return "未配置自动 IP";
+  }
+  return "—";
+}
+
+async function restartDHCPService() {
+  dhcpLoading.value = true;
+  try {
+    dhcp.value = await refreshDHCP();
+    if (dhcp.value.running) {
+      message.success(
+        `自动分配 IP 已开启：${dhcp.value.rangeStart} - ${dhcp.value.rangeEnd}`
+      );
+    } else {
+      message.warning(dhcp.value.error || "自动分配 IP 未能启动，请确认服务以管理员权限运行");
+    }
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    dhcpLoading.value = false;
   }
 }
 
@@ -323,6 +384,7 @@ async function createNAT() {
     showCreateNAT.value = false;
     await loadSwitches();
     await loadNAT();
+    await restartDHCPService();
   } catch (err) {
     message.error(errorMessage(err));
   } finally {
@@ -341,6 +403,7 @@ function confirmRemoveNAT(nat: NATNetwork) {
         await HyperVService.RemoveNATNetwork(nat.name);
         message.success("NAT 已删除");
         await loadNAT();
+        await restartDHCPService();
       } catch (err) {
         message.error(errorMessage(err));
       }
@@ -360,6 +423,10 @@ onMounted(() => {
   void loadSwitches();
   void loadAdapters();
   void loadNAT();
+  // DHCP 由后台任务启动，稍后再刷新一次状态，避免页面先显示"未运行"。
+  if (isWebMode) {
+    setTimeout(() => void loadDHCP(), 3500);
+  }
 });
 </script>
 
@@ -435,8 +502,8 @@ onMounted(() => {
       <div>
         <div class="card-title">内部网络 NAT（端口转发）</div>
         <div class="card-subtitle">
-          内部交换机 + 自建 Windows NAT。虚拟机使用静态 IP 隔离在内部网段，
-          端口转发请到独立的“端口转发”页面配置。
+          内部交换机 + 自建 Windows NAT。虚拟机网卡保持“自动获取 IP”即可，
+          内置 DHCP 会分配地址并下发网关；端口转发请到独立的“端口转发”页面配置。
         </div>
       </div>
       <div class="spacer"></div>
@@ -449,7 +516,10 @@ onMounted(() => {
       <n-button size="small" @click="router.push('/portforward')">
         端口转发
       </n-button>
-      <n-button size="small" type="primary" @click="openCreateNAT">
+      <n-tag v-if="natNetworks.length > 0" size="small" type="info" :bordered="false">
+        同一时间仅支持 1 个 NAT
+      </n-tag>
+      <n-button v-else size="small" type="primary" @click="openCreateNAT">
         <template #icon>
           <n-icon :component="AddCircleOutline" />
         </template>
@@ -461,19 +531,29 @@ onMounted(() => {
       {{ natError }}
     </n-alert>
 
+    <n-alert
+      v-if="natNetworks.length > 1"
+      type="warning"
+      :show-icon="true"
+      style="margin-bottom: 10px"
+    >
+      检测到 {{ natNetworks.length }} 个 NAT 网络。Windows 同一时间只应存在一个
+      NAT 实例，请保留一个，删除其余的；新建时也会自动阻止再创建第二个。
+    </n-alert>
+
     <div class="form-hint nat-tip">
       Windows NAT 负责虚拟机出站上网；端口转发使用 Windows portproxy（TCP），
-      外部端口监听在宿主机所有网卡。虚拟机需要手动设置同网段静态 IP、网关为下面的“主机 IP”，
-      DNS 可填写外部 DNS（如 8.8.8.8）。端口转发已移到独立的“端口转发”页面，
+      外部端口监听在宿主机所有网卡。内置 DHCP 会自动分配同网段地址并下发网关，
+      虚拟机不需要再手工设置静态 IP。端口转发已移到独立的“端口转发”页面，
       支持绑定虚拟机并自动跟随 IP 变化。
     </div>
 
     <n-alert v-if="editingNAT" type="warning" :show-icon="true" style="margin-bottom: 10px">
-      修改主机 IP 或网段会让虚拟机原来的静态 IP、网关失效；请同步修改虚拟机内的网络配置。
+      修改主机 IP 或网段会让虚拟机原来的 IP、网关失效；保存后 DHCP 会按新网段重新分配。
     </n-alert>
 
     <div v-if="natNetworks.length === 0" class="empty-hint">
-      还没有 NAT 网络。新建后会自动创建内部交换机并配置主机 IP。
+      还没有 NAT 网络。新建后会自动创建内部交换机、配置主机 IP 并开启 DHCP。
     </div>
 
     <div v-for="nat in natNetworks" :key="nat.name" class="nat-card">
@@ -497,6 +577,27 @@ onMounted(() => {
         <span>主机 IP <span class="mono-text">{{ nat.hostIP || "未找到" }}</span></span>
         <span>对外 IP <span class="mono-text">{{ nat.externalIP || "未找到" }}</span></span>
         <span>交换机 <span class="mono-text">{{ nat.switchName || "—" }}</span></span>
+      </div>
+
+      <div v-if="isWebMode" class="dhcp-row">
+        <span class="dhcp-dot" :class="{ on: dhcp.running }"></span>
+        <div class="dhcp-text">
+          <div>
+            自动分配 IP（DHCP）：
+            <span v-if="dhcp.running" class="dhcp-on">
+              已开启，地址池 {{ dhcp.rangeStart }} - {{ dhcp.rangeEnd }}
+            </span>
+            <span v-else class="dhcp-off">
+              未运行{{ dhcp.error ? `（${dhcp.error}）` : "" }}
+            </span>
+          </div>
+          <div class="form-hint">
+            已租出 {{ (dhcp.leases ?? []).length }} 个地址；虚拟机内保持“自动获取 IP”即可。
+          </div>
+        </div>
+        <n-button size="tiny" :loading="dhcpLoading" @click="restartDHCPService">
+          重新启动
+        </n-button>
       </div>
 
       <div class="nat-mappings">
@@ -555,11 +656,12 @@ onMounted(() => {
       </div>
       <n-alert type="info" :show-icon="true">
         如果交换机不存在，会自动创建 Internal 交换机，并把主机 IP 配置到 vEthernet 网卡。
-        建议使用 192.168.x.0/24 等不会与现有网络冲突的网段。
+        同一时间只保留一个内部交换机；如果已经有旧的内部交换机，请在上面填写它的名称复用，
+        避免重复创建。建议使用 192.168.x.0/24 等不会与现有网络冲突的网段。
       </n-alert>
-      <n-alert type="warning" :show-icon="true" style="margin-top: 10px">
-        Windows NAT 不提供 DHCP。创建后请给虚拟机配置静态 IP（例如 192.168.100.2）、
-        子网掩码和网关 {{ natForm.hostIP || "主机 IP" }}，DNS 可用 8.8.8.8。
+      <n-alert type="success" :show-icon="true" style="margin-top: 10px">
+        创建后会自动启动内置 DHCP，虚拟机网卡保持“自动获取 IP”即可；
+        网关和 DNS 由服务下发，不需要手工设置静态 IP。
       </n-alert>
     </n-form>
     <template #footer>
@@ -598,7 +700,12 @@ onMounted(() => {
           允许主机通过该交换机继续联网
         </span>
       </n-form-item>
-      <n-alert type="warning" :show-icon="true">
+      <n-alert v-if="form.switchType === 'Internal'" type="info" :show-icon="true">
+        Hyper-V 内部交换机本身不提供 DHCP，不会自动分配 IP。
+        创建后请到下方“内部网络 NAT”为它开启内置 DHCP；
+        也可以直接使用系统自带的 Default Switch（自带 NAT + DHCP）。
+      </n-alert>
+      <n-alert v-if="form.switchType === 'External'" type="warning" :show-icon="true">
         创建外部交换机时，Windows 会重新配置物理网卡，可能导致主机网络短暂中断。
       </n-alert>
     </n-form>
@@ -727,6 +834,44 @@ onMounted(() => {
   margin-top: 8px;
   font-size: 11.5px;
   color: var(--text-3);
+}
+
+.dhcp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-sunken);
+}
+
+.dhcp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #7e879c;
+  flex: none;
+}
+
+.dhcp-dot.on {
+  background: #49c78b;
+}
+
+.dhcp-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.dhcp-on {
+  color: #49c78b;
+}
+
+.dhcp-off {
+  color: var(--warning, #e0a95e);
 }
 
 </style>

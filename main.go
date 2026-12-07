@@ -9,7 +9,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -95,7 +97,18 @@ func main() {
 	// 自动化环境（CI、Windows 服务、容器）里无法响应 UAC 弹窗，
 	// 用这个开关跳过自动提权，保持以当前权限运行。
 	noElevate := flag.Bool("no-elevate", false, "不尝试以管理员身份重新启动")
+	// 开机计划任务以 SYSTEM 运行时，用它继续使用当前用户的数据目录。
+	dataDir := flag.String("data-dir", "", "指定应用数据目录（开机计划任务使用）")
 	flag.Parse()
+
+	if strings.TrimSpace(*dataDir) != "" {
+		settings.SetDataDirOverride(*dataDir)
+	}
+
+	// 同一时间只允许一个实例。开机后台服务运行时，用户再打开桌面程序
+	// 会提示已运行，避免两套端口映射、穿透和 DHCP 互相打架。
+	// 注意要在“自动提权重启”之后再抢互斥量，否则原进程还没退出时，
+	// 提权后的新进程会误判成已有实例而直接退出。
 	if *headless || builtAsServer {
 		// 服务端构建没有管理员清单，普通权限下所有 Hyper-V 操作都会失败。
 		// 启动时自动请求提权；用户拒绝则继续以普通权限运行并在界面上提示。
@@ -107,7 +120,15 @@ func main() {
 			}
 			log.Printf("未能以管理员身份启动：%v", err)
 		}
+		if !acquireSingleInstance() {
+			return
+		}
 		runHeadless(*printPassword)
+		return
+	}
+
+	if !acquireSingleInstance() {
+		notifyAlreadyRunning()
 		return
 	}
 
@@ -177,24 +198,25 @@ func main() {
 	tray.SetIcon(trayIcon)
 	trayMenu := application.NewMenu()
 
-	// Wails 在 Windows 上隐藏最后一个窗口时会结束事件循环，
-	// 因此“最小化到托盘”不隐藏窗口，而是缩小并移出屏幕，保持应用存活。
+	// Wails 的窗口关闭默认监听器会在事件回调里直接销毁窗口。
+	// 必须用 RegisterHook（同步、可取消）而不是 OnWindowEvent，
+	// 否则我们的 Cancel 会与默认监听器并发执行，窗口仍然被关掉。
 	hideToTray := func() {
-		window.Restore()
-		window.SetSize(320, 220)
-		window.SetPosition(-32000, -32000)
+		// 真正的"隐藏到托盘"：窗口从任务栏消失，进程和托盘图标继续运行。
+		window.Hide()
 	}
 	showFromTray := func() {
-		window.SetSize(1440, 900)
-		window.Center()
 		window.Show()
+		window.Restore()
 		window.Focus()
 	}
 
 	trayMenu.Add("显示主窗口").OnClick(func(_ *application.Context) {
 		showFromTray()
 	})
+	var quitting atomic.Bool
 	trayMenu.Add("退出").OnClick(func(_ *application.Context) {
+		quitting.Store(true)
 		app.Quit()
 	})
 	tray.SetMenu(trayMenu)
@@ -205,18 +227,30 @@ func main() {
 	var quitOnce sync.Once
 	quitApp := func() {
 		quitOnce.Do(func() {
+			quitting.Store(true)
 			app.Quit()
 		})
 	}
 
-	window.OnWindowEvent(events.Common.WindowClosing, func(event *application.WindowEvent) {
+	// cleanup() 会先运行 shutdown 任务，再关闭窗口；提前标记正在退出，
+	// 避免关闭窗口时又弹出“关闭还是最小化到托盘”的对话框。
+	app.OnShutdown(func() {
+		quitting.Store(true)
+	})
+
+	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
+		// 应用正在退出（托盘菜单、系统注销等）时不拦截，让 Wails 正常关闭窗口。
+		if quitting.Load() {
+			return
+		}
 		switch store.Get().CloseBehavior {
 		case "tray":
 			event.Cancel()
 			hideToTray()
 		case "close":
 			event.Cancel()
-			quitApp()
+			// Quit 可能需要在事件循环完成后再执行，放到后台协程避免阻塞关闭事件。
+			go quitApp()
 		default:
 			event.Cancel()
 			dialog := app.Dialog.Question().
@@ -228,7 +262,7 @@ func main() {
 				_, _ = store.Update(func(current *settings.Settings) {
 					current.CloseBehavior = "close"
 				})
-				quitApp()
+				go quitApp()
 			})
 			trayButton := &application.Button{Label: "最小化到托盘", IsDefault: true}
 			trayButton.OnClick(func() {

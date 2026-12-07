@@ -40,5 +40,10 @@ func (s *HyperVService) ResolveVMRDPAddress(vmName, networkName string) (string,
 		}
 		return "", errors.New("虚拟机正在运行，但暂时没有 IPv4 地址；请确认虚拟机内已联网并启用集成服务")
 	}
-	return net.JoinHostPort(candidates[0], fmt.Sprint(consolePort)), nil
+	address := net.JoinHostPort(candidates[0], fmt.Sprint(consolePort))
+	// 缓存解析结果供延迟探测复用，避免每 3 秒跑一次 PowerShell。
+	s.latencyMu.Lock()
+	s.latencyCache[vmName+"|"+networkName] = latencyEntry{address: address, expires: time.Now().Add(latencyAddressTTL)}
+	s.latencyMu.Unlock()
+	return address, nil
 }

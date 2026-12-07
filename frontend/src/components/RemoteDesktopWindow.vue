@@ -1,0 +1,1421 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useMessage } from "naive-ui";
+import {
+  CloseOutline,
+  CloudUploadOutline,
+  ContractOutline,
+  CopyOutline,
+  DesktopOutline,
+  ExpandOutline,
+  RemoveOutline,
+  SendOutline,
+  SquareOutline,
+} from "@vicons/ionicons5";
+import { HyperVService, errorMessage, getVMCredential, getVMLatency, removeVMCredential, saveVMCredential } from "../api";
+import type { VM, VMCredentialView } from "../api";
+import {
+  bindInput,
+  connectRdp,
+  sendClipboardText,
+  sendPasteShortcut,
+  type RdpSessionHandle,
+} from "../utils/rdpConsole";
+import { copyText, readText } from "../utils/clipboard";
+
+const props = defineProps<{
+  vm: VM;
+  saved?: VMCredentialView;
+  initial: { x: number; y: number; width: number; height: number };
+  zIndex: number;
+  minimized: boolean;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  focus: [];
+  connected: [name: string];
+  minimize: [];
+  restore: [];
+  status: [{ connected: boolean; text: string }];
+}>();
+
+const message = useMessage();
+
+const rootEl = ref<HTMLElement | null>(null);
+const stageWrap = ref<HTMLElement | null>(null);
+const canvas = ref<HTMLCanvasElement | null>(null);
+const fileInput = ref<HTMLInputElement | null>(null);
+
+const x = ref(props.initial.x);
+const y = ref(props.initial.y);
+const width = ref(props.initial.width);
+const height = ref(props.initial.height);
+const minimized = computed(() => props.minimized);
+const maximized = ref(false);
+const isFullscreen = ref(false);
+const dragOver = ref(false);
+const fsBarVisible = ref(false);
+
+const connected = ref(false);
+const connecting = ref(false);
+const statusText = ref("未连接");
+const connectError = ref("");
+const autoConnecting = ref(false);
+const latency = ref<number | null>(null);
+const activeNetwork = ref<string | undefined>(undefined);
+// firstFrame 用于区分“协议已连上”和“真正收到桌面画面”：
+// 连接成功后先显示等待动画，检测到画布有内容才露出桌面，避免一片黑屏。
+const firstFrame = ref(false);
+const waitingTooLong = ref(false);
+const sessionEnded = ref(false);
+const showCredentialForm = ref(true);
+
+const username = ref(props.saved?.username ?? "");
+const domain = ref(props.saved?.domain ?? "");
+const password = ref("");
+const remember = ref(true);
+const savedPassword = ref("");
+const hasSavedPassword = ref(Boolean(props.saved?.hasPassword));
+
+const clipboardSync = ref(readClipboardPreference());
+const clipboardReadable = computed(
+  () =>
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.clipboard?.readText) &&
+    (typeof window === "undefined" || window.isSecureContext)
+);
+
+let session: RdpSessionHandle | null = null;
+let unbindInput: (() => void) | null = null;
+let resizeObserver: ResizeObserver | undefined;
+let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+let clipboardTimer: ReturnType<typeof setInterval> | undefined;
+let latencyTimer: ReturnType<typeof setInterval> | undefined;
+let frameTimer: ReturnType<typeof setInterval> | undefined;
+let fsBarTimer: ReturnType<typeof setTimeout> | undefined;
+let lastLocalText = "";
+let lastRemoteText = "";
+
+const watchName = computed(() => props.vm.name);
+
+const latencyClass = computed(() => {
+  if (latency.value === null) return "latency-unknown";
+  if (latency.value <= 60) return "latency-good";
+  if (latency.value <= 120) return "latency-ok";
+  return "latency-bad";
+});
+
+const showCredentialOverlay = computed(
+  () =>
+    !connected.value &&
+    !connecting.value &&
+    !autoConnecting.value &&
+    !sessionEnded.value &&
+    (!connectError.value || showCredentialForm.value)
+);
+
+const showStateSpinner = computed(
+  () =>
+    connecting.value ||
+    autoConnecting.value ||
+    (connected.value && !firstFrame.value)
+);
+
+const showStateOverlay = computed(() => {
+  if (connecting.value || autoConnecting.value) return true;
+  if (connected.value && !firstFrame.value) return true;
+  if (connected.value || sessionEnded.value) {
+    return sessionEnded.value;
+  }
+  return Boolean(connectError.value) && !showCredentialForm.value;
+});
+
+const stateTitle = computed(() => {
+  if (connecting.value || autoConnecting.value) return "正在连接虚拟机…";
+  if (connected.value && !firstFrame.value) {
+    return waitingTooLong.value ? "已连接，但还没有收到画面" : "已连接，正在接收桌面画面…";
+  }
+  if (sessionEnded.value) return "远程桌面已断开";
+  if (connectError.value) return "连接失败";
+  return statusText.value;
+});
+
+const stateHint = computed(() => {
+  if (connecting.value || autoConnecting.value) {
+    return statusText.value === "正在连接…"
+      ? "正在与虚拟机建立远程桌面连接，请稍候。"
+      : statusText.value;
+  }
+  if (connected.value && !firstFrame.value) {
+    return waitingTooLong.value
+      ? "如果一直是黑屏，请点“重新连接”；也可能是虚拟机内桌面没有登录，或显示驱动没有输出画面。"
+      : "正在等待虚拟机发送第一帧画面…";
+  }
+  if (sessionEnded.value) {
+    return "会话已经结束，可以点击“重新连接”继续操作。";
+  }
+  if (connectError.value) {
+    return connectError.value;
+  }
+  return "";
+});
+
+const canReconnect = computed(() => !connecting.value && !autoConnecting.value);
+
+watch(
+  [connected, statusText],
+  () => {
+    emit("status", { connected: connected.value, text: statusText.value });
+  },
+  { immediate: true }
+);
+
+watch(clipboardSync, (enabled) => {
+  try {
+    localStorage.setItem("hvvm-clipboard-sync", enabled ? "1" : "0");
+  } catch {
+    // 忽略隐私模式下的存储失败。
+  }
+  if (enabled) {
+    void syncLocalClipboard(true);
+  }
+});
+
+function readClipboardPreference(): boolean {
+  try {
+    return localStorage.getItem("hvvm-clipboard-sync") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+function focusWindow(event?: PointerEvent) {
+  emit("focus");
+  if (!connected.value || !event) return;
+  // 多开窗口时，点击哪个窗口就把键盘焦点交给它的画布，
+  // 否则键盘输入可能仍然发给上一个窗口。
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("button, input, textarea, select, .n-switch, .n-input, .n-base-selection")) {
+    return;
+  }
+  canvas.value?.focus();
+}
+
+async function loadSavedCredential() {
+  // 先把卡片上的用户名填上，避免凭据读取失败时表单是空的。
+  if (props.saved?.username) {
+    username.value = props.saved.username;
+    domain.value = props.saved.domain ?? "";
+  }
+  if (props.saved?.hasPassword) {
+    autoConnecting.value = true;
+    showCredentialForm.value = false;
+  }
+  // 即使摘要还没加载到，也直接向服务端确认一次，保证第一次点开就能自动登录。
+  try {
+    const secret = await getVMCredential(props.vm.name);
+    username.value = secret.username || username.value;
+    domain.value = secret.domain ?? "";
+    savedPassword.value = secret.password ?? "";
+    hasSavedPassword.value = Boolean(savedPassword.value);
+    if (savedPassword.value) {
+      autoConnecting.value = true;
+      showCredentialForm.value = false;
+      await connect();
+    } else {
+      autoConnecting.value = false;
+      showCredentialForm.value = true;
+    }
+  } catch {
+    // 没有保存过凭据，或凭据文件损坏；保留手工输入表单。
+    hasSavedPassword.value = false;
+    autoConnecting.value = false;
+    showCredentialForm.value = true;
+  }
+}
+
+async function connect() {
+  if (connecting.value || connected.value) return;
+  const pwd = password.value || savedPassword.value;
+  if (!username.value.trim()) {
+    connectError.value = "请输入虚拟机里的 Windows 用户名";
+    autoConnecting.value = false;
+    return;
+  }
+  if (!pwd) {
+    connectError.value = "请输入密码，或先保存这台虚拟机的账号密码";
+    autoConnecting.value = false;
+    return;
+  }
+  if (!canvas.value) {
+    autoConnecting.value = false;
+    return;
+  }
+
+  connecting.value = true;
+  connectError.value = "";
+  sessionEnded.value = false;
+  firstFrame.value = false;
+  waitingTooLong.value = false;
+  showCredentialForm.value = false;
+  stopFrameWatcher();
+  statusText.value = "正在连接…";
+
+  unbindInput?.();
+  unbindInput = bindInput(canvas.value, () => session);
+
+  try {
+    if (minimized.value) emit("restore");
+    // 每次连接都重新读取虚拟机状态与网卡，避免使用过期的列表数据。
+    const detail = await HyperVService.GetVM(watchName.value);
+    if (!detail || detail.state !== "Running") {
+      throw new Error("虚拟机当前不在运行状态，请先启动并登录系统");
+    }
+    const network = (detail.networks ?? []).find((item) => item.switchName)?.switchName;
+    await HyperVService.CheckVMConsole(watchName.value, network);
+    activeNetwork.value = network;
+
+    const size = stageSize();
+    const handle = await connectRdp({
+      vmName: watchName.value,
+      destination: `${watchName.value}:3389`,
+      username: username.value.trim(),
+      password: pwd,
+      domain: domain.value.trim() || undefined,
+      network,
+      width: size.width,
+      height: size.height,
+      canvas: canvas.value,
+      shouldSyncClipboard: () => clipboardSync.value,
+      onStatus: (text) => {
+        statusText.value = text;
+      },
+      onClipboardText: (text) => {
+        onRemoteClipboard(text);
+      },
+    });
+    session = handle;
+    connected.value = true;
+    autoConnecting.value = false;
+    connectError.value = "";
+    statusText.value = "已连接";
+    emit("connected", watchName.value);
+    startFrameWatcher();
+    startClipboardSync();
+    startLatencyPolling();
+
+    // 先启动 RDP 渲染循环，再异步保存凭据；凭据保存慢或失败不能影响桌面。
+    handle.session
+      .run()
+      .then(() => {
+        if (session === handle) statusText.value = "会话已结束";
+      })
+      .catch((err: unknown) => {
+        if (session !== handle) return;
+        statusText.value = "会话异常结束";
+        connectError.value = describeRdpError(err);
+      })
+      .finally(() => {
+        if (session !== handle) return;
+        connected.value = false;
+        session = null;
+        unbindInput?.();
+        unbindInput = null;
+        stopClipboardSync();
+        stopLatencyPolling();
+        stopFrameWatcher();
+        firstFrame.value = false;
+        showCredentialForm.value = false;
+        // 异常结束保留 connectError，让界面显示“连接失败”；
+        // 正常结束或用户主动断开则显示“远程桌面已断开”。
+        sessionEnded.value = !connectError.value;
+      });
+
+    // 连接成功后保存账号；密码可能留空（表示沿用已保存的密码，
+    // 只更新用户名或域），服务端会保留原密码。
+    if (remember.value) {
+      const usernameToSave = username.value.trim();
+      const domainToSave = domain.value.trim();
+      const passwordToSave = password.value;
+      void (async () => {
+        try {
+          const view = await saveVMCredential(watchName.value, {
+            username: usernameToSave,
+            domain: domainToSave,
+            password: passwordToSave,
+          });
+          hasSavedPassword.value = view.hasPassword;
+          if (passwordToSave) savedPassword.value = passwordToSave;
+        } catch (err) {
+          message.warning(`账号已用于本次连接，但保存失败：${errorMessage(err)}`);
+        }
+      })();
+    }
+    password.value = "";
+  } catch (err) {
+    connectError.value = describeRdpError(err);
+    statusText.value = "连接失败";
+    unbindInput?.();
+    unbindInput = null;
+    autoConnecting.value = false;
+  } finally {
+    connecting.value = false;
+    void nextTick(() => canvas.value?.focus());
+  }
+}
+
+function describeRdpError(err: unknown): string {
+  const text = errorMessage(err);
+  if (/未登录|401/i.test(text)) {
+    return "登录状态已失效，请刷新页面重新登录。";
+  }
+  if (/Conflict|虚拟机当前|409/i.test(text)) {
+    return `${text}。请先启动虚拟机并在系统里登录。`;
+  }
+  if (/Failed to connect|WebSocket|proxy/i.test(text)) {
+    return "无法通过管理服务建立远程桌面通道，请确认服务端仍在运行。";
+  }
+  return text;
+}
+
+function disconnect() {
+  const handle = session;
+  session = null;
+  connected.value = false;
+  if (handle) {
+    handle.releaseInputs();
+    handle.close();
+  }
+  unbindInput?.();
+  unbindInput = null;
+  stopClipboardSync();
+  stopLatencyPolling();
+  statusText.value = "已断开";
+  sessionEnded.value = true;
+  firstFrame.value = false;
+  waitingTooLong.value = false;
+  showCredentialForm.value = false;
+  stopFrameWatcher();
+}
+
+async function reconnect() {
+  disconnect();
+  await connect();
+}
+
+function stageSize(): { width: number; height: number } {
+  const box = stageWrap.value?.getBoundingClientRect();
+  const fallbackWidth = Math.round(window.innerWidth * 0.7);
+  const fallbackHeight = Math.round(window.innerHeight * 0.65);
+  return {
+    width: Math.max(800, Math.round(box?.width || fallbackWidth)),
+    height: Math.max(600, Math.round(box?.height || fallbackHeight)),
+  };
+}
+
+function resizeRemote() {
+  if (!session || minimized.value) return;
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (!session) return;
+    const size = stageSize();
+    // 只让 WASM 客户端处理分辨率变化；不要再手动改 canvas.width/height，
+    // 那样会清空画布，静态桌面会变成一片黑屏。
+    session.resize(size.width, size.height);
+  }, 260);
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === rootEl.value;
+  if (isFullscreen.value) {
+    maximized.value = false;
+    showFullscreenBar();
+  } else if (minimized.value) {
+    // 从全屏退出时如果窗口已最小化，不再做一次无意义的远端分辨率调整。
+    return;
+  }
+  // 全屏切换后布局需要一帧才稳定，分两次校正远端分辨率。
+  setTimeout(resizeRemote, 60);
+  setTimeout(resizeRemote, 420);
+}
+
+async function toggleFullscreen() {
+  const element = rootEl.value;
+  if (!element) return;
+  try {
+    if (document.fullscreenElement === element) {
+      await document.exitFullscreen();
+    } else {
+      if (minimized.value) emit("restore");
+      await element.requestFullscreen();
+    }
+  } catch (err) {
+    message.warning(errorMessage(err));
+  }
+}
+
+function showFullscreenBar() {
+  fsBarVisible.value = true;
+  if (fsBarTimer) clearTimeout(fsBarTimer);
+  fsBarTimer = setTimeout(() => {
+    fsBarVisible.value = false;
+  }, 2200);
+}
+
+function toggleMaximize() {
+  maximized.value = !maximized.value;
+  if (maximized.value && minimized.value) emit("restore");
+  void nextTick(resizeRemote);
+  setTimeout(resizeRemote, 300);
+}
+
+function toggleMinimize() {
+  if (minimized.value) {
+    emit("restore");
+  } else {
+    emit("minimize");
+  }
+}
+
+// ---------- 剪贴板同步 ----------
+function startClipboardSync() {
+  stopClipboardSync();
+  // 先推一次当前剪贴板，之后轮询本机变化。
+  void syncLocalClipboard(true);
+  clipboardTimer = setInterval(() => {
+    void syncLocalClipboard(false);
+  }, 900);
+}
+
+function stopClipboardSync() {
+  if (clipboardTimer) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = undefined;
+  }
+}
+
+async function syncLocalClipboard(force: boolean) {
+  if (!clipboardSync.value || !session || !connected.value) return;
+  if (!force && !document.hasFocus()) return;
+  const text = await readText();
+  if (!text) return;
+  if (text === lastLocalText || text === lastRemoteText) return;
+  lastLocalText = text;
+  await sendClipboardText(session, text);
+}
+
+function onRemoteClipboard(text: string) {
+  if (!text || !clipboardSync.value) return;
+  if (text === lastLocalText || text === lastRemoteText) return;
+  lastRemoteText = text;
+  void copyText(text);
+}
+
+// ---------- 延迟测量 ----------
+// 通过管理服务对虚拟机 3389 做一次 TCP 连接测量，再加上浏览器到管理
+// 服务的这一圈耗时，近似得到"这台远程桌面现在有多卡"。
+function startLatencyPolling() {
+  stopLatencyPolling();
+  void pollLatency();
+  latencyTimer = setInterval(() => {
+    void pollLatency();
+  }, 3000);
+}
+
+function stopLatencyPolling() {
+  if (latencyTimer) {
+    clearInterval(latencyTimer);
+    latencyTimer = undefined;
+  }
+  latency.value = null;
+}
+
+async function pollLatency() {
+  if (!connected.value) return;
+  const [vmResult] = await Promise.allSettled([
+    getVMLatency(watchName.value, activeNetwork.value),
+    pingManagementServer(),
+  ]);
+  const vmMs =
+    vmResult.status === "fulfilled" && Number.isFinite(vmResult.value.milliseconds)
+      ? vmResult.value.milliseconds
+      : 0;
+  latency.value = managementRTT > 0 ? Math.max(1, Math.round(managementRTT + vmMs)) : null;
+}
+
+// ---------- 首帧检测 ----------
+// 协议连接成功不代表画面已经出来：如果画布还是全黑，继续显示“正在接收画面”，
+// 超过几秒仍然没有内容就给出重新连接入口，而不是让用户对着一块黑屏。
+function startFrameWatcher() {
+  stopFrameWatcher();
+  firstFrame.value = false;
+  waitingTooLong.value = false;
+  const startedAt = Date.now();
+  frameTimer = setInterval(() => {
+    if (!connected.value) {
+      stopFrameWatcher();
+      return;
+    }
+    if (canvasHasPixels()) {
+      firstFrame.value = true;
+      stopFrameWatcher();
+      return;
+    }
+    if (Date.now() - startedAt > 4000) {
+      waitingTooLong.value = true;
+    }
+    if (Date.now() - startedAt > 15000) {
+      stopFrameWatcher();
+    }
+  }, 350);
+}
+
+function stopFrameWatcher() {
+  if (frameTimer) {
+    clearInterval(frameTimer);
+    frameTimer = undefined;
+  }
+}
+
+function canvasHasPixels(): boolean {
+  const element = canvas.value;
+  if (!element || element.width <= 0 || element.height <= 0) return false;
+  let context: CanvasRenderingContext2D | null = null;
+  try {
+    context = element.getContext("2d");
+  } catch {
+    // 其他渲染上下文无法读取像素，按已出画面处理，避免误报黑屏。
+    return true;
+  }
+  if (!context) return true;
+  try {
+    // 采样顶部、中间和底部各一行，能覆盖任务栏/窗口/文字。
+    // 逐行读取比整张 getImageData 便宜很多，也不会干扰 WASM 渲染。
+    const rows = [2, Math.floor(element.height / 2), Math.max(0, element.height - 2)];
+    for (const y of rows) {
+      const data = context.getImageData(0, y, element.width, 1).data;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] !== 0 && (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+let managementRTT = 0;
+
+async function pingManagementServer(): Promise<void> {
+  const started = performance.now();
+  try {
+    await fetch("/api/v1/health", { cache: "no-store", credentials: "same-origin" });
+    managementRTT = Math.max(0, performance.now() - started);
+  } catch {
+    managementRTT = 0;
+  }
+}
+
+// ---------- 文件传输 ----------
+function uploadFiles(files: File[]) {
+  if (!files.length) return;
+  if (!session) {
+    message.warning("请先连接虚拟机桌面，再拖入文件");
+    return;
+  }
+  try {
+    const count = session.sendFiles(files);
+    message.success(
+      `已准备 ${count} 个文件。请到虚拟机里打开目标文件夹，按 Ctrl+V 粘贴保存。`,
+      { duration: 6000 }
+    );
+  } catch (err) {
+    message.error(`文件传输失败：${errorMessage(err)}`);
+  }
+}
+
+function onDrop(event: DragEvent) {
+  dragOver.value = false;
+  const files = Array.from(event.dataTransfer?.files ?? []);
+  if (files.length) {
+    event.preventDefault();
+    uploadFiles(files);
+  }
+}
+
+function onDragOver(event: DragEvent) {
+  // 必须阻止默认行为，浏览器才会把文件交给页面而不是直接打开。
+  event.preventDefault();
+  if (!session) return;
+  dragOver.value = true;
+}
+
+function onDragLeave(event: DragEvent) {
+  if (event.currentTarget === event.target) {
+    dragOver.value = false;
+  }
+}
+
+function onPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files ?? []);
+  if (files.length) {
+    event.preventDefault();
+    uploadFiles(files);
+    return;
+  }
+  // 文字粘贴：显式把这次粘贴的内容送进虚拟机，再发送 Ctrl+V。
+  // 这样即使浏览器不允许后台读取剪贴板（http 局域网地址），Ctrl+V 也能用。
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  if (!text || !session) return;
+  event.preventDefault();
+  const target = session;
+  void (async () => {
+    await sendClipboardText(target, text);
+    sendPasteShortcut(target);
+  })();
+}
+
+function pickFiles() {
+  fileInput.value?.click();
+}
+
+function onFilePicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = "";
+  uploadFiles(files);
+}
+
+// ---------- 窗口拖动/缩放 ----------
+function startDrag(event: PointerEvent) {
+  if (maximized.value || isFullscreen.value) return;
+  // 点在按钮上时不拖动。
+  const target = event.target as HTMLElement;
+  if (target.closest("button")) return;
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const originX = x.value;
+  const originY = y.value;
+  const move = (ev: PointerEvent) => {
+    x.value = clamp(originX + ev.clientX - startX, -width.value + 120, window.innerWidth - 120);
+    y.value = clamp(originY + ev.clientY - startY, 0, window.innerHeight - 44);
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+function startResize(event: PointerEvent) {
+  if (maximized.value || isFullscreen.value) return;
+  event.preventDefault();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const originWidth = width.value;
+  const originHeight = height.value;
+  const move = (ev: PointerEvent) => {
+    width.value = clamp(originWidth + ev.clientX - startX, 720, window.innerWidth - x.value - 8);
+    height.value = clamp(originHeight + ev.clientY - startY, 480, window.innerHeight - y.value - 8);
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    resizeRemote();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+function requestClose() {
+  disconnect();
+  emit("close");
+}
+
+async function forgetCredential() {
+  try {
+    await removeVMCredential(watchName.value);
+    savedPassword.value = "";
+    hasSavedPassword.value = false;
+    password.value = "";
+    message.success("已删除保存的账号密码");
+  } catch (err) {
+    message.error(errorMessage(err));
+  }
+}
+
+function changeAccount() {
+  autoConnecting.value = false;
+  showCredentialForm.value = true;
+  connectError.value = "";
+  void nextTick(() => {
+    // 让用户可以直接输入新密码。
+    const input = rootEl.value?.querySelector<HTMLInputElement>("input[type=password]");
+    input?.focus();
+  });
+}
+
+onMounted(() => {
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  window.addEventListener("resize", resizeRemote);
+  if (stageWrap.value) {
+    resizeObserver = new ResizeObserver(() => resizeRemote());
+    resizeObserver.observe(stageWrap.value);
+  }
+  void loadSavedCredential();
+});
+
+onBeforeUnmount(() => {
+  disconnect();
+  if (resizeTimer) clearTimeout(resizeTimer);
+  if (fsBarTimer) clearTimeout(fsBarTimer);
+  resizeObserver?.disconnect();
+  document.removeEventListener("fullscreenchange", onFullscreenChange);
+  window.removeEventListener("resize", resizeRemote);
+});
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      ref="rootEl"
+      class="rdp-window"
+      :class="{
+        maximized,
+        minimized,
+        fullscreen: isFullscreen,
+      }"
+      :style="
+        maximized || isFullscreen
+          ? { zIndex: props.zIndex }
+          : {
+              left: `${x}px`,
+              top: `${y}px`,
+              width: `${width}px`,
+              height: `${height}px`,
+              zIndex: props.zIndex,
+            }
+      "
+      @pointerdown="focusWindow"
+      @paste="onPaste"
+      @mousemove="isFullscreen && showFullscreenBar()"
+    >
+      <div class="window-header" @pointerdown="startDrag" @dblclick="toggleMaximize">
+        <span class="window-state" :class="vm.state"></span>
+        <span class="window-title">{{ vm.name }}</span>
+        <span class="window-status">{{ statusText }}</span>
+        <span class="latency header-latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
+          <i class="latency-dot"></i>
+          {{ latency === null ? "--" : latency }} ms
+        </span>
+        <div class="window-actions">
+          <button type="button" class="win-btn" title="全屏" @click.stop="toggleFullscreen">
+            <n-icon :component="ExpandOutline" />
+          </button>
+          <button
+            type="button"
+            class="win-btn"
+            :title="minimized ? '还原' : '最小化'"
+            @click.stop="toggleMinimize"
+          >
+            <n-icon :component="RemoveOutline" />
+          </button>
+          <button
+            type="button"
+            class="win-btn"
+            :title="maximized ? '还原窗口' : '最大化'"
+            @click.stop="toggleMaximize"
+          >
+            <n-icon :component="maximized ? CopyOutline : SquareOutline" />
+          </button>
+          <button type="button" class="win-btn close" title="关闭" @click.stop="requestClose">
+            <n-icon :component="CloseOutline" />
+          </button>
+        </div>
+      </div>
+
+      <template>
+        <div v-if="!isFullscreen" v-show="!minimized" class="window-toolbar">
+          <div class="toolbar-left">
+            <span class="toolbar-label">剪贴板同步</span>
+            <n-switch v-model:value="clipboardSync" size="small" />
+            <span
+              v-if="!clipboardReadable"
+              class="toolbar-hint"
+              title="当前地址不是 HTTPS 或 localhost，浏览器禁止网页读取系统剪贴板"
+            >
+              需要 HTTPS/localhost
+            </span>
+          </div>
+          <div class="toolbar-right">
+            <span class="latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
+              <i class="latency-dot"></i>
+              {{ latency === null ? "--" : latency }} ms
+            </span>
+            <n-button size="tiny" :disabled="!connected" @click="pickFiles">
+              <template #icon><SendOutline /></template>
+              发送文件
+            </n-button>
+            <n-button v-if="connected" size="tiny" @click="disconnect">
+              <template #icon><CloseOutline /></template>
+              断开
+            </n-button>
+            <n-button v-else size="tiny" :loading="connecting" @click="connect">
+              <template #icon><DesktopOutline /></template>
+              重新连接
+            </n-button>
+          </div>
+        </div>
+
+        <div
+          v-show="!minimized"
+          ref="stageWrap"
+          class="window-body"
+          @dragover="onDragOver"
+          @dragleave="onDragLeave"
+          @drop="onDrop"
+        >
+          <canvas ref="canvas" class="rdp-canvas" tabindex="0"></canvas>
+
+          <div v-if="showCredentialOverlay" class="connect-overlay">
+            <div class="connect-card">
+              <div class="connect-title">
+                <n-icon :component="DesktopOutline" />
+                连接 {{ vm.name }}
+              </div>
+              <div v-if="autoConnecting" class="auto-login">
+                <n-spin size="small" />
+                <span>正在使用已保存的账号自动登录…</span>
+              </div>
+              <template v-else>
+                <div class="connect-field">
+                  <span>用户名</span>
+                  <n-input
+                    v-model:value="username"
+                    size="small"
+                    placeholder="虚拟机里的 Windows 账号"
+                    :disabled="connecting"
+                    @keyup.enter="connect"
+                  />
+                </div>
+                <div class="connect-field">
+                  <span>密码</span>
+                  <n-input
+                    v-model:value="password"
+                    type="password"
+                    show-password-on="click"
+                    size="small"
+                    :placeholder="hasSavedPassword ? '已保存，留空继续使用' : '账号密码'"
+                    :disabled="connecting"
+                    @keyup.enter="connect"
+                  />
+                </div>
+                <div class="connect-field">
+                  <span>域（可选）</span>
+                  <n-input
+                    v-model:value="domain"
+                    size="small"
+                    placeholder="本地账号留空"
+                    :disabled="connecting"
+                    @keyup.enter="connect"
+                  />
+                </div>
+                <div class="remember-row">
+                  <n-switch v-model:value="remember" size="small" />
+                  <span>记住这台虚拟机的账号密码，下次自动登录</span>
+                </div>
+                <div v-if="hasSavedPassword" class="saved-row">
+                  <span>已保存账号密码</span>
+                  <n-button text type="primary" size="tiny" @click="forgetCredential">
+                    删除
+                  </n-button>
+                </div>
+                <n-alert
+                  v-if="connectError"
+                  type="error"
+                  :show-icon="true"
+                  style="margin-top: 10px"
+                >
+                  {{ connectError }}
+                </n-alert>
+                <div class="connect-actions">
+                  <n-button type="primary" size="small" :loading="connecting" @click="connect">
+                    {{ connecting ? "正在连接…" : "连接桌面" }}
+                  </n-button>
+                  <n-button
+                    v-if="hasSavedPassword && autoConnecting === false"
+                    size="small"
+                    quaternary
+                    @click="changeAccount"
+                  >
+                    更换账号
+                  </n-button>
+                </div>
+                <div class="connect-hint">
+                  支持键盘、鼠标、滚轮；可直接拖入或粘贴文件，然后在虚拟机里 Ctrl+V 粘贴保存。
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <div v-if="showStateOverlay" class="state-overlay">
+            <div class="state-card">
+              <n-spin v-if="showStateSpinner" size="small" />
+              <div class="state-title">{{ stateTitle }}</div>
+              <div v-if="stateHint" class="state-hint">{{ stateHint }}</div>
+              <div v-if="canReconnect" class="state-actions">
+                <n-button type="primary" size="small" @click="reconnect">重新连接</n-button>
+                <n-button v-if="connectError" size="small" quaternary @click="changeAccount">
+                  修改账号
+                </n-button>
+                <n-button
+                  v-if="connected || sessionEnded"
+                  size="small"
+                  quaternary
+                  @click="disconnect"
+                >
+                  断开
+                </n-button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="dragOver" class="drop-overlay">
+            <n-icon :component="CloudUploadOutline" :size="28" />
+            <div>松开鼠标，把文件复制到虚拟机剪贴板</div>
+          </div>
+
+          <div
+            v-if="isFullscreen"
+            class="fs-bar"
+            :class="{ visible: fsBarVisible }"
+            @pointerdown.stop
+          >
+            <span class="window-title">{{ vm.name }}</span>
+            <span class="window-status">{{ statusText }}</span>
+            <div class="toolbar-left">
+              <span class="toolbar-label">剪贴板同步</span>
+              <n-switch v-model:value="clipboardSync" size="small" />
+            </div>
+            <div class="toolbar-right">
+              <span class="latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
+                <i class="latency-dot"></i>
+                {{ latency === null ? "--" : latency }} ms
+              </span>
+              <n-button size="tiny" :disabled="!connected" @click="pickFiles">
+                <template #icon><SendOutline /></template>
+                发送文件
+              </n-button>
+              <n-button size="tiny" @click="toggleFullscreen">
+                <template #icon><ContractOutline /></template>
+                退出全屏
+              </n-button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div v-if="!maximized && !isFullscreen" class="resize-handle" @pointerdown.stop="startResize"></div>
+      <input
+        ref="fileInput"
+        type="file"
+        multiple
+        style="display: none"
+        @change="onFilePicked"
+      />
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.rdp-window {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  background: #0a0d12;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  min-width: 720px;
+  min-height: 480px;
+}
+
+.rdp-window.maximized {
+  left: 8px !important;
+  top: 8px !important;
+  width: calc(100vw - 16px) !important;
+  height: calc(100vh - 16px) !important;
+  border-radius: 8px;
+}
+
+.rdp-window.fullscreen {
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  border: none;
+  border-radius: 0;
+}
+
+.rdp-window.minimized {
+  /* 最小化后整个窗口隐藏，只保留右下角的会话悬浮点，避免挡住其他页面。 */
+  display: none;
+}
+
+.window-header {
+  height: 38px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  cursor: move;
+  user-select: none;
+}
+
+.rdp-window.fullscreen .window-header {
+  display: none;
+}
+
+.window-state {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #6b7280;
+  flex: none;
+}
+
+.window-state.Running {
+  background: var(--success, #49c78b);
+}
+
+.window-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40%;
+}
+
+.window-status {
+  font-size: 11px;
+  color: var(--muted);
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.window-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.win-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.win-btn:hover {
+  background: var(--panel-hover);
+}
+
+.win-btn.close:hover {
+  background: #b42318;
+  color: #fff;
+}
+
+.window-toolbar {
+  height: 34px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.toolbar-hint {
+  font-size: 10px;
+  color: var(--warning, #e0a95e);
+}
+
+.latency {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.latency-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6b7280;
+}
+
+.latency-good {
+  color: #49c78b;
+}
+
+.latency-good .latency-dot {
+  background: #49c78b;
+}
+
+.latency-ok {
+  color: #e0a95e;
+}
+
+.latency-ok .latency-dot {
+  background: #e0a95e;
+}
+
+.latency-bad {
+  color: #ef6464;
+}
+
+.latency-bad .latency-dot {
+  background: #ef6464;
+}
+
+.header-latency {
+  flex: none;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+
+.window-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  overflow: auto;
+}
+
+.rdp-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  outline: none;
+  background: #000;
+  image-rendering: auto;
+}
+
+.rdp-window.fullscreen .rdp-canvas,
+.rdp-window.maximized .rdp-canvas {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.connect-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 7, 10, 0.82);
+  padding: 16px;
+  overflow: auto;
+}
+
+.connect-card {
+  width: min(380px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.connect-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.auto-login {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.connect-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.connect-field > span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.remember-row,
+.saved-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.saved-row {
+  justify-content: space-between;
+}
+
+.connect-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.connect-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.state-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 7, 10, 0.88);
+  padding: 16px;
+}
+
+.state-card {
+  width: min(380px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.state-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.state-hint {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.state-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 10px;
+  border: 2px dashed rgba(79, 140, 255, 0.8);
+  border-radius: 10px;
+  background: rgba(15, 32, 64, 0.6);
+  color: #cfe0ff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.fs-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  background: rgba(15, 18, 24, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  opacity: 0;
+  transform: translateY(-100%);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.fs-bar.visible {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+.resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--border) 50%);
+}
+</style>

@@ -52,6 +52,12 @@ export interface Settings {
      */
     "closeBehavior": string;
     "autoStart": boolean;
+
+    /**
+     * BootStart 开启后由应用自动创建 Windows 计划任务，在开机时（登录前）
+     * 以 SYSTEM 运行后台网页服务；桌面窗口仍然需要登录后才能显示。
+     */
+    "bootStart": boolean;
     "web": WebConfig;
     "tunnel": TunnelConfig;
     "tunnelProfiles"?: TunnelProfile[] | null;

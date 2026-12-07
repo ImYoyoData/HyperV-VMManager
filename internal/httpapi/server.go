@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/captcha"
+	"hypervvmmanager/internal/dhcp"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/lease"
 	"hypervvmmanager/internal/portforward"
@@ -30,6 +31,7 @@ import (
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
+	"hypervvmmanager/internal/vault"
 )
 
 const sessionCookieName = "hvvm_session"
@@ -73,8 +75,21 @@ type Backend interface {
 	RemoveNATNetwork(name string) error
 	AddNATStaticMapping(req hyperv.NATStaticMappingRequest) error
 	RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error
+	// 内部 NAT 网络的内置 DHCP：让虚拟机自动获取 IP，不再手工设置静态地址。
+	GetDHCPStatus() dhcp.Status
+	RefreshDHCP() dhcp.Status
 	// ResolveVMRDPAddress 返回虚拟机可连接的 RDP 地址，供浏览器内的远程桌面中转使用。
 	ResolveVMRDPAddress(vmName, networkName string) (string, error)
+	// MeasureVMLatency 测量管理服务到虚拟机 3389 端口的连接耗时，用于前端延迟指示。
+	MeasureVMLatency(vmName, networkName string) (*hyperv.VMLatency, error)
+
+	// 远程桌面登录凭据：按虚拟机保存，密码用 DPAPI 加密落盘。
+	ListVMCredentials() []vault.View
+	GetVMCredential(vmName string) (*vault.Secret, error)
+	SaveVMCredential(vmName, username, domain, password string) (*vault.View, error)
+	RemoveVMCredential(vmName string) error
+	// SetVMNetworkDHCP 通过 PowerShell Direct 把虚拟机内网卡切换为 DHCP。
+	SetVMNetworkDHCP(vmName string) (*hyperv.GuestDHCPResult, error)
 
 	GetEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
 	RefreshEnvironmentStatus() (*hyperv.EnvironmentStatus, error)
@@ -499,13 +514,29 @@ func isAdminPath(path string, method string) bool {
 	if strings.HasPrefix(path, "/api/v1/leases") {
 		return true
 	}
+	// 虚拟机登录凭据属于敏感信息，只有管理员级别的 Key 才能读写，
+	// 避免只读 Key 拿到所有虚拟机的账号密码。
+	if strings.HasPrefix(path, "/api/v1/credentials") {
+		return true
+	}
+	if strings.HasPrefix(path, "/api/v1/vms/") && strings.HasSuffix(path, "/credentials") {
+		return true
+	}
+	// 修改来宾系统网卡配置需要用到已保存的虚拟机账号，按管理员处理。
+	if strings.HasPrefix(path, "/api/v1/vms/") && strings.HasSuffix(path, "/network-dhcp") {
+		return true
+	}
 	return false
 }
 
 // isConsolePath 判断是否是虚拟机远程桌面端点（含连接前预检）。
 func isConsolePath(path string) bool {
-	return strings.HasPrefix(path, "/api/v1/vms/") &&
-		(strings.HasSuffix(path, "/console") || strings.HasSuffix(path, "/console/check"))
+	if !strings.HasPrefix(path, "/api/v1/vms/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/console") ||
+		strings.HasSuffix(path, "/console/check") ||
+		strings.HasSuffix(path, "/latency")
 }
 
 func (s *Server) routes() http.Handler {
@@ -671,6 +702,28 @@ func (s *Server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, vm)
 	})
 	mux.HandleFunc("GET /api/v1/vms/{name}/suggest-clone-path", s.handleSuggestClonePath)
+	// 远程桌面登录凭据：摘要列表、按虚拟机读取/保存/删除。
+	mux.HandleFunc("GET /api/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.backend.ListVMCredentials()})
+	})
+	mux.HandleFunc("GET /api/v1/vms/{name}/credentials", s.handleGetVMCredential)
+	mux.HandleFunc("PUT /api/v1/vms/{name}/credentials", s.handleSaveVMCredential)
+	mux.HandleFunc("DELETE /api/v1/vms/{name}/credentials", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.backend.RemoveVMCredential(r.PathValue("name")); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// 来宾系统网络配置：通过 PowerShell Direct 切换为 DHCP。
+	mux.HandleFunc("POST /api/v1/vms/{name}/network-dhcp", func(w http.ResponseWriter, r *http.Request) {
+		result, err := s.backend.SetVMNetworkDHCP(r.PathValue("name"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	})
 	// 浏览器内的远程桌面：WebSocket 承载 RDCleanPath 握手 + TLS 之后的 RDP 字节流。
 	mux.HandleFunc("GET /api/v1/vms/{name}/console", s.handleVMConsole)
 	// 连接前的预检：WebSocket 一旦开始握手就无法再返回结构化错误，
@@ -682,6 +735,16 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"address": address, "port": 3389})
+	})
+	// 远程桌面延迟：对虚拟机 3389 做一次短 TCP 连接测量。
+	mux.HandleFunc("GET /api/v1/vms/{name}/latency", func(w http.ResponseWriter, r *http.Request) {
+		latency, err := s.backend.MeasureVMLatency(r.PathValue("name"), r.URL.Query().Get("network"))
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, latency)
 	})
 	mux.HandleFunc("POST /api/v1/vms", s.handleCreateVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/clone", s.handleCloneVM)
@@ -713,6 +776,12 @@ func (s *Server) routes() http.Handler {
 	})
 
 	// NAT 网络与静态端口映射：桌面端和网页端共用同一套接口。
+	mux.HandleFunc("GET /api/v1/nat/dhcp", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.GetDHCPStatus())
+	})
+	mux.HandleFunc("POST /api/v1/nat/dhcp/refresh", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.backend.RefreshDHCP())
+	})
 	mux.HandleFunc("GET /api/v1/nat", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.backend.ListNATNetworks()
 		if err != nil {
@@ -1550,6 +1619,38 @@ func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAccepted(w, task)
+}
+
+// handleGetVMCredential 返回一台虚拟机的完整登录凭据（含密码）。
+// 该接口只允许管理员级别的会话或 API Key 访问，响应禁止缓存。
+func (s *Server) handleGetVMCredential(w http.ResponseWriter, r *http.Request) {
+	secret, err := s.backend.GetVMCredential(r.PathValue("name"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, secret)
+}
+
+// handleSaveVMCredential 保存/更新虚拟机登录凭据。
+// password 留空表示沿用已保存的密码，只更新用户名或域。
+func (s *Server) handleSaveVMCredential(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Domain   string `json:"domain"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	view, err := s.backend.SaveVMCredential(r.PathValue("name"), body.Username, body.Domain, body.Password)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // handleVMConsole 把浏览器的 WebSocket 变成虚拟机 RDP 的字节流通道。

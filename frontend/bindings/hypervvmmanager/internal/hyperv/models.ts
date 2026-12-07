@@ -320,6 +320,22 @@ export interface GPUDevice {
 }
 
 /**
+ * GuestDHCPAddress 是虚拟机内某块网卡获取到的 IP。
+ */
+export interface GuestDHCPAddress {
+    "interfaceAlias": string;
+    "ip": string;
+}
+
+/**
+ * GuestDHCPResult 是虚拟机内切换 DHCP 后读到的地址。
+ */
+export interface GuestDHCPResult {
+    "vmName": string;
+    "addresses": GuestDHCPAddress[] | null;
+}
+
+/**
  * HardDrive 是虚拟硬盘的只读视图。
  */
 export interface HardDrive {
@@ -678,6 +694,14 @@ export interface VM {
     "encryptTraffic": boolean;
     "vbsOptOut": boolean;
     "integrationServices": IntegrationService[] | null;
+}
+
+/**
+ * VMLatency 是管理服务到虚拟机远程桌面端口的连接耗时。
+ */
+export interface VMLatency {
+    "address": string;
+    "milliseconds": number;
 }
 
 /**

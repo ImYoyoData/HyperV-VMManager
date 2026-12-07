@@ -19,6 +19,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"hypervvmmanager/internal/applog"
+	"hypervvmmanager/internal/dhcp"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/lease"
@@ -27,10 +28,11 @@ import (
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
+	"hypervvmmanager/internal/vault"
 )
 
 const (
-	appVersion   = "0.12.1"
+	appVersion   = "0.13.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -61,8 +63,14 @@ type HyperVService struct {
 	settings *settings.Store
 	api      *httpapi.Server
 	client   *hyperv.Client
+	// credentialVault 保存每台虚拟机的远程桌面账号密码（DPAPI 加密）。
+	credentialVault *vault.Store
 
 	startOnce sync.Once
+	// headless 为 true 表示当前是开机后台服务 / 服务器模式。
+	// 这种模式下不能再写当前登录用户的 HKCU 启动项。
+	headless   bool
+	bootTaskMu sync.Mutex
 
 	capMu        sync.Mutex
 	capabilities *hyperv.HostCapabilities
@@ -89,6 +97,13 @@ type HyperVService struct {
 	metricCancel context.CancelFunc
 	metricWG     sync.WaitGroup
 
+	// 内部 NAT 网络的 DHCP 服务，让虚拟机使用自动获取 IP。
+	dhcpManager *dhcp.Manager
+
+	// 远程桌面延迟测量：缓存已解析的虚拟机地址，避免每 3 秒跑一次 PowerShell。
+	latencyMu    sync.Mutex
+	latencyCache map[string]latencyEntry
+
 	forwardStore    *portforward.Store
 	forwardSaveMu   sync.Mutex
 	forwardMu       sync.Mutex
@@ -110,7 +125,16 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 		metrics:         newMetricStore(filepath.Join(store.DataDir(), "metrics-history.json")),
 		forwardStore:    portforward.NewStore(filepath.Join(store.DataDir(), "portforwards.json")),
 		forwardStatuses: map[string]portforward.Status{},
+		dhcpManager:     &dhcp.Manager{},
+		latencyCache:    map[string]latencyEntry{},
 	}
+	credentialVault, err := vault.NewStore(filepath.Join(store.DataDir(), "vm-credentials.json"))
+	if err != nil {
+		// 凭据文件损坏不应该阻止应用启动；记录日志后使用空凭据库。
+		applog.Warn("加载虚拟机登录凭据失败: %v", err)
+		credentialVault, _ = vault.NewStore(filepath.Join(store.DataDir(), "vm-credentials-empty.json"))
+	}
+	s.credentialVault = credentialVault
 	s.registerHandlers()
 	return s
 }
@@ -170,6 +194,7 @@ func (s *HyperVService) ServiceStartup(ctx context.Context, _ application.Servic
 // StartHeadless 在纯服务器模式下启动任务队列、HTTP API、内网穿透和端口转发，
 // 不依赖 Wails 窗口或原生事件循环。
 func (s *HyperVService) StartHeadless(ctx context.Context) {
+	s.headless = true
 	s.startCommon(ctx)
 }
 
@@ -180,6 +205,16 @@ func (s *HyperVService) startCommon(ctx context.Context) {
 		cfg := s.settings.Get()
 		_ = applog.Init(cfg.LogDir)
 		applog.Info("应用启动，版本 %s，日志目录 %s", appVersion, cfg.LogDir)
+		// 已存在的内部 NAT 网络在启动后自动提供 DHCP。
+		go s.refreshDHCP()
+		s.startDHCPWatcher(ctx)
+		// 先恢复端口映射和内网穿透，再启动网页服务：开机后外部入口
+		// 可用时，映射目标已经先一步开始对账，避免“网页起来了但映射没起来”。
+		applog.Info("正在恢复端口映射和穿透配置")
+		s.applyTunnelProfiles(cfg.TunnelProfiles)
+		s.startPortForwardWatcher()
+		s.startMetricWatcher()
+		s.startLeaseWatcher()
 		if s.api != nil {
 			s.api.Apply(httpapi.Config{
 				Enabled:       cfg.Web.Enabled,
@@ -190,10 +225,16 @@ func (s *HyperVService) startCommon(ctx context.Context) {
 				APIKeys:       cfg.APIKeys,
 			})
 		}
-		s.applyTunnelProfiles(cfg.TunnelProfiles)
-		s.startPortForwardWatcher()
-		s.startMetricWatcher()
-		s.startLeaseWatcher()
+		// 旧版凭据是“当前用户”范围加密的，后台服务（SYSTEM）解不开。
+		// 桌面端启动时在后台改成本机范围，确保开机后能自动登录。
+		if cfg.BootStart && !s.headless {
+			go func() {
+				if err := s.applyBootStartIfNeeded(); err != nil {
+					applog.Warn("更新开机启动计划任务失败: %v", err)
+				}
+				s.migrateCredentials()
+			}()
+		}
 	})
 }
 
@@ -428,8 +469,10 @@ func (s *HyperVService) GetHostInfo() (*hyperv.HostInfo, error) {
 }
 
 // environmentCacheTTL 是环境检查结果的缓存时长。
-// 环境变化（装组件、改 BIOS）本身需要重启，短时间缓存不会掩盖问题。
-const environmentCacheTTL = 30 * time.Second
+// 环境变化（装组件、改 BIOS）本身需要重启，长时间缓存不会掩盖问题。
+// 网页端登录后直接复用桌面端启动时的检查结果，避免每次登录都跑 3-8 秒的
+// PowerShell；需要重新检测时走 ?refresh=1（环境检查页有按钮）。
+const environmentCacheTTL = 12 * time.Hour
 
 // GetEnvironmentStatus 检查 Windows 版本、虚拟化、Hyper-V 组件与增强会话。
 // 结果会缓存 30 秒，避免每次进入页面都跑一遍较慢的 PowerShell。
@@ -840,14 +883,23 @@ func (s *HyperVService) ListNATNetworks() ([]hyperv.NATNetwork, error) {
 func (s *HyperVService) CreateNATNetwork(req hyperv.CreateNATRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	return s.currentClient().CreateNATNetwork(ctx, req)
+	if err := s.currentClient().CreateNATNetwork(ctx, req); err != nil {
+		return err
+	}
+	// NAT 建好后立即拉起 DHCP，让新虚拟机可以直接“自动获取 IP”。
+	go s.refreshDHCP()
+	return nil
 }
 
 // RemoveNATNetwork 删除 NAT 实例，保留内部交换机和主机 IP。
 func (s *HyperVService) RemoveNATNetwork(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return s.currentClient().RemoveNATNetwork(ctx, name)
+	if err := s.currentClient().RemoveNATNetwork(ctx, name); err != nil {
+		return err
+	}
+	go s.refreshDHCP()
+	return nil
 }
 
 // AddNATStaticMapping 新增 NAT 端口转发。
@@ -931,6 +983,9 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 	if value.Web.Port < 1 || value.Web.Port > 65535 {
 		return nil, errors.New("网页控制台端口必须在 1 到 65535 之间")
 	}
+	if value.BootStart && !value.Web.Enabled {
+		return nil, errors.New("开启“开机启动（无需登录）”前，请先启用网页服务端；否则开机后没有可用的管理入口")
+	}
 	if strings.TrimSpace(value.Web.Username) == "" {
 		return nil, errors.New("网页控制台用户名不能为空")
 	}
@@ -943,6 +998,20 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 		}
 	}
 	previous := s.settings.Get()
+	// 开机后台服务和“登录后自动启动桌面程序”同时开启会启动两个实例，
+	// 端口映射、穿透和 DHCP 会互相冲突，因此开启开机启动时关闭登录自启。
+	if value.BootStart {
+		value.AutoStart = false
+	}
+	if value.BootStart != previous.BootStart {
+		if err := s.applyBootStart(value.BootStart); err != nil {
+			return nil, fmt.Errorf("设置未保存：%w", err)
+		}
+		if value.BootStart && !s.headless {
+			// 让已保存的虚拟机密码也能被开机后台服务解密。
+			s.migrateCredentials()
+		}
+	}
 	saved, err := s.settings.Save(value)
 	if err != nil {
 		return nil, err
@@ -976,6 +1045,11 @@ func webAuthEqual(a, b settings.Settings) bool {
 }
 
 func (s *HyperVService) applyAutoStart(enabled bool) {
+	// 开机后台服务以 SYSTEM 运行时，HKCU 是系统账户的配置单元，
+	// 写进去不会让当前用户登录后启动桌面程序。
+	if s.headless {
+		return
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return

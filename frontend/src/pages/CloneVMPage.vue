@@ -585,6 +585,11 @@ onMounted(async () => {
             取决于虚拟硬盘大小。
           </template>
         </n-alert>
+        <n-alert type="info" :show-icon="true" style="margin-top: 10px">
+          如果源虚拟机/模板使用的是静态 IP，克隆机启动后会保留同一个 IP。
+          建议先在源机的「编辑 → 网络」里点“一键设置为自动获取 IP”，再执行克隆；
+          这样克隆机会从内置 DHCP 自动拿到新的地址。
+        </n-alert>
       </n-form>
     </div>
 

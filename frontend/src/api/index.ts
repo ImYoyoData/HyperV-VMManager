@@ -172,6 +172,63 @@ export interface CaptchaChallenge {
   debugOffset?: number;
 }
 
+/** 已保存的虚拟机凭据摘要（不含密码）。 */
+export interface VMCredentialView {
+  vmName: string;
+  username: string;
+  domain?: string;
+  hasPassword: boolean;
+  updatedAt?: string;
+}
+
+/** 自动登录时返回的完整凭据。 */
+export interface VMCredentialSecret {
+  vmName: string;
+  username: string;
+  domain?: string;
+  password?: string;
+}
+
+/** 内部 NAT 网络 DHCP 租约。 */
+export interface DHCPLease {
+  ip: string;
+  mac: string;
+  hostName?: string;
+  expiresAt: string;
+}
+
+/** 内部 NAT 网络 DHCP 状态。 */
+export interface DHCPStatus {
+  running: boolean;
+  natName?: string;
+  switchName?: string;
+  interfaceName?: string;
+  hostIP?: string;
+  prefix?: string;
+  rangeStart?: string;
+  rangeEnd?: string;
+  error?: string;
+  leases?: DHCPLease[];
+}
+
+/** 远程桌面端口延迟测量结果。 */
+export interface VMLatency {
+  address: string;
+  milliseconds: number;
+}
+
+/** 虚拟机内切换 DHCP 后读到的地址。 */
+export interface GuestDHCPAddress {
+  interfaceAlias: string;
+  ip: string;
+}
+
+export interface GuestDHCPResult {
+  vmName: string;
+  addresses: GuestDHCPAddress[];
+}
+
+
 // Wails 桌面端使用 WebView2 / WKWebView / WebKitGTK；普通浏览器没有这些原生桥接。
 // 注意：@wailsio/runtime 在普通浏览器里也会创建 window._wails 对象，
 // 因此不能用 _wails 是否存在来判断运行模式。
@@ -331,10 +388,35 @@ export async function webLogin(
     },
     { silent: true }
   );
+  markWebAuthenticated();
+}
+
+let webAuthCheck: Promise<boolean> | null = null;
+
+/** 检查当前浏览器会话是否已登录；结果在页面生命周期内缓存。 */
+export function checkWebAuth(): Promise<boolean> {
+  if (!isWebMode) return Promise.resolve(true);
+  if (!webAuthCheck) {
+    webAuthCheck = webMe()
+      .then((result) => Boolean(result?.authenticated))
+      .catch(() => false);
+  }
+  return webAuthCheck;
+}
+
+/** 登录成功后标记会话有效，避免路由守卫再次请求 /auth/me。 */
+function markWebAuthenticated() {
+  webAuthCheck = Promise.resolve(true);
+}
+
+/** 退出登录或会话失效时清掉缓存，下一次进入受保护页面会重新检查。 */
+export function resetWebAuth() {
+  webAuthCheck = null;
 }
 
 /** 网页退出登录。 */
 export async function webLogout(): Promise<void> {
+  resetWebAuth();
   try {
     await webFetch("/auth/logout", { method: "POST" }, { silent: true });
   } catch {
@@ -345,6 +427,82 @@ export async function webLogout(): Promise<void> {
 /** 检查网页登录状态。 */
 export async function webMe(): Promise<{ authenticated: boolean; username?: string }> {
   return webFetch("/auth/me", {}, { silent: true });
+}
+
+// ---------- 虚拟机远程桌面凭据 ----------
+// 凭据只保存在管理服务端（密码用 Windows DPAPI 加密），
+// 桌面端没有浏览器远程桌面，因此这些接口只在网页端可用。
+
+/** 读取所有已保存的凭据摘要。 */
+export async function listVMCredentials(): Promise<VMCredentialView[]> {
+  if (!isWebMode) return [];
+  const result = await webFetch<{ items: VMCredentialView[] | null }>("/credentials");
+  return result.items ?? [];
+}
+
+/** 读取一台虚拟机的完整凭据（含密码），用于自动登录。 */
+export async function getVMCredential(vmName: string): Promise<VMCredentialSecret> {
+  if (!isWebMode) throw new Error("远程桌面凭据只在网页端可用");
+  return webFetch<VMCredentialSecret>(`/vms/${segment(vmName)}/credentials`, {}, { silent: true });
+}
+
+/** 保存一台虚拟机的凭据；password 留空表示沿用已保存的密码。 */
+export async function saveVMCredential(
+  vmName: string,
+  value: { username: string; domain?: string; password?: string }
+): Promise<VMCredentialView> {
+  if (!isWebMode) throw new Error("远程桌面凭据只在网页端可用");
+  return webFetch<VMCredentialView>(`/vms/${segment(vmName)}/credentials`, {
+    method: "PUT",
+    body: JSON.stringify(value),
+  });
+}
+
+/** 删除一台虚拟机的凭据。 */
+export async function removeVMCredential(vmName: string): Promise<void> {
+  if (!isWebMode) return;
+  await webFetch(`/vms/${segment(vmName)}/credentials`, { method: "DELETE" });
+}
+
+/** 内部 NAT 网络 DHCP 运行状态与租约。 */
+export async function getDHCPStatus(): Promise<DHCPStatus> {
+  if (!isWebMode) {
+    return { running: false };
+  }
+  return webFetch<DHCPStatus>("/nat/dhcp");
+}
+
+/** 重新同步 DHCP（新建/删除 NAT 后调用）。 */
+export async function refreshDHCP(): Promise<DHCPStatus> {
+  if (!isWebMode) {
+    return { running: false };
+  }
+  return webFetch<DHCPStatus>("/nat/dhcp/refresh", { method: "POST" });
+}
+
+/** 测量管理服务到虚拟机 3389 端口的连接耗时。 */
+export async function getVMLatency(vmName: string, network?: string): Promise<VMLatency> {
+  if (!isWebMode) {
+    throw new Error("远程桌面延迟只在网页端可用");
+  }
+  const query = network ? `?network=${encodeURIComponent(network)}` : "";
+  return webFetch<VMLatency>(`/vms/${segment(vmName)}/latency${query}`, {}, { silent: true });
+}
+
+/**
+ * 通过 PowerShell Direct 把虚拟机内网卡切换为自动获取 IP。
+ * 使用管理服务里已保存的虚拟机账号密码，适合克隆后仍保留源机静态 IP 的场景。
+ */
+export async function setVMNetworkDHCP(vmName: string): Promise<GuestDHCPResult> {
+  const fn = (
+    HyperVService as unknown as {
+      SetVMNetworkDHCP?: (name: string) => Promise<GuestDHCPResult>;
+    }
+  ).SetVMNetworkDHCP;
+  if (!fn) {
+    throw new Error("当前版本不支持自动配置虚拟机网络");
+  }
+  return fn(vmName);
 }
 
 const webService = {
@@ -364,6 +522,8 @@ const webService = {
     webFetch<{ address: string; port: number }>(
       `/vms/${segment(name)}/console/check${network ? `?network=${encodeURIComponent(network)}` : ""}`
     ),
+  SetVMNetworkDHCP: (name: string) =>
+    webFetch<GuestDHCPResult>(`/vms/${segment(name)}/network-dhcp`, { method: "POST" }),
   GetAllMetrics: () => webFetch<MetricsStatus>("/metrics"),
   // 与 Wails 绑定保持一致：只返回采样数组。
   GetHostMetrics: async (): Promise<HostMetric[]> => {

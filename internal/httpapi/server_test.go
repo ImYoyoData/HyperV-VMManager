@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"hypervvmmanager/internal/dhcp"
 	"hypervvmmanager/internal/httpapi"
 	"hypervvmmanager/internal/hyperv"
 	"hypervvmmanager/internal/lease"
@@ -18,6 +19,7 @@ import (
 	"hypervvmmanager/internal/tasks"
 	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
+	"hypervvmmanager/internal/vault"
 )
 
 type fakeBackend struct {
@@ -65,6 +67,31 @@ func (f *fakeBackend) ListHostNetworkAdapters() ([]hyperv.HostNetworkAdapter, er
 
 func (f *fakeBackend) CreateSwitch(req hyperv.CreateSwitchRequest) error { return nil }
 func (f *fakeBackend) RemoveSwitch(name string) error                    { return nil }
+
+func (f *fakeBackend) ListVMCredentials() []vault.View {
+	return []vault.View{{VMName: "vm1", Username: "Administrator", HasPassword: true}}
+}
+
+func (f *fakeBackend) GetVMCredential(vmName string) (*vault.Secret, error) {
+	return &vault.Secret{VMName: vmName, Username: "Administrator", Password: "secret"}, nil
+}
+
+func (f *fakeBackend) SaveVMCredential(vmName, username, domain, password string) (*vault.View, error) {
+	return &vault.View{VMName: vmName, Username: username, Domain: domain, HasPassword: password != ""}, nil
+}
+
+func (f *fakeBackend) RemoveVMCredential(vmName string) error { return nil }
+
+func (f *fakeBackend) SetVMNetworkDHCP(vmName string) (*hyperv.GuestDHCPResult, error) {
+	return &hyperv.GuestDHCPResult{VMName: vmName}, nil
+}
+
+func (f *fakeBackend) MeasureVMLatency(vmName, networkName string) (*hyperv.VMLatency, error) {
+	return &hyperv.VMLatency{Address: "127.0.0.1:3389", Milliseconds: 1.2}, nil
+}
+
+func (f *fakeBackend) GetDHCPStatus() dhcp.Status { return dhcp.Status{Running: true} }
+func (f *fakeBackend) RefreshDHCP() dhcp.Status   { return f.GetDHCPStatus() }
 
 func (f *fakeBackend) SuggestCloneDirectory(sourceName string) (string, error) {
 	return `D:\VMs`, nil

@@ -50,6 +50,8 @@ declare module 'vue' {
     NTabs: typeof import('naive-ui')['NTabs']
     NTag: typeof import('naive-ui')['NTag']
     PageHeader: typeof import('./components/PageHeader.vue')['default']
+    RemoteDesktopLayer: typeof import('./components/RemoteDesktopLayer.vue')['default']
+    RemoteDesktopWindow: typeof import('./components/RemoteDesktopWindow.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     ServerPathPicker: typeof import('./components/ServerPathPicker.vue')['default']

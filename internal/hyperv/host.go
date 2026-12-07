@@ -190,9 +190,15 @@ func (c *Client) RemoveSwitch(ctx context.Context, name string) error {
 	}
 	body := `
 $sw = Get-VMSwitch -Name $opts.name -ErrorAction Stop
-$connected = @(Get-VMNetworkAdapter -All -ErrorAction SilentlyContinue | Where-Object { $_.SwitchName -eq $opts.name })
+# 只统计虚拟机自己的网卡。Get-VMNetworkAdapter -All 还会返回管理操作系统的
+# vEthernet 适配器，若把它也算进去，任何带主机虚拟网卡的内部交换机都会
+# 被误判为"仍有虚拟机连接"，导致永远删不掉。
+$connected = @(Get-VMNetworkAdapter -All -ErrorAction SilentlyContinue | Where-Object {
+  "$($_.VMName)" -and "$($_.SwitchName)" -eq "$($opts.name)"
+})
 if ($connected.Count -gt 0) {
-  throw "交换机 '$($opts.name)' 仍有 $($connected.Count) 个虚拟机网卡连接，请先断开连接"
+  $names = @($connected | ForEach-Object { "$($_.VMName)" } | Select-Object -Unique)
+  throw "交换机 '$($opts.name)' 仍连接着 $($connected.Count) 个虚拟机网卡：$($names -join '、')。请先在虚拟机设置里把这些网卡切换到其他交换机，再删除。"
 }
 Remove-VMSwitch -Name $opts.name -Force -ErrorAction Stop
 Write-HvResult ([ordered]@{ name = "$($opts.name)" })

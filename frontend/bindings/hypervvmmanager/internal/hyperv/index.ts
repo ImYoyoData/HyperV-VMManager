@@ -17,6 +17,8 @@ export type {
     EnvironmentStatus,
     FixCommand,
     GPUDevice,
+    GuestDHCPAddress,
+    GuestDHCPResult,
     HardDrive,
     HostCapabilities,
     HostCapacity,
@@ -36,6 +38,7 @@ export type {
     RemoveNATStaticMappingRequest,
     SecurityUpdate,
     VM,
+    VMLatency,
     VMMetric,
     VirtualSwitch
 } from "./models.js";

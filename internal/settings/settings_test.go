@@ -2,6 +2,17 @@ package settings
 
 import "testing"
 
+func TestNormalizeBootStartDisablesAutoStart(t *testing.T) {
+	value := Defaults()
+	value.BootStart = true
+	value.AutoStart = true
+
+	normalized := normalize(value)
+	if normalized.AutoStart {
+		t.Fatal("开启开机后台服务时，登录自启应自动关闭，避免两个实例冲突")
+	}
+}
+
 func TestNormalizeMigratesLegacyImportedTunnel(t *testing.T) {
 	value := Defaults()
 	value.Tunnel.Enabled = true

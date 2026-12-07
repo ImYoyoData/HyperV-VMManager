@@ -85,7 +85,22 @@ $name = "$($opts.name)"
 $switchName = "$($opts.switchName)"
 $hostIP = "$($opts.hostIP)"
 $prefixLength = [int]$opts.prefixLength
+# Windows 客户端同一时间只支持一个 NAT 实例。允许多个 NAT 会让用户看到
+# "创建成功"但实际后建的覆盖前一个，或者端口映射串网段，因此这里直接拒绝。
+$otherNATs = @(Get-NetNat -ErrorAction SilentlyContinue | Where-Object { "$($_.Name)" -ne $name })
+if ($otherNATs.Count -gt 0) {
+  $otherName = "$($otherNATs[0].Name)"
+  throw "当前系统已经存在 NAT 网络「$otherName」。同一时间只能有一个内部 NAT 网络，请编辑或删除它，再创建新的。"
+}
 $switch = Get-VMSwitch -Name $switchName -ErrorAction SilentlyContinue
+if (-not $switch) {
+  # 同一时间只保留一个内部交换机（Default Switch 是系统自带的，不算）。
+  # 如果旧 NAT 删掉后留下了内部交换机，提示用户直接复用，避免重复创建。
+  $internal = @(Get-VMSwitch -SwitchType Internal -ErrorAction SilentlyContinue | Where-Object { "$($_.Name)" -ne 'Default Switch' })
+  if ($internal.Count -gt 0) {
+    throw "已存在内部交换机「$($internal[0].Name)」。同一时间只使用一个内部交换机，请在「内部交换机名称」里填它，或先删除旧的内部交换机。"
+  }
+}
 if ($switch) {
   if ("$($switch.SwitchType)" -ne 'Internal') {
     throw "交换机 $switchName 已存在，但类型是 $($switch.SwitchType)，不是 Internal。请换一个内部交换机名称，避免修改外部交换机的网络配置。"
