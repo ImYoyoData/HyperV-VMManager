@@ -178,4 +178,17 @@ export interface WebConfig {
     "port": number;
     "username": string;
     "password": string;
+
+    /**
+     * TLS 相关配置。TLSMode 为 auto 时使用 Let's Encrypt 自动申请，
+     * 为 manual 时读取 TLSCertFile / TLSKeyFile。TLSEnabled 只表示
+     * 用户希望启用 HTTPS，证书配置失败时服务端会退回 HTTP 并在状态里说明。
+     */
+    "tlsEnabled": boolean;
+    "tlsMode": string;
+    "tlsDomain": string;
+    "tlsEmail": string;
+    "tlsCertFile": string;
+    "tlsKeyFile": string;
+    "tlsDirectoryUrl": string;
 }

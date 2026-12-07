@@ -45,3 +45,12 @@ export interface Bootstrap {
     "appVersion": string;
     "wailsVersion": string;
 }
+
+/**
+ * WebCertificateInfo 是「一键申请证书」的结果，供桌面端设置页展示。
+ */
+export interface WebCertificateInfo {
+    "domain": string;
+    "notAfter": string;
+    "issuer": string;
+}

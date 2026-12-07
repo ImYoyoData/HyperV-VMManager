@@ -172,6 +172,13 @@ export interface CaptchaChallenge {
   debugOffset?: number;
 }
 
+/** 「一键申请证书」的结果（不含私钥）。 */
+export interface WebCertificateInfo {
+  domain: string;
+  notAfter: string;
+  issuer: string;
+}
+
 /** 已保存的虚拟机凭据摘要（不含密码）。 */
 export interface VMCredentialView {
   vmName: string;
@@ -430,20 +437,27 @@ export async function webMe(): Promise<{ authenticated: boolean; username?: stri
 }
 
 // ---------- 虚拟机远程桌面凭据 ----------
-// 凭据只保存在管理服务端（密码用 Windows DPAPI 加密），
-// 桌面端没有浏览器远程桌面，因此这些接口只在网页端可用。
+// 凭据只保存在管理服务端（密码用 Windows DPAPI 加密）。
+// 桌面端没有浏览器远程桌面，但同样可以录入账号密码，网页端打开时会自动登录。
 
 /** 读取所有已保存的凭据摘要。 */
 export async function listVMCredentials(): Promise<VMCredentialView[]> {
-  if (!isWebMode) return [];
-  const result = await webFetch<{ items: VMCredentialView[] | null }>("/credentials");
-  return result.items ?? [];
+  if (isWebMode) {
+    const result = await webFetch<{ items: VMCredentialView[] | null }>("/credentials");
+    return result.items ?? [];
+  }
+  const items = await WailsHyperVService.ListVMCredentials();
+  return (items ?? []) as VMCredentialView[];
 }
 
 /** 读取一台虚拟机的完整凭据（含密码），用于自动登录。 */
 export async function getVMCredential(vmName: string): Promise<VMCredentialSecret> {
-  if (!isWebMode) throw new Error("远程桌面凭据只在网页端可用");
-  return webFetch<VMCredentialSecret>(`/vms/${segment(vmName)}/credentials`, {}, { silent: true });
+  if (isWebMode) {
+    return webFetch<VMCredentialSecret>(`/vms/${segment(vmName)}/credentials`, {}, { silent: true });
+  }
+  const secret = await WailsHyperVService.GetVMCredential(vmName);
+  if (!secret) throw new Error("该虚拟机还没有保存账号密码");
+  return secret as VMCredentialSecret;
 }
 
 /** 保存一台虚拟机的凭据；password 留空表示沿用已保存的密码。 */
@@ -451,17 +465,29 @@ export async function saveVMCredential(
   vmName: string,
   value: { username: string; domain?: string; password?: string }
 ): Promise<VMCredentialView> {
-  if (!isWebMode) throw new Error("远程桌面凭据只在网页端可用");
-  return webFetch<VMCredentialView>(`/vms/${segment(vmName)}/credentials`, {
-    method: "PUT",
-    body: JSON.stringify(value),
-  });
+  if (isWebMode) {
+    return webFetch<VMCredentialView>(`/vms/${segment(vmName)}/credentials`, {
+      method: "PUT",
+      body: JSON.stringify(value),
+    });
+  }
+  const view = await WailsHyperVService.SaveVMCredential(
+    vmName,
+    value.username,
+    value.domain ?? "",
+    value.password ?? ""
+  );
+  if (!view) throw new Error("保存账号密码失败");
+  return view as VMCredentialView;
 }
 
 /** 删除一台虚拟机的凭据。 */
 export async function removeVMCredential(vmName: string): Promise<void> {
-  if (!isWebMode) return;
-  await webFetch(`/vms/${segment(vmName)}/credentials`, { method: "DELETE" });
+  if (isWebMode) {
+    await webFetch(`/vms/${segment(vmName)}/credentials`, { method: "DELETE" });
+    return;
+  }
+  await WailsHyperVService.RemoveVMCredential(vmName);
 }
 
 /** 内部 NAT 网络 DHCP 运行状态与租约。 */
@@ -631,6 +657,14 @@ const webService = {
     webFetch<Settings>("/settings", {
       method: "PUT",
       body: JSON.stringify(value),
+    }),
+  // 一键申请免费证书（Let's Encrypt）。证书只写入服务端缓存，
+  // 之后保存"启用 HTTPS"才会切换监听。
+  ApplyWebCertificate: (domain: string, email: string, directoryURL: string) =>
+    postJSON<WebCertificateInfo>("/web/tls/apply", {
+      domain,
+      email,
+      directoryUrl: directoryURL,
     }),
 
   ListAPIKeys: () => webFetch<APIKey[]>("/apikeys"),

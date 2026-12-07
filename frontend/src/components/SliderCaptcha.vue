@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NIcon } from "naive-ui";
 import {
   CheckmarkCircleOutline,
@@ -35,9 +35,44 @@ const dragging = ref(false);
 const startX = ref(0);
 const startOffset = ref(0);
 
+// 画布和轨道的实际渲染尺寸。窄屏上验证码会被父容器压窄，
+// 必须按实际尺寸换算，否则拼图块和背景缺口会错位。
+const canvasEl = ref<HTMLElement | null>(null);
+const trackEl = ref<HTMLElement | null>(null);
+const canvasWidth = ref(0);
+const canvasHeight = ref(0);
+const trackWidth = ref(0);
+const HANDLE_WIDTH = 46;
+let resizeObserver: ResizeObserver | undefined;
+
 const maxOffset = computed(() =>
   challenge.value ? Math.max(0, challenge.value.width - challenge.value.pieceSize) : 0
 );
+// 逻辑坐标（challenge.width × challenge.height）到实际像素的缩放比例。
+const scaleX = computed(() => {
+  const width = challenge.value?.width ?? 0;
+  if (width <= 0 || canvasWidth.value <= 0) return 1;
+  return Math.min(1, canvasWidth.value / width);
+});
+const scaleY = computed(() => {
+  const height = challenge.value?.height ?? 0;
+  if (height <= 0 || canvasHeight.value <= 0) return 1;
+  return Math.min(1, canvasHeight.value / height);
+});
+const pieceStyle = computed(() => {
+  const current = challenge.value;
+  if (!current) return {};
+  return {
+    left: `${offset.value * scaleX.value}px`,
+    top: `${current.pieceY * scaleY.value}px`,
+    width: `${current.pieceSize * scaleX.value}px`,
+    height: `${current.pieceSize * scaleY.value}px`,
+  };
+});
+// 手柄末端按自身宽度夹紧，避免在窄屏上被轨道裁掉。
+const handleStyle = computed(() => ({
+  left: `${Math.min(offset.value * scaleX.value, Math.max(0, trackWidth.value - HANDLE_WIDTH))}px`,
+}));
 const progress = computed(() =>
   maxOffset.value > 0 ? (offset.value / maxOffset.value) * 100 : 0
 );
@@ -87,7 +122,13 @@ function onPointerDown(event: PointerEvent) {
 
 function onPointerMove(event: PointerEvent) {
   if (!dragging.value) return;
-  offset.value = clamp(startOffset.value + (event.clientX - startX.value), 0, maxOffset.value);
+  // 指针位移是屏幕像素，换算回逻辑坐标后再累加。
+  const scale = scaleX.value || 1;
+  offset.value = clamp(
+    startOffset.value + (event.clientX - startX.value) / scale,
+    0,
+    maxOffset.value
+  );
 }
 
 function onPointerUp(event: PointerEvent) {
@@ -107,6 +148,12 @@ function onPointerUp(event: PointerEvent) {
     return;
   }
   void submit();
+}
+
+function onPointerCancel() {
+  // 被系统手势（侧滑返回、下拉通知栏等）打断时不提交，
+  // 否则会把拖动到一半的位置当成答案发出去，必然失败。
+  dragging.value = false;
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -156,14 +203,38 @@ watch(
   }
 );
 
+watch(challenge, () => {
+  // 图换掉后尺寸可能变化，重新测量一次实际渲染尺寸。
+  void nextTick(measure);
+});
+
+function measure() {
+  canvasWidth.value = canvasEl.value?.clientWidth ?? 0;
+  canvasHeight.value = canvasEl.value?.clientHeight ?? 0;
+  trackWidth.value = trackEl.value?.clientWidth ?? 0;
+}
+
 onMounted(() => {
   void load();
+  void nextTick(measure);
+  // 父容器宽度可能随屏幕旋转或侧栏变化，跟随实际尺寸重新换算。
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(measure);
+    if (canvasEl.value) resizeObserver.observe(canvasEl.value);
+    if (trackEl.value) resizeObserver.observe(trackEl.value);
+  }
+  window.addEventListener("resize", measure);
+});
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  window.removeEventListener("resize", measure);
 });
 </script>
 
 <template>
   <div class="captcha" :class="{ failed, verified: !!token }">
-    <div class="captcha-canvas" :style="{ width: `${challenge?.width ?? 320}px` }">
+    <div ref="canvasEl" class="captcha-canvas" :style="{ width: `${challenge?.width ?? 320}px` }">
       <div
         v-if="challenge"
         class="captcha-image"
@@ -173,12 +244,7 @@ onMounted(() => {
           v-if="challenge.piece"
           class="captcha-piece"
           :src="challenge.piece"
-          :style="{
-            left: `${offset}px`,
-            top: `${challenge.pieceY}px`,
-            width: `${challenge.pieceSize}px`,
-            height: `${challenge.pieceSize}px`,
-          }"
+          :style="pieceStyle"
           alt=""
           draggable="false"
         />
@@ -191,6 +257,7 @@ onMounted(() => {
     </div>
 
     <div
+      ref="trackEl"
       class="captcha-track"
       :class="{ verified: !!token, failed, disabled: props.disabled }"
       :style="{ width: `${challenge?.width ?? 320}px` }"
@@ -204,13 +271,13 @@ onMounted(() => {
       <button
         type="button"
         class="captcha-handle"
-        :style="{ left: `${offset}px` }"
+        :style="handleStyle"
         :disabled="props.disabled || !!token || loading || !challenge"
         aria-label="拖动滑块完成验证"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
-        @pointercancel="onPointerUp"
+        @pointercancel="onPointerCancel"
         @keydown="onKeyDown"
       >
         <n-icon v-if="token" :component="CheckmarkCircleOutline" />
@@ -258,7 +325,9 @@ onMounted(() => {
 .captcha-image {
   position: absolute;
   inset: 0;
-  background-size: cover;
+  /* 窄屏上画布会被压窄，必须按 100%×100% 映射，
+     否则 background-size: cover 会把缺口横向裁掉，拼图块永远对不上。 */
+  background-size: 100% 100%;
   background-position: center;
 }
 

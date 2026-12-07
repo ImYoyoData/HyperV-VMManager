@@ -53,6 +53,14 @@ export function AddNATStaticMapping(req: hyperv$0.NATStaticMappingRequest): $Can
 }
 
 /**
+ * ApplyWebCertificate 为网页控制台申请/续期 Let's Encrypt 证书。
+ * 只申请并保存证书，不会自动切换监听；调用方保存设置后才启用 HTTPS。
+ */
+export function ApplyWebCertificate(domain: string, email: string, directoryURL: string): $CancellablePromise<$models.WebCertificateInfo | null> {
+    return $Call.ByID(2094968707, domain, email, directoryURL);
+}
+
+/**
  * AttachAPI 注入 HTTP API 服务（打破循环依赖）。
  */
 export function AttachAPI(api: httpapi$0.Server | null): $CancellablePromise<void> {

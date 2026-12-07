@@ -15,16 +15,26 @@ import {
   AddCircleOutline,
   FolderOutline,
   CopyOutline,
+  KeyOutline,
   RefreshOutline,
   SearchOutline,
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import HelpTip from "../components/HelpTip.vue";
 import VmStateTag from "../components/VmStateTag.vue";
-import { HyperVService, errorMessage, isBrowserMode, setVMNetworkDHCP } from "../api";
+import {
+  HyperVService,
+  errorMessage,
+  isBrowserMode,
+  listVMCredentials,
+  removeVMCredential,
+  saveVMCredential,
+  setVMNetworkDHCP,
+} from "../api";
 import type {
   Checkpoint,
   EditRequest,
+  VMCredentialView,
   VMMetric,
   PortForwardRule,
   VM,
@@ -694,11 +704,11 @@ const TRANSITIONAL_STATES = new Set([
   "Resuming",
 ]);
 
-/** 主按钮对应的动作；Paused/Saved 显示“恢复”。 */
+/** 主按钮对应的动作；Paused 显示“恢复”，Saved 用“启动”恢复保存的状态。 */
 function powerActionFor(state: string): "start" | "stop" | "resume" | null {
   if (state === "Running") return "stop";
-  if (state === "Off") return "start";
-  if (state === "Paused" || state === "Saved") return "resume";
+  if (state === "Off" || state === "Saved") return "start";
+  if (state === "Paused") return "resume";
   return null;
 }
 
@@ -717,7 +727,7 @@ const checkedRunning = computed(() =>
   checkedVMs.value.filter((vm) => vm.state === "Running")
 );
 const checkedOff = computed(() =>
-  checkedVMs.value.filter((vm) => vm.state === "Off")
+  checkedVMs.value.filter((vm) => vm.state === "Off" || vm.state === "Saved")
 );
 
 /** 批量提交电源操作：每台虚拟机一个独立任务，并行执行。 */
@@ -725,7 +735,9 @@ async function batchPower(action: "start" | "stop") {
   const targets = action === "start" ? checkedOff.value : checkedRunning.value;
   if (targets.length === 0) {
     message.info(
-      action === "start" ? "所选虚拟机都不在关机状态" : "所选虚拟机都不在运行状态"
+      action === "start"
+        ? "所选虚拟机都不在关机或已保存状态"
+        : "所选虚拟机都不在运行状态"
     );
     return;
   }
@@ -780,11 +792,15 @@ function actionOptions(vm: VM): DropdownOption[] {
       key: "edit",
     },
     {
+      label: "远程桌面账号",
+      key: "credential",
+    },
+    {
       label: "端口转发",
       key: "forward",
     },
     { type: "divider", key: "divider-1" },
-    { label: "启动", key: "start", disabled: vm.state !== "Off" },
+    { label: "启动", key: "start", disabled: vm.state !== "Off" && vm.state !== "Saved" },
     {
       label: "关机",
       key: "stop",
@@ -798,7 +814,7 @@ function actionOptions(vm: VM): DropdownOption[] {
     {
       label: "重启",
       key: "restart",
-      disabled: vm.state !== "Running" && vm.state !== "Saved",
+      disabled: vm.state !== "Running",
     },
     { type: "divider", key: "divider-3" },
     { label: "删除虚拟机", key: "delete" },
@@ -815,6 +831,9 @@ async function handleAction(key: string, vm: VM) {
       return;
     case "edit":
       openEdit(vm);
+      return;
+    case "credential":
+      openCredential(vm);
       return;
     case "forward":
       openPortForward(vm);
@@ -1024,7 +1043,15 @@ async function applyGuestDHCP() {
       void vmStore.fetchDetail(source.name);
     }, 2500);
   } catch (err) {
-    message.error(errorMessage(err));
+    const text = errorMessage(err);
+    // 没有凭据时 PowerShell Direct 无法登录来宾系统，直接把账号设置弹窗打开，
+    // 用户不需要再去菜单里找“账号”入口。
+    if (text.includes("还没有保存账号密码")) {
+      message.warning("请先保存这台虚拟机的 Windows 管理员账号密码，再重新点击");
+      openCredential(source);
+    } else {
+      message.error(text);
+    }
   } finally {
     dhcpApplying.value = false;
   }
@@ -1619,6 +1646,100 @@ function openPortForward(vm: VM) {
   void router.push({ path: "/portforward", query: { vm: vm.name } });
 }
 
+// ---------- 远程桌面账号（网页端打开远程桌面、PowerShell Direct 自动登录） ----------
+const credentialMap = ref<Record<string, VMCredentialView>>({});
+const showCredential = ref(false);
+const credentialVMName = ref("");
+const credentialSaving = ref(false);
+const credentialForm = reactive({ username: "", password: "", domain: "" });
+
+const credentialVM = computed(
+  () => vmStore.items.find((vm) => vm.name === credentialVMName.value) ?? null
+);
+const credentialOptions = computed(() =>
+  vmStore.items.map((vm) => ({ label: vm.name, value: vm.name }))
+);
+const credentialHasSaved = computed(
+  () => Boolean(credentialMap.value[credentialVMName.value]?.hasPassword)
+);
+
+async function loadCredentials() {
+  try {
+    const items = await listVMCredentials();
+    credentialMap.value = Object.fromEntries(items.map((item) => [item.vmName, item]));
+  } catch {
+    // 凭据库读取失败不影响虚拟机列表本身，打开弹窗时再提示。
+  }
+}
+
+function fillCredentialForm(name: string) {
+  const saved = credentialMap.value[name];
+  credentialForm.username = saved?.username ?? "";
+  credentialForm.domain = saved?.domain ?? "";
+  credentialForm.password = "";
+}
+
+function onCredentialVMChange(name: string) {
+  fillCredentialForm(name);
+}
+
+/** 不传虚拟机时打开管理弹窗，默认选中当前列表的第一台。 */
+function openCredential(vm?: VM) {
+  const name =
+    vm?.name ?? (credentialVMName.value || credentialOptions.value[0]?.value || "");
+  credentialVMName.value = name;
+  fillCredentialForm(name);
+  showCredential.value = true;
+}
+
+async function saveCredential() {
+  const name = credentialVMName.value;
+  if (!name) {
+    message.warning("请选择要保存账号的虚拟机");
+    return;
+  }
+  if (!credentialForm.username.trim()) {
+    message.warning("请输入虚拟机里的 Windows 用户名");
+    return;
+  }
+  if (!credentialForm.password && !credentialHasSaved.value) {
+    message.warning("首次保存需要填写密码");
+    return;
+  }
+  credentialSaving.value = true;
+  try {
+    await saveVMCredential(name, {
+      username: credentialForm.username.trim(),
+      domain: credentialForm.domain.trim(),
+      password: credentialForm.password,
+    });
+    await loadCredentials();
+    showCredential.value = false;
+    message.success(`已保存「${name}」的账号密码`);
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    credentialSaving.value = false;
+  }
+}
+
+async function clearCredential() {
+  const name = credentialVMName.value;
+  if (!name) return;
+  credentialSaving.value = true;
+  try {
+    await removeVMCredential(name);
+    await loadCredentials();
+    credentialForm.password = "";
+    showCredential.value = false;
+    message.success("已删除保存的账号密码");
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    credentialSaving.value = false;
+  }
+}
+
 function forwardTargetText(rule: PortForwardRule, vm: VM): string {
   if (rule.vmName) {
     return vmIPv4(vm) || "等待虚拟机 IP";
@@ -1657,6 +1778,7 @@ onMounted(() => {
   void vmStore.fetch();
   void fetchSwitches();
   void loadPortForwards();
+  void loadCredentials();
   setupAutoRefresh();
 });
 
@@ -1680,6 +1802,12 @@ async function restartElevated() {
 
 <template>
   <PageHeader title="虚拟机" subtitle="查看状态、连接控制台并管理电源与配置">
+    <n-button size="small" @click="openCredential()">
+      <template #icon>
+        <n-icon :component="KeyOutline" />
+      </template>
+      账号
+    </n-button>
     <n-button size="small" @click="router.push('/clone')">
       <template #icon>
         <n-icon :component="CopyOutline" />
@@ -2094,12 +2222,70 @@ async function restartElevated() {
           <n-button v-else size="small" @click="openWebConsole(selectedVM)">
             浏览器远程桌面
           </n-button>
+          <n-button size="small" @click="openCredential(selectedVM)">远程桌面账号</n-button>
           <n-button size="small" type="primary" @click="openEdit(selectedVM)">编辑配置</n-button>
           <n-button size="small" type="error" ghost @click="openDelete(selectedVM)">删除</n-button>
         </n-space>
       </template>
     </n-drawer-content>
   </n-drawer>
+
+  <n-modal
+    v-model:show="showCredential"
+    preset="card"
+    :title="credentialVM ? `远程桌面账号 · ${credentialVM.name}` : '远程桌面账号'"
+    style="width: 440px; max-width: calc(100vw - 32px)"
+  >
+    <n-form label-placement="top" size="small">
+      <n-form-item label="虚拟机">
+        <n-select
+          v-model:value="credentialVMName"
+          :options="credentialOptions"
+          filterable
+          placeholder="选择虚拟机"
+          @update:value="onCredentialVMChange"
+        />
+      </n-form-item>
+      <n-form-item label="用户名">
+        <n-input v-model:value="credentialForm.username" placeholder="虚拟机里的 Windows 账号" />
+      </n-form-item>
+      <n-form-item label="密码">
+        <n-input
+          v-model:value="credentialForm.password"
+          type="password"
+          show-password-on="click"
+          :placeholder="credentialHasSaved ? '已保存，留空则保持不变' : '账号密码'"
+          @keyup.enter="saveCredential"
+        />
+      </n-form-item>
+      <n-form-item label="域（可选）">
+        <n-input v-model:value="credentialForm.domain" placeholder="本地账号留空" />
+      </n-form-item>
+    </n-form>
+    <n-alert type="info" :show-icon="true">
+      密码用 Windows DPAPI 以本机范围加密后保存在管理服务本机，不会写进虚拟机配置。
+      保存后，在网页端「远程桌面」页面打开这台虚拟机会自动填入并登录；
+      桌面端走 Hyper-V 自带的 VMConnect，仍需在虚拟机里手动登录。
+    </n-alert>
+    <template #footer>
+      <n-space justify="end">
+        <n-button
+          v-if="credentialHasSaved"
+          size="small"
+          tertiary
+          type="error"
+          :loading="credentialSaving"
+          @click="clearCredential"
+        >
+          删除已保存
+        </n-button>
+        <n-button size="small" @click="showCredential = false">取消</n-button>
+        <n-button size="small" type="primary" :loading="credentialSaving" @click="saveCredential">
+          保存
+        </n-button>
+      </n-space>
+    </template>
+  </n-modal>
 
   <n-modal
     :show="showEdit"
@@ -2280,9 +2466,16 @@ async function restartElevated() {
             >
               一键设置为自动获取 IP
             </n-button>
+            <n-button
+              size="small"
+              quaternary
+              @click="editSource && openCredential(editSource)"
+            >
+              设置账号
+            </n-button>
             <span class="form-hint">
-              通过 PowerShell Direct 进入虚拟机执行，需要先在“账号”里保存该虚拟机的 Windows 管理员账号密码；
-              虚拟机必须正在运行。
+              通过 PowerShell Direct 进入虚拟机执行，需要先保存该虚拟机的 Windows 管理员账号密码
+              （点“设置账号”，或虚拟机列表「更多 → 远程桌面账号」）；虚拟机必须正在运行。
             </span>
           </div>
           <div v-if="editForm.networkAdapters.length === 0" class="empty-hint">

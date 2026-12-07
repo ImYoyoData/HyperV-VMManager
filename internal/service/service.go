@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,10 +30,11 @@ import (
 	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
 	"hypervvmmanager/internal/vault"
+	"hypervvmmanager/internal/webcert"
 )
 
 const (
-	appVersion   = "0.13.1"
+	appVersion   = "0.14.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -992,6 +994,29 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 	if value.Web.Password != "" && len(value.Web.Password) < 6 {
 		return nil, errors.New("网页控制台密码至少 6 位；留空表示保持不变")
 	}
+	if value.Web.TLSEnabled {
+		if !value.Web.Enabled {
+			return nil, errors.New("启用 HTTPS 前请先启用网页服务端")
+		}
+		if strings.ToLower(strings.TrimSpace(value.Web.TLSMode)) == "manual" {
+			certFile := strings.TrimSpace(value.Web.TLSCertFile)
+			keyFile := strings.TrimSpace(value.Web.TLSKeyFile)
+			if certFile == "" || keyFile == "" {
+				return nil, errors.New("手动证书需要填写证书文件和私钥文件路径")
+			}
+			if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+				return nil, fmt.Errorf("证书或私钥无法读取: %w", err)
+			}
+			value.Web.TLSCertFile = certFile
+			value.Web.TLSKeyFile = keyFile
+		} else {
+			domain, err := webcert.NormalizeDomain(value.Web.TLSDomain)
+			if err != nil {
+				return nil, err
+			}
+			value.Web.TLSDomain = domain
+		}
+	}
 	for _, rule := range s.forwardStore.List() {
 		if rule.Enabled && rule.ExternalPort == value.Web.Port {
 			return nil, fmt.Errorf("网页控制台端口 %d 已被端口转发规则「%s」占用，请先修改该规则", value.Web.Port, rule.Name)
@@ -1033,9 +1058,28 @@ func (s *HyperVService) SaveSettings(value settings.Settings) (*settings.Setting
 }
 
 func webEndpointEqual(a, b settings.Settings) bool {
-	return a.Web.Enabled == b.Web.Enabled &&
-		a.Web.ListenAddress == b.Web.ListenAddress &&
-		a.Web.Port == b.Web.Port
+	if a.Web.Enabled != b.Web.Enabled ||
+		a.Web.ListenAddress != b.Web.ListenAddress ||
+		a.Web.Port != b.Web.Port {
+		return false
+	}
+	// TLS 关闭时编辑域名、证书路径等不应触发监听重启；
+	// 只有真正在 HTTP/HTTPS 之间切换时才需要重新监听。
+	if !a.Web.TLSEnabled && !b.Web.TLSEnabled {
+		return true
+	}
+	return webTLSEqual(a.Web, b.Web)
+}
+
+// webTLSEqual 比较 HTTPS 相关配置；任何一项变化都需要重启监听。
+func webTLSEqual(a, b settings.WebConfig) bool {
+	return a.TLSEnabled == b.TLSEnabled &&
+		a.TLSMode == b.TLSMode &&
+		a.TLSDomain == b.TLSDomain &&
+		a.TLSEmail == b.TLSEmail &&
+		a.TLSCertFile == b.TLSCertFile &&
+		a.TLSKeyFile == b.TLSKeyFile &&
+		a.TLSDirectoryURL == b.TLSDirectoryURL
 }
 
 func webAuthEqual(a, b settings.Settings) bool {
@@ -1205,6 +1249,16 @@ func (s *HyperVService) applyWebConfig(value settings.Settings) {
 		Username:      value.Web.Username,
 		Password:      value.Web.Password,
 		APIKeys:       value.APIKeys,
+		TLS: httpapi.TLSConfig{
+			Enabled:      value.Web.TLSEnabled,
+			Mode:         value.Web.TLSMode,
+			Domain:       value.Web.TLSDomain,
+			Email:        value.Web.TLSEmail,
+			CertFile:     value.Web.TLSCertFile,
+			KeyFile:      value.Web.TLSKeyFile,
+			DirectoryURL: value.Web.TLSDirectoryURL,
+			CacheDir:     filepath.Join(s.settings.DataDir(), "certs"),
+		},
 	}
 	// 延迟重启，避免当前 HTTP 请求被 Shutdown 截断。
 	go func() {
@@ -1277,6 +1331,31 @@ func (s *HyperVService) GetAPIStatus() httpapi.Status {
 		return httpapi.Status{}
 	}
 	return s.api.Status()
+}
+
+// WebCertificateInfo 是「一键申请证书」的结果，供桌面端设置页展示。
+type WebCertificateInfo struct {
+	Domain   string `json:"domain"`
+	NotAfter string `json:"notAfter"`
+	Issuer   string `json:"issuer"`
+}
+
+// ApplyWebCertificate 为网页控制台申请/续期 Let's Encrypt 证书。
+// 只申请并保存证书，不会自动切换监听；调用方保存设置后才启用 HTTPS。
+func (s *HyperVService) ApplyWebCertificate(domain, email, directoryURL string) (*WebCertificateInfo, error) {
+	if s.api == nil {
+		return nil, errors.New("网页服务未初始化")
+	}
+	info, err := s.api.ObtainCertificate(context.Background(), httpapi.CertificateRequest{
+		Domain:       domain,
+		Email:        email,
+		DirectoryURL: directoryURL,
+		CacheDir:     filepath.Join(s.settings.DataDir(), "certs"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &WebCertificateInfo{Domain: info.Domain, NotAfter: info.NotAfter, Issuer: info.Issuer}, nil
 }
 
 // PickFile 打开文件选择器，返回绝对路径；取消时返回空字符串。

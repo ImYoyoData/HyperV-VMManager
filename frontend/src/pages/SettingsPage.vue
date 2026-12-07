@@ -18,6 +18,7 @@ import type {
   APIKey,
   APIKeyRequest,
   Settings,
+  WebCertificateInfo,
 } from "../api";
 import { useAppStore } from "../stores/app";
 import { useThemeStore, type ThemeMode } from "../stores/theme";
@@ -71,6 +72,13 @@ const form = reactive({
     port: 17890,
     username: "admin",
     password: "",
+    tlsEnabled: false,
+    tlsMode: "auto",
+    tlsDomain: "",
+    tlsEmail: "",
+    tlsCertFile: "",
+    tlsKeyFile: "",
+    tlsDirectoryUrl: "",
   },
 });
 
@@ -268,14 +276,95 @@ async function openLogDir() {
 }
 
 const webRunning = computed(() => app.api?.running === true);
+const applyingCert = ref(false);
+const certResult = ref<WebCertificateInfo | null>(null);
+const certError = ref("");
 
 function webAddress(): string {
   const address = app.api?.address || `${form.web.listenAddress}:${form.web.port}`;
   return address.replace("0.0.0.0", "127.0.0.1").replace("[::]", "127.0.0.1");
 }
 
+function httpsURL(domain: string): string {
+  const port = Number(form.web.port) || 443;
+  return port === 443 ? `https://${domain}` : `https://${domain}:${port}`;
+}
+
+/** 当前网页控制台地址；启用 HTTPS 后优先用证书域名展示。 */
+function webURL(): string {
+  if (app.api?.tls && form.web.tlsMode === "auto" && form.web.tlsDomain.trim()) {
+    return httpsURL(form.web.tlsDomain.trim());
+  }
+  const scheme = app.api?.tls ? "https" : "http";
+  return `${scheme}://${webAddress()}`;
+}
+
+/** 一键申请免费证书（Let's Encrypt），成功后自动启用 HTTPS。 */
+async function applyCertificate() {
+  const domain = form.web.tlsDomain.trim();
+  if (!domain) {
+    message.warning("请先填写证书域名");
+    return;
+  }
+  applyingCert.value = true;
+  certError.value = "";
+  certResult.value = null;
+  try {
+    const info = await HyperVService.ApplyWebCertificate(
+      domain,
+      form.web.tlsEmail.trim(),
+      (form.web.tlsDirectoryUrl ?? "").trim()
+    );
+    if (!info) throw new Error("证书申请没有返回结果");
+    certResult.value = info;
+    form.web.tlsDomain = info.domain;
+    form.web.tlsEnabled = true;
+    await save(true);
+    // 服务端延迟 250ms 重启监听，稍后再刷新一次状态。
+    window.setTimeout(() => {
+      void app.refreshAPIStatus();
+    }, 900);
+    message.success(
+      `证书已签发（有效期至 ${new Date(info.notAfter).toLocaleString()}），正在切换到 HTTPS`,
+      { duration: 8000 }
+    );
+    if (isBrowserMode) {
+      message.info(`请改用 ${httpsURL(info.domain)} 访问，当前 HTTP 页面会断开`, {
+        duration: 15000,
+      });
+    }
+  } catch (err) {
+    certError.value = errorMessage(err);
+    message.error(certError.value);
+  } finally {
+    applyingCert.value = false;
+  }
+}
+
+async function pickTLSFile(kind: "cert" | "key") {
+  if (isBrowserMode) {
+    message.info("网页端没有文件对话框，请直接填写宿主机上的证书路径");
+    return;
+  }
+  try {
+    const file = await HyperVService.PickFile(
+      kind === "cert" ? "选择证书文件" : "选择私钥文件",
+      "证书或私钥",
+      "*.pem;*.crt;*.cer;*.key"
+    );
+    if (!file) return;
+    if (kind === "cert") {
+      form.web.tlsCertFile = file;
+    } else {
+      form.web.tlsKeyFile = file;
+    }
+  } catch (err) {
+    message.error(errorMessage(err));
+  }
+}
+
 async function openWebConsole() {
-  const url = `http://${webAddress()}`;
+  const url = webURL();
   try {
     await Browser.OpenURL(url);
   } catch {
@@ -297,7 +386,7 @@ async function toggleServer() {
 }
 
 async function copyWebAddress() {
-  await copyText(`http://${webAddress()}`, "服务端地址");
+  await copyText(webURL(), "服务端地址");
 }
 
 async function copyText(value: string, label = "内容") {
@@ -832,8 +921,13 @@ onMounted(() => {
         >
           <template v-if="listenOnAllInterfaces">
             <strong>当前监听 {{ form.web.listenAddress }}，局域网内任何设备都能访问。</strong>
-            网页控制台是明文 HTTP，同一网络里的人可以嗅探到密码和桌面画面。
-            仅建议在可信内网使用；暴露到公网请配合 HTTPS 反向代理或内网穿透，并使用强密码。
+            <template v-if="app.api?.tls">
+              已启用 HTTPS，密码和远程桌面画面都会加密传输；仍建议使用强密码。
+            </template>
+            <template v-else>
+              网页控制台是明文 HTTP，同一网络里的人可以嗅探到密码和桌面画面。
+              建议在下方启用 HTTPS，或放在支持 TLS 的反向代理之后。
+            </template>
           </template>
           <template v-else>
             浏览器和桌面端共用同一台 Hyper-V 与同一个任务队列；网页端修改设置也会同步到桌面端。
@@ -844,9 +938,79 @@ onMounted(() => {
           {{ app.api.error }}
         </div>
         <div v-if="webRunning" class="form-hint" style="display: flex; align-items: center; gap: 8px">
-          <span>地址：<span class="mono-text">http://{{ webAddress() }}</span></span>
+          <span>地址：<span class="mono-text">{{ webURL() }}</span></span>
           <n-button size="tiny" quaternary @click="copyWebAddress">复制地址</n-button>
         </div>
+
+        <n-divider />
+        <div class="card-title" style="font-size: 13px; margin-bottom: 8px">HTTPS 证书</div>
+        <div class="form-grid">
+          <n-form-item label="启用 HTTPS">
+            <n-switch v-model:value="form.web.tlsEnabled" />
+          </n-form-item>
+          <n-form-item label="证书方式">
+            <n-radio-group v-model:value="form.web.tlsMode" size="small">
+              <n-radio value="auto">自动申请（免费）</n-radio>
+              <n-radio value="manual">已有证书文件</n-radio>
+            </n-radio-group>
+          </n-form-item>
+        </div>
+
+        <template v-if="form.web.tlsMode === 'auto'">
+          <div class="form-grid">
+            <n-form-item label="域名">
+              <n-input v-model:value="form.web.tlsDomain" placeholder="例如 vmm.example.com" />
+            </n-form-item>
+            <n-form-item label="邮箱（可选）">
+              <n-input v-model:value="form.web.tlsEmail" placeholder="接收证书到期提醒" />
+            </n-form-item>
+          </div>
+          <n-form-item label="ACME 服务地址（可选）">
+            <n-input
+              v-model:value="form.web.tlsDirectoryUrl"
+              placeholder="留空使用 Let's Encrypt 正式环境"
+            />
+          </n-form-item>
+          <n-alert type="info" :show-icon="true">
+            一键申请使用 Let's Encrypt，免费 90 天并自动续期。申请前请确认：
+            域名已解析到本机公网 IP，公网能访问本机 80 端口；
+            如果通过路由器或 frp 暴露，需要在公网侧把 80 端口映射到本机 80。
+          </n-alert>
+          <div class="input-with-button" style="align-items: center">
+            <n-button type="primary" :loading="applyingCert" @click="applyCertificate">
+              一键申请证书
+            </n-button>
+            <span v-if="certResult" class="form-hint">
+              已签发：{{ certResult.domain }}，有效期至
+              {{ new Date(certResult.notAfter).toLocaleString() }}
+            </span>
+          </div>
+          <n-alert v-if="certError" type="error" :show-icon="true" style="margin-top: 8px">
+            {{ certError }}
+          </n-alert>
+        </template>
+
+        <template v-else>
+          <n-form-item label="证书文件（PEM / CRT）">
+            <div class="input-with-button">
+              <n-input v-model:value="form.web.tlsCertFile" placeholder="C:\certs\fullchain.pem" />
+              <n-button size="small" @click="pickTLSFile('cert')">选择文件</n-button>
+            </div>
+          </n-form-item>
+          <n-form-item label="私钥文件（PEM / KEY）">
+            <div class="input-with-button">
+              <n-input v-model:value="form.web.tlsKeyFile" placeholder="C:\certs\privkey.pem" />
+              <n-button size="small" @click="pickTLSFile('key')">选择文件</n-button>
+            </div>
+          </n-form-item>
+          <n-alert type="info" :show-icon="true">
+            可以从任意免费证书网站申请，下载 Nginx/Apache 格式的证书链和私钥，选择 PEM 文件即可。
+          </n-alert>
+        </template>
+
+        <n-alert v-if="app.api?.tlsWarning" type="warning" :show-icon="true" style="margin-top: 8px">
+          {{ app.api.tlsWarning }}
+        </n-alert>
     </n-form>
   </div>
 

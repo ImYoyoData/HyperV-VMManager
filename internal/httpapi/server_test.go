@@ -2,13 +2,23 @@ package httpapi_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hypervvmmanager/internal/dhcp"
 	"hypervvmmanager/internal/httpapi"
@@ -1266,5 +1276,108 @@ func TestHTTPAPIProvision(t *testing.T) {
 	})
 	if response.StatusCode != http.StatusForbidden {
 		t.Fatalf("只读 Key 开通应被拒绝，实际 %d", response.StatusCode)
+	}
+}
+
+// writeTestCertificate 生成一张自签名测试证书，返回 PEM 文件路径。
+func writeTestCertificate(t *testing.T) (certFile string, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("生成密钥失败: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.test"},
+		DNSNames:     []string{"example.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("生成证书失败: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("编码私钥失败: %v", err)
+	}
+	dir := t.TempDir()
+	certFile = filepath.Join(dir, "cert.pem")
+	keyFile = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("写入证书失败: %v", err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("写入私钥失败: %v", err)
+	}
+	return certFile, keyFile
+}
+
+func TestServerServesHTTPSWithManualCertificate(t *testing.T) {
+	certFile, keyFile := writeTestCertificate(t)
+	server := httpapi.New(&fakeBackend{}, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled:       true,
+		ListenAddress: "127.0.0.1",
+		Port:          0,
+		Username:      "admin",
+		Password:      "secret",
+		TLS: httpapi.TLSConfig{
+			Enabled:  true,
+			Mode:     "manual",
+			Domain:   "example.test",
+			CertFile: certFile,
+			KeyFile:  keyFile,
+		},
+	})
+	defer server.Shutdown()
+
+	if !status.Running {
+		t.Fatalf("HTTPS 服务未启动: %s", status.Error)
+	}
+	if !status.TLS || status.Scheme != "https" {
+		t.Fatalf("状态应为 HTTPS，实际 tls=%v scheme=%q warning=%q", status.TLS, status.Scheme, status.TLSWarning)
+	}
+
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试自签名证书
+	}}
+	response, err := client.Get("https://" + status.Address + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("访问 HTTPS 失败: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("health 状态 = %d", response.StatusCode)
+	}
+}
+
+func TestServerFallsBackToHTTPWhenAutoCertificateMissing(t *testing.T) {
+	server := httpapi.New(&fakeBackend{}, nil)
+	status := server.Apply(httpapi.Config{
+		Enabled:       true,
+		ListenAddress: "127.0.0.1",
+		Port:          0,
+		Username:      "admin",
+		Password:      "secret",
+		TLS: httpapi.TLSConfig{
+			Enabled:  true,
+			Mode:     "auto",
+			Domain:   "example.test",
+			CacheDir: t.TempDir(),
+		},
+	})
+	defer server.Shutdown()
+
+	if !status.Running {
+		t.Fatalf("回退后的 HTTP 服务未启动: %s", status.Error)
+	}
+	if status.TLS || status.Scheme != "http" {
+		t.Fatalf("没有证书时不应切到 HTTPS，实际 tls=%v scheme=%q", status.TLS, status.Scheme)
+	}
+	if status.TLSWarning == "" {
+		t.Fatal("回退 HTTP 时应说明原因")
 	}
 }

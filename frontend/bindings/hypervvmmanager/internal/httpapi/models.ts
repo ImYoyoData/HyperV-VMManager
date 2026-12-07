@@ -15,4 +15,18 @@ export interface Status {
     "running": boolean;
     "address": string;
     "error"?: string;
+
+    /**
+     * TLS 表示当前监听是否真的跑在 HTTPS 上；配置失败退回 HTTP 时为 false。
+     */
+    "tls": boolean;
+    "scheme": string;
+    "certExpires"?: string;
+    "certIssuer"?: string;
+
+    /**
+     * TLSWarning 记录 HTTPS 配置/自动申请过程中的非致命问题，
+     * 例如 80 端口被占用导致无法自动续期。
+     */
+    "tlsWarning"?: string;
 }

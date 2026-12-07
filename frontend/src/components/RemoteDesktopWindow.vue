@@ -17,6 +17,9 @@ import type { VM, VMCredentialView } from "../api";
 import {
   bindInput,
   connectRdp,
+  getWasmProgress,
+  onWasmProgress,
+  prepareWasm,
   sendClipboardText,
   sendPasteShortcut,
   type RdpSessionHandle,
@@ -70,6 +73,8 @@ const firstFrame = ref(false);
 const waitingTooLong = ref(false);
 const sessionEnded = ref(false);
 const showCredentialForm = ref(true);
+// 远程桌面 WASM 组件的下载进度；窗口一打开就开始后台预载。
+const wasmRatio = ref(getWasmProgress());
 
 const username = ref(props.saved?.username ?? "");
 const domain = ref(props.saved?.domain ?? "");
@@ -88,6 +93,7 @@ const clipboardReadable = computed(
 
 let session: RdpSessionHandle | null = null;
 let unbindInput: (() => void) | null = null;
+let unsubscribeWasmProgress: (() => void) | null = null;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 let clipboardTimer: ReturnType<typeof setInterval> | undefined;
 let latencyTimer: ReturnType<typeof setInterval> | undefined;
@@ -132,7 +138,11 @@ const showStateOverlay = computed(() => {
 });
 
 const stateTitle = computed(() => {
-  if (connecting.value || autoConnecting.value) return "正在连接虚拟机…";
+  if (connecting.value || autoConnecting.value) {
+    // 加载 WASM、检查虚拟机、连 3389 是不同阶段，直接显示实时状态，
+    // 让用户知道现在卡在哪一步，而不是一直显示同一句话。
+    return statusText.value === "正在连接…" ? "正在连接虚拟机…" : statusText.value;
+  }
   if (connected.value && !firstFrame.value) {
     return waitingTooLong.value ? "已连接，但还没有收到画面" : "已连接，正在接收桌面画面…";
   }
@@ -143,9 +153,10 @@ const stateTitle = computed(() => {
 
 const stateHint = computed(() => {
   if (connecting.value || autoConnecting.value) {
-    return statusText.value === "正在连接…"
-      ? "正在与虚拟机建立远程桌面连接，请稍候。"
-      : statusText.value;
+    if (statusText.value.includes("加载远程桌面组件")) {
+      return "首次使用需要下载约 5MB 的远程桌面组件，下载进度见下方；完成后浏览器会缓存，下次打开会快很多。";
+    }
+    return "正在与虚拟机建立远程桌面连接，请稍候。";
   }
   if (connected.value && !firstFrame.value) {
     return waitingTooLong.value
@@ -761,11 +772,21 @@ function changeAccount() {
 
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
+  // 打开窗口就开始预下载 WASM 组件，避免点“连接”后才开始等 5MB；
+  // 同一个页面里多个窗口会共用这次下载和编译结果。
+  unsubscribeWasmProgress = onWasmProgress((ratio) => {
+    wasmRatio.value = ratio;
+  });
+  void prepareWasm().catch(() => {
+    // 预加载失败不在这里报错，用户点连接时会看到具体原因。
+  });
   void loadSavedCredential();
 });
 
 onBeforeUnmount(() => {
   disconnect();
+  unsubscribeWasmProgress?.();
+  unsubscribeWasmProgress = null;
   if (resizeTimer) clearTimeout(resizeTimer);
   if (fsBarTimer) clearTimeout(fsBarTimer);
   document.removeEventListener("fullscreenchange", onFullscreenChange);
@@ -831,8 +852,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <template>
-        <div v-if="!isFullscreen" v-show="!minimized" class="window-toolbar">
+      <div v-if="!isFullscreen" v-show="!minimized" class="window-toolbar">
           <div class="toolbar-left">
             <span class="toolbar-label">剪贴板同步</span>
             <n-switch v-model:value="clipboardSync" size="small" />
@@ -935,6 +955,15 @@ onBeforeUnmount(() => {
                 >
                   {{ connectError }}
                 </n-alert>
+                <div v-if="wasmRatio > 0 && wasmRatio < 1" class="connect-progress">
+                  <n-progress
+                    type="line"
+                    :percentage="Math.round(wasmRatio * 100)"
+                    :height="6"
+                    style="width: 100%"
+                  />
+                  <span>正在下载远程桌面组件 {{ Math.round(wasmRatio * 100) }}%（首次约 5MB）</span>
+                </div>
                 <div class="connect-actions">
                   <n-button type="primary" size="small" :loading="connecting" @click="connect">
                     {{ connecting ? "正在连接…" : "连接桌面" }}
@@ -959,6 +988,16 @@ onBeforeUnmount(() => {
             <div class="state-card">
               <n-spin v-if="showStateSpinner" size="small" />
               <div class="state-title">{{ stateTitle }}</div>
+              <n-progress
+                v-if="wasmRatio > 0 && wasmRatio < 1"
+                type="line"
+                :percentage="Math.round(wasmRatio * 100)"
+                :height="6"
+                style="width: 100%"
+              />
+              <div v-if="wasmRatio > 0 && wasmRatio < 1" class="state-progress">
+                正在下载远程桌面组件 {{ Math.round(wasmRatio * 100) }}%
+              </div>
               <div v-if="stateHint" class="state-hint">{{ stateHint }}</div>
               <div v-if="canReconnect" class="state-actions">
                 <n-button type="primary" size="small" @click="reconnect">重新连接</n-button>
@@ -1010,7 +1049,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-      </template>
 
       <div v-if="!maximized && !isFullscreen" class="resize-handle" @pointerdown.stop="startResize"></div>
       <input
@@ -1310,6 +1348,15 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--muted);
   line-height: 1.6;
+}
+
+.connect-progress,
+.state-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .state-overlay {

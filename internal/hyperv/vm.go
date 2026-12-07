@@ -217,7 +217,11 @@ switch ("$($opts.action)") {
   'turnoff' { Stop-VM -VM $vm -Force -TurnOff -ErrorAction Stop }
   'save'    { Save-VM -VM $vm -ErrorAction Stop }
   'pause'   { Suspend-VM -VM $vm -ErrorAction Stop }
-  'resume'  { Resume-VM -VM $vm -ErrorAction Stop }
+  # Resume-VM 只适用于暂停（Paused）；已保存（Saved）的状态必须用 Start-VM 恢复。
+  'resume'  {
+    if ($vm.State -eq 'Paused') { Resume-VM -VM $vm -ErrorAction Stop }
+    else { Start-VM -VM $vm -ErrorAction Stop }
+  }
   'restart' { Restart-VM -VM $vm -ErrorAction Stop }
   default   { throw "未知的电源操作: $($opts.action)" }
 }

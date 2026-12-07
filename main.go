@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -69,7 +70,7 @@ func runHeadless(printPassword bool) {
 	fmt.Println("============================================================")
 	fmt.Println(" Hyper-V 虚拟机管理助手 · 服务器模式")
 	fmt.Println("------------------------------------------------------------")
-	fmt.Printf(" 网页控制台: http://%s\n", status.Address)
+	fmt.Printf(" 网页控制台: %s://%s\n", apiScheme(status), status.Address)
 	fmt.Printf(" 登录用户名: %s\n", cfg.Web.Username)
 	// 服务器模式常部署在 Docker / systemd 下，标准输出会进入容器日志、
 	// journald 或 CI 记录，因此默认不回显明文密码；需要时显式加参数打印。
@@ -87,6 +88,14 @@ func runHeadless(printPassword bool) {
 
 	<-ctx.Done()
 	_ = svc.ServiceShutdown()
+}
+
+// apiScheme 返回当前网页控制台应使用的协议。
+func apiScheme(status httpapi.Status) string {
+	if status.TLS || status.Scheme == "https" {
+		return "https"
+	}
+	return "http"
 }
 
 func main() {
@@ -137,6 +146,10 @@ func main() {
 		log.Fatalf("无法加载设置: %v", err)
 	}
 
+	// 桌面窗口由 WebView2 加载内嵌前端，换 exe 前先清一次页面缓存，
+	// 否则窗口会继续显示上一个版本打包的旧界面。
+	clearWebviewCache()
+
 	queue, err := tasks.NewQueue(store.TasksPath())
 	if err != nil {
 		log.Fatalf("无法加载任务历史: %v", err)
@@ -154,11 +167,23 @@ func main() {
 	app := application.New(application.Options{
 		Name:        "Hyper-V 虚拟机管理助手",
 		Description: "Hyper-V 虚拟机可视化管理工具",
+		Windows: application.WindowsOptions{
+			// 固定 WebView2 数据目录，避免不同 exe 文件名各建一套缓存。
+			WebviewUserDataPath: webviewDataPath(),
+		},
 		Services: []application.Service{
 			application.NewService(svc),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
+			// 桌面窗口由 WebView2 打开前端，默认会缓存 JS/HTML。
+			// 不禁止缓存的话，换了新 exe 界面还会显示上一次打包的旧页面。
+			Middleware: func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Cache-Control", "no-store")
+					next.ServeHTTP(w, r)
+				})
+			},
 		},
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
@@ -182,7 +207,7 @@ func main() {
 		MinHeight:        700,
 		BackgroundType:   application.BackgroundTypeSolid,
 		BackgroundColour: application.NewRGB(14, 16, 20),
-		URL:              "/",
+		URL:              webviewStartURL(),
 		Windows: application.WindowsWindow{
 			// 关闭系统绘制的无边框装饰（Aero 阴影/圆角），避免窗口顶部出现
 			// 与内容不一致的白色条带；标题栏完全由前端自绘。

@@ -80,7 +80,11 @@ func Relay(ws *websocket.Conn, target Target) error {
 		errCh <- copyErr
 	}()
 	go func() {
-		_, copyErr := io.Copy(client, upstream)
+		// 服务端 → 浏览器的数据在连接建立阶段按 TPKT 包拆分发送：
+		// ironrdp-wasm 的 connect() 会丢弃读完 Font Map 后帧缓冲里剩余的
+		// 字节，同一条 WebSocket 消息里的首批画面更新会因此丢失，导致
+		// 连接成功却一直黑屏。详见 splitter.go。
+		copyErr := copyServerToClient(client, upstream)
 		errCh <- copyErr
 	}()
 

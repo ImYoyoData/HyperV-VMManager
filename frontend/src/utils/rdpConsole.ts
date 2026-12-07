@@ -54,15 +54,106 @@ export interface RdpSessionHandle {
 }
 
 let wasmReady: Promise<unknown> | null = null;
+let wasmModulePromise: Promise<WebAssembly.Module> | null = null;
+let wasmDownloadRatio = 0;
+const wasmProgressListeners = new Set<(ratio: number) => void>();
 
-function ensureWasm() {
-  if (!wasmReady) {
-    wasmReady = init().catch((err) => {
-      wasmReady = null;
+/** 远程桌面 WASM 组件的下载进度（0–1）；加载完成或未开始时为对应值。 */
+export function getWasmProgress(): number {
+  return wasmDownloadRatio;
+}
+
+/** 订阅 WASM 下载进度，返回取消订阅函数。 */
+export function onWasmProgress(callback: (ratio: number) => void): () => void {
+  wasmProgressListeners.add(callback);
+  callback(wasmDownloadRatio);
+  return () => {
+    wasmProgressListeners.delete(callback);
+  };
+}
+
+function setWasmProgress(ratio: number): void {
+  wasmDownloadRatio = Math.min(1, Math.max(0, ratio));
+  for (const listener of wasmProgressListeners) {
+    try {
+      listener(wasmDownloadRatio);
+    } catch {
+      // 单个监听器异常不影响其它窗口。
+    }
+  }
+}
+
+// Vite 会把 node_modules 里的 WASM 输出成带哈希的静态资源；
+// 自己下载可以统计进度，也能把编译结果留在内存里复用。
+// 这里用相对文件路径而不是包名，因为 ironrdp-wasm 的 exports 只暴露入口 JS。
+const WASM_URL = new URL(
+  "../../node_modules/ironrdp-wasm/pkg/rdp_client_bg.wasm",
+  import.meta.url
+).href;
+
+async function loadWasmModule(): Promise<WebAssembly.Module> {
+  if (!wasmModulePromise) {
+    wasmModulePromise = (async () => {
+      const response = await fetch(WASM_URL, { cache: "force-cache" });
+      if (!response.ok) {
+        throw new Error(`加载远程桌面组件失败（HTTP ${response.status}）`);
+      }
+      const total = Number(response.headers.get("Content-Length") ?? 0);
+      const reader = response.body?.getReader();
+      if (!reader) {
+        const buffer = await response.arrayBuffer();
+        setWasmProgress(0.98);
+        const module = await WebAssembly.compile(buffer);
+        setWasmProgress(1);
+        return module;
+      }
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          chunks.push(value);
+          loaded += value.length;
+          if (total > 0) {
+            // 留出最后 2% 给编译阶段，避免进度条停在 100% 却还没就绪。
+            setWasmProgress(Math.min(0.98, loaded / total));
+          }
+        }
+      }
+      const bytes = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      const module = await WebAssembly.compile(bytes);
+      setWasmProgress(1);
+      return module;
+    })().catch((err) => {
+      wasmModulePromise = null;
+      setWasmProgress(0);
       throw err;
     });
   }
+  return wasmModulePromise;
+}
+
+/** 预加载并初始化远程桌面 WASM；重复调用会复用同一个 Promise 和模块。 */
+export function prepareWasm(): Promise<unknown> {
+  if (!wasmReady) {
+    wasmReady = loadWasmModule()
+      .then((module) => init({ module_or_path: module }))
+      .catch((err) => {
+        wasmReady = null;
+        throw err;
+      });
+  }
   return wasmReady;
+}
+
+function ensureWasm() {
+  return prepareWasm();
 }
 
 /** 构造与当前页面同源的 WebSocket 地址，Cookie 会随握手一起发送。 */
@@ -97,9 +188,9 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // 只作为中转授权的占位符。
   builder.authToken("hvvm-console");
   builder.desktopSize(new DesktopSize(options.width, options.height));
-  // 先给画布一个有效尺寸，避免 WASM 渲染器初始化时画布还是默认的 300×150。
-  canvas.width = Math.max(1, Math.round(options.width));
-  canvas.height = Math.max(1, Math.round(options.height));
+  // 不要在 renderCanvas 之前改 canvas.width/height：WASM 渲染器初始化时会
+  // 记录画布尺寸，之后再改会让它的绘制缓冲区与画布不同步，表现为整屏黑。
+  // 画布尺寸在 connect() 之后按远端协商的 desktopSize 设置一次。
   builder.renderCanvas(canvas);
   // RDP 服务器普遍使用自签名证书；WASM 客户端通过 RDCleanPath 拿到证书链，
   // 这里不启用严格校验，与 VMConnect 的行为一致。
@@ -128,8 +219,11 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // 文件传输走 CLIPRDR 的"复制文件"通道：
   // 浏览器发起复制后，虚拟机的剪贴板里就会出现这些文件，
   // 在虚拟机资源管理器里按 Ctrl+V 即可保存到本地磁盘。
-  const uploadedFiles = new Map<number, File>();
-  let nextFileIndex = 0;
+  //
+  // 远端请求里的 index 是"本次文件列表中的下标"，从 0 开始，而不是一个
+  // 跨多次复制持续自增的编号。之前用一个全局自增 Map，第一次复制之后
+  // 所有请求都会找不到文件，客户端只能回错误，虚拟机里就表现为拒绝访问。
+  let uploadedFiles: File[] = [];
   let connectedSession: Session | null = null;
 
   builder.extension(
@@ -172,7 +266,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
           // 会话已断开时忽略。
         }
       };
-      const file = uploadedFiles.get(Number(request.index));
+      const file = uploadedFiles[Number(request.index)];
       if (!file) {
         submit(true, new Uint8Array(0));
         return;
@@ -221,6 +315,19 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     throw new Error(describeIronError(err));
   }
   connectedSession = session;
+  // RDP 服务器协商后的桌面尺寸不一定等于请求值（虚拟机可能不允许动态分辨率）。
+  // WASM 渲染器按 canvas 的内部像素尺寸绘制，尺寸不一致时会整屏黑掉，
+  // 所以连接成功后按远端返回的桌面尺寸校准一次，且必须在首帧渲染前完成。
+  try {
+    const desktop = session.desktopSize();
+    if (desktop && desktop.width > 0 && desktop.height > 0) {
+      canvas.width = desktop.width;
+      canvas.height = desktop.height;
+    }
+    desktop?.free();
+  } catch {
+    // 读取失败时保留连接前设置的尺寸。
+  }
   onStatus?.("已连接");
   return {
     session,
@@ -247,15 +354,15 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     },
     sendFiles(files: File[]): number {
       if (files.length === 0) return 0;
-      const descriptors = files.map((file) => {
-        const index = nextFileIndex++;
-        uploadedFiles.set(index, file);
-        return {
-          name: file.name,
-          size: file.size,
-          lastModified: file.lastModified,
-        };
-      });
+      // 远端按文件列表下标（0..n-1）请求内容，所以每次复制都用新列表覆盖。
+      uploadedFiles = files.slice();
+      const descriptors = uploadedFiles.map((file) => ({
+        name: file.name,
+        size: file.size,
+        lastModified: file.lastModified,
+        // 只传根级文件，显式标记非目录，避免 Windows 把条目当成文件夹。
+        isDirectory: false,
+      }));
       session.invokeExtension(new Extension("initiate_file_copy", descriptors));
       return descriptors.length;
     },
@@ -384,12 +491,26 @@ export function bindInput(
     e.stopPropagation();
     send(DeviceEvent.keyReleased(scancode));
   };
+  // 高刷新率鼠标每秒可能产生上千个 mousemove，逐个跨 WASM 边界调用
+  // applyInputs 会占满主线程，表现为桌面发卡。这里按动画帧合并，
+  // 只把当帧最新的位置发给虚拟机。
+  let pendingMove: { x: number; y: number } | null = null;
+  let moveFrame: number | undefined;
+  const flushMove = () => {
+    moveFrame = undefined;
+    const pending = pendingMove;
+    pendingMove = null;
+    if (pending) send(DeviceEvent.mouseMove(pending.x, pending.y));
+  };
   const onMouseMove = (e: MouseEvent) => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
     const x = Math.round(((e.clientX - rect.left) * canvas.width) / rect.width);
     const y = Math.round(((e.clientY - rect.top) * canvas.height) / rect.height);
-    send(DeviceEvent.mouseMove(x, y));
+    pendingMove = { x, y };
+    if (moveFrame === undefined) {
+      moveFrame = requestAnimationFrame(flushMove);
+    }
   };
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
@@ -429,6 +550,11 @@ export function bindInput(
     canvas.removeEventListener("mouseup", onMouseUp);
     canvas.removeEventListener("wheel", onWheel);
     canvas.removeEventListener("contextmenu", onContextMenu);
+    if (moveFrame !== undefined) {
+      cancelAnimationFrame(moveFrame);
+      moveFrame = undefined;
+    }
+    pendingMove = null;
   };
 }
 

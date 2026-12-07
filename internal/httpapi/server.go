@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/crypto/acme/autocert"
 	"hypervvmmanager/internal/applog"
 	"hypervvmmanager/internal/captcha"
 	"hypervvmmanager/internal/dhcp"
@@ -32,9 +34,23 @@ import (
 	"hypervvmmanager/internal/template"
 	"hypervvmmanager/internal/tunnel"
 	"hypervvmmanager/internal/vault"
+	"hypervvmmanager/internal/webcert"
 )
 
 const sessionCookieName = "hvvm_session"
+
+// TLSConfig 是网页控制台的 HTTPS 配置。
+type TLSConfig struct {
+	Enabled      bool
+	Mode         string // auto（Let's Encrypt）或 manual（用户证书）
+	Domain       string
+	Email        string
+	CertFile     string
+	KeyFile      string
+	DirectoryURL string
+	// CacheDir 保存 ACME 账户密钥与证书，通常位于应用数据目录下。
+	CacheDir string
+}
 
 // Config 是网页控制台与 HTTP API 的运行时配置。
 type Config struct {
@@ -44,6 +60,7 @@ type Config struct {
 	Username      string
 	Password      string
 	APIKeys       []settings.APIKey
+	TLS           TLSConfig
 	// CaptchaDebug 仅供测试使用：在验证码响应中附带正确偏移量。
 	// 生产配置必须保持 false，否则滑块验证会失去意义。
 	CaptchaDebug bool
@@ -55,6 +72,14 @@ type Status struct {
 	Running bool   `json:"running"`
 	Address string `json:"address"`
 	Error   string `json:"error,omitempty"`
+	// TLS 表示当前监听是否真的跑在 HTTPS 上；配置失败退回 HTTP 时为 false。
+	TLS         bool   `json:"tls"`
+	Scheme      string `json:"scheme"`
+	CertExpires string `json:"certExpires,omitempty"`
+	CertIssuer  string `json:"certIssuer,omitempty"`
+	// TLSWarning 记录 HTTPS 配置/自动申请过程中的非致命问题，
+	// 例如 80 端口被占用导致无法自动续期。
+	TLSWarning string `json:"tlsWarning,omitempty"`
 }
 
 // Backend 是 GUI、网页控制台与 HTTP API 共用的业务接口。
@@ -202,6 +227,8 @@ type Server struct {
 	server        *http.Server
 	cfg           Config
 	status        Status
+	tlsManager    *autocert.Manager
+	challenge     *webcert.ChallengeServer
 	sessions      map[string]session
 	loginAttempts map[string]*loginAttempt
 	captcha       *captcha.Store
@@ -230,7 +257,7 @@ func (s *Server) Apply(cfg Config) Status {
 	s.mu.Unlock()
 
 	if !cfg.Enabled {
-		status := Status{Enabled: false}
+		status := Status{Enabled: false, Scheme: "http"}
 		s.mu.Lock()
 		s.status = status
 		s.mu.Unlock()
@@ -240,13 +267,31 @@ func (s *Server) Apply(cfg Config) Status {
 	addr := net.JoinHostPort(cfg.ListenAddress, strconv.Itoa(cfg.Port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		status := Status{Enabled: true, Address: addr, Error: fmt.Sprintf("无法监听 %s: %v", addr, err)}
+		status := Status{Enabled: true, Address: addr, Scheme: "http", Error: fmt.Sprintf("无法监听 %s: %v", addr, err)}
 		s.mu.Lock()
 		s.status = status
 		s.mu.Unlock()
 		return status
 	}
 	actualAddr := listener.Addr().String()
+
+	status := Status{Enabled: true, Running: true, Address: actualAddr, Scheme: "http"}
+	if cfg.TLS.Enabled {
+		tlsCfg, tlsStatus, tlsErr := s.prepareTLS(cfg.TLS)
+		if tlsErr != nil {
+			// HTTPS 配置失败时退回 HTTP，保证网页控制台仍然能打开；
+			// 具体原因放在状态里由设置页展示。
+			status.TLSWarning = tlsErr.Error()
+			applog.Warn("HTTPS 未启用，继续使用 HTTP: %v", tlsErr)
+		} else {
+			listener = tls.NewListener(listener, tlsCfg)
+			status.TLS = true
+			status.Scheme = "https"
+			status.CertExpires = tlsStatus.CertExpires
+			status.CertIssuer = tlsStatus.CertIssuer
+			status.TLSWarning = tlsStatus.TLSWarning
+		}
+	}
 
 	srv := &http.Server{
 		Handler:           s.withAuth(s.routes()),
@@ -258,7 +303,7 @@ func (s *Server) Apply(cfg Config) Status {
 
 	s.mu.Lock()
 	s.server = srv
-	s.status = Status{Enabled: true, Running: true, Address: actualAddr}
+	s.status = status
 	s.mu.Unlock()
 
 	go func() {
@@ -271,19 +316,79 @@ func (s *Server) Apply(cfg Config) Status {
 		}
 	}()
 
-	return Status{Enabled: true, Running: true, Address: actualAddr}
+	return status
+}
+
+// prepareTLS 构造 HTTPS 监听所需的 TLS 配置。
+// 只有确实存在可用证书时才返回成功，避免证书没准备好就把控制台切到
+// 一个浏览器无法连接的地址。
+func (s *Server) prepareTLS(cfg TLSConfig) (*tls.Config, Status, error) {
+	var status Status
+	if cfg.Mode == "manual" {
+		cert, err := webcert.LoadManual(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, status, err
+		}
+		info, _ := webcert.Describe(cert, cfg.Domain)
+		status.CertExpires = info.NotAfter
+		status.CertIssuer = info.Issuer
+		return &tls.Config{
+			Certificates: []tls.Certificate{*cert},
+			MinVersion:   tls.VersionTLS12,
+		}, status, nil
+	}
+
+	manager, err := webcert.NewManager(webcert.Config{
+		Domains:      []string{cfg.Domain},
+		Email:        cfg.Email,
+		DirectoryURL: cfg.DirectoryURL,
+		CacheDir:     cfg.CacheDir,
+	})
+	if err != nil {
+		return nil, status, err
+	}
+	cert, err := webcert.FindCachedCertificate(cfg.CacheDir, cfg.Domain)
+	if err != nil {
+		return nil, status, fmt.Errorf("自动申请尚未完成：%v。请先在设置里点「一键申请证书」", err)
+	}
+	if time.Now().After(cert.Leaf.NotAfter) {
+		return nil, status, fmt.Errorf("已缓存的证书已于 %s 过期，请重新申请", cert.Leaf.NotAfter.Format(time.RFC3339))
+	}
+	info, _ := webcert.Describe(cert, cfg.Domain)
+	status.CertExpires = info.NotAfter
+	status.CertIssuer = info.Issuer
+
+	// 续期仍走 HTTP-01，需要 80 端口在证书有效期内保持可用。
+	// 申请本身已由「一键申请」完成，这里失败只影响自动续期。
+	challenge, challengeErr := webcert.StartChallenge(manager, webcert.DefaultChallengeAddr)
+	if challengeErr != nil {
+		status.TLSWarning = fmt.Sprintf("%v；证书到期前请手动重新申请，或释放 80 端口", challengeErr)
+		applog.Warn("HTTPS 自动续期暂不可用: %v", challengeErr)
+	}
+
+	s.mu.Lock()
+	s.tlsManager = manager
+	s.challenge = challenge
+	s.mu.Unlock()
+	return webcert.TLSConfig(manager), status, nil
 }
 
 // Shutdown 停止 HTTP 服务。
 func (s *Server) Shutdown() {
 	s.mu.Lock()
 	srv := s.server
+	challenge := s.challenge
 	s.server = nil
+	s.challenge = nil
+	s.tlsManager = nil
 	if s.status.Enabled {
 		s.status.Running = false
 	}
 	s.mu.Unlock()
 
+	if challenge != nil {
+		_ = challenge.Close()
+	}
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -296,6 +401,79 @@ func (s *Server) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.status
+}
+
+// CertificateRequest 是「一键申请证书」的输入。
+type CertificateRequest struct {
+	Domain       string `json:"domain"`
+	Email        string `json:"email"`
+	DirectoryURL string `json:"directoryUrl,omitempty"`
+	// CacheDir 为空时使用网页服务当前的证书缓存目录。
+	CacheDir string `json:"-"`
+}
+
+// ObtainCertificate 为指定域名申请（或读取尚未过期的）Let's Encrypt 证书。
+//
+// 申请使用 ACME HTTP-01：需要在公网访问本机 80 端口，并且域名已解析到
+// 本机。成功后证书写入缓存目录，保存设置后网页控制台即可切换到 HTTPS。
+func (s *Server) ObtainCertificate(ctx context.Context, req CertificateRequest) (webcert.Info, error) {
+	domain, err := webcert.NormalizeDomain(req.Domain)
+	if err != nil {
+		return webcert.Info{}, err
+	}
+	cacheDir := strings.TrimSpace(req.CacheDir)
+	s.mu.Lock()
+	if cacheDir == "" {
+		cacheDir = s.cfg.TLS.CacheDir
+	}
+	manager := s.tlsManager
+	challenge := s.challenge
+	activeDomain := ""
+	if s.cfg.TLS.Mode == "auto" {
+		activeDomain = s.cfg.TLS.Domain
+	}
+	s.mu.Unlock()
+	if cacheDir == "" {
+		return webcert.Info{}, errors.New("证书缓存目录未配置")
+	}
+
+	// 正在运行的自动 HTTPS 已经占着 80 端口，直接复用它；
+	// 否则临时起一个 HTTP-01 验证服务，申请完成后关闭。
+	if manager == nil || challenge == nil || !strings.EqualFold(activeDomain, domain) {
+		manager, err = webcert.NewManager(webcert.Config{
+			Domains:      []string{domain},
+			Email:        req.Email,
+			DirectoryURL: req.DirectoryURL,
+			CacheDir:     cacheDir,
+		})
+		if err != nil {
+			return webcert.Info{}, err
+		}
+		challenge, err = webcert.StartChallenge(manager, webcert.DefaultChallengeAddr)
+		if err != nil {
+			return webcert.Info{}, fmt.Errorf("%v。自动申请需要公网能访问本机的 80 端口；如果端口不可用，请改用手动证书", err)
+		}
+		defer func() { _ = challenge.Close() }()
+	}
+
+	obtainCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	cert, err := webcert.Obtain(obtainCtx, manager, domain)
+	if err != nil {
+		return webcert.Info{}, err
+	}
+	info, err := webcert.Describe(cert, domain)
+	if err != nil {
+		return webcert.Info{}, err
+	}
+
+	s.mu.Lock()
+	if s.status.Enabled {
+		s.status.CertExpires = info.NotAfter
+		s.status.CertIssuer = info.Issuer
+	}
+	s.mu.Unlock()
+	return info, nil
 }
 
 // UpdateAuth 在不重启监听的情况下更新登录凭据与 API Key。
@@ -495,6 +673,10 @@ func isAdminPath(path string, method string) bool {
 	if strings.HasPrefix(path, "/api/v1/settings") {
 		return true
 	}
+	// 申请/更换证书会改变网页控制台的访问方式，按管理员处理。
+	if strings.HasPrefix(path, "/api/v1/web/tls") {
+		return true
+	}
 	if strings.HasPrefix(path, "/api/v1/apikeys") {
 		return true
 	}
@@ -559,6 +741,7 @@ func (s *Server) routes() http.Handler {
 	// ---------- 设置 ----------
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/v1/settings", s.handleSaveSettings)
+	mux.HandleFunc("POST /api/v1/web/tls/apply", s.handleApplyWebTLS)
 
 	// ---------- 主机 ----------
 	mux.HandleFunc("GET /api/v1/host", func(w http.ResponseWriter, r *http.Request) {
@@ -908,7 +1091,16 @@ func (s *Server) routes() http.Handler {
 	// ---------- 静态资源 / 网页控制台 ----------
 	if s.assets != nil {
 		fileServer := http.FileServer(http.FS(s.assets))
-		mux.Handle("GET /", fileServer)
+		mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Vite 产物文件名带内容哈希，可以放心长期缓存；入口 HTML 每次都要
+			// 向服务端确认，否则升级后浏览器会继续打开旧版本。
+			if strings.HasPrefix(r.URL.Path, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
+			fileServer.ServeHTTP(w, r)
+		}))
 		mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, errors.New("接口不存在"))
 		})
@@ -1235,6 +1427,30 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, settings.Masked(*saved))
+}
+
+// handleApplyWebTLS 为网页控制台申请 Let's Encrypt 证书。
+// 证书只写入磁盘，不会立刻切换监听；前端随后保存"启用 HTTPS"再重启服务。
+func (s *Server) handleApplyWebTLS(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain       string `json:"domain"`
+		Email        string `json:"email"`
+		DirectoryURL string `json:"directoryUrl"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	info, err := s.ObtainCertificate(r.Context(), CertificateRequest{
+		Domain:       body.Domain,
+		Email:        body.Email,
+		DirectoryURL: body.DirectoryURL,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 // ---------- 主机 ----------

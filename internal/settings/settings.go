@@ -34,6 +34,16 @@ type WebConfig struct {
 	Port          int    `json:"port"`
 	Username      string `json:"username"`
 	Password      string `json:"password"`
+	// TLS 相关配置。TLSMode 为 auto 时使用 Let's Encrypt 自动申请，
+	// 为 manual 时读取 TLSCertFile / TLSKeyFile。TLSEnabled 只表示
+	// 用户希望启用 HTTPS，证书配置失败时服务端会退回 HTTP 并在状态里说明。
+	TLSEnabled      bool   `json:"tlsEnabled"`
+	TLSMode         string `json:"tlsMode"`
+	TLSDomain       string `json:"tlsDomain"`
+	TLSEmail        string `json:"tlsEmail"`
+	TLSCertFile     string `json:"tlsCertFile"`
+	TLSKeyFile      string `json:"tlsKeyFile"`
+	TLSDirectoryURL string `json:"tlsDirectoryUrl"`
 }
 
 // TunnelConfig 是内置 frp 客户端（内网穿透）的配置。
@@ -503,6 +513,15 @@ func normalize(value Settings) Settings {
 	if value.Web.Password == "" {
 		value.Web.Password = newSecret()
 	}
+	value.Web.TLSMode = strings.ToLower(strings.TrimSpace(value.Web.TLSMode))
+	if value.Web.TLSMode != "manual" {
+		value.Web.TLSMode = "auto"
+	}
+	value.Web.TLSDomain = strings.TrimSpace(value.Web.TLSDomain)
+	value.Web.TLSEmail = strings.TrimSpace(value.Web.TLSEmail)
+	value.Web.TLSCertFile = strings.TrimSpace(value.Web.TLSCertFile)
+	value.Web.TLSKeyFile = strings.TrimSpace(value.Web.TLSKeyFile)
+	value.Web.TLSDirectoryURL = strings.TrimSpace(value.Web.TLSDirectoryURL)
 
 	value.Tunnel.ServerAddr = strings.TrimSpace(value.Tunnel.ServerAddr)
 	value.Tunnel.User = strings.TrimSpace(value.Tunnel.User)
