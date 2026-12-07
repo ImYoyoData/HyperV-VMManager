@@ -191,4 +191,10 @@ export interface WebConfig {
     "tlsCertFile": string;
     "tlsKeyFile": string;
     "tlsDirectoryUrl": string;
+
+    /**
+     * TLSChallengePort 是本机 HTTP-01 验证端口，默认 80。
+     * 通过内网穿透暴露时，把公网 80 映射到本机这个端口即可。
+     */
+    "tlsChallengePort": number;
 }

@@ -48,6 +48,9 @@ type TLSConfig struct {
 	CertFile     string
 	KeyFile      string
 	DirectoryURL string
+	// ChallengePort 是 HTTP-01 验证的本机监听端口，默认 80。
+	// 内网穿透场景可以把公网 80 映射到本机的其他端口。
+	ChallengePort int
 	// CacheDir 保存 ACME 账户密钥与证书，通常位于应用数据目录下。
 	CacheDir string
 }
@@ -319,6 +322,14 @@ func (s *Server) Apply(cfg Config) Status {
 	return status
 }
 
+// challengeAddr 把 HTTP-01 验证端口转成监听地址，非法值回退到 80。
+func challengeAddr(port int) string {
+	if port < 1 || port > 65535 {
+		port = 80
+	}
+	return fmt.Sprintf(":%d", port)
+}
+
 // prepareTLS 构造 HTTPS 监听所需的 TLS 配置。
 // 只有确实存在可用证书时才返回成功，避免证书没准备好就把控制台切到
 // 一个浏览器无法连接的地址。
@@ -360,7 +371,7 @@ func (s *Server) prepareTLS(cfg TLSConfig) (*tls.Config, Status, error) {
 
 	// 续期仍走 HTTP-01，需要 80 端口在证书有效期内保持可用。
 	// 申请本身已由「一键申请」完成，这里失败只影响自动续期。
-	challenge, challengeErr := webcert.StartChallenge(manager, webcert.DefaultChallengeAddr)
+	challenge, challengeErr := webcert.StartChallenge(manager, challengeAddr(cfg.ChallengePort))
 	if challengeErr != nil {
 		status.TLSWarning = fmt.Sprintf("%v；证书到期前请手动重新申请，或释放 80 端口", challengeErr)
 		applog.Warn("HTTPS 自动续期暂不可用: %v", challengeErr)
@@ -408,6 +419,8 @@ type CertificateRequest struct {
 	Domain       string `json:"domain"`
 	Email        string `json:"email"`
 	DirectoryURL string `json:"directoryUrl,omitempty"`
+	// ChallengePort 是 HTTP-01 验证的本机端口，0 表示用当前配置或默认 80。
+	ChallengePort int `json:"challengePort,omitempty"`
 	// CacheDir 为空时使用网页服务当前的证书缓存目录。
 	CacheDir string `json:"-"`
 }
@@ -422,9 +435,13 @@ func (s *Server) ObtainCertificate(ctx context.Context, req CertificateRequest) 
 		return webcert.Info{}, err
 	}
 	cacheDir := strings.TrimSpace(req.CacheDir)
+	challengePort := req.ChallengePort
 	s.mu.Lock()
 	if cacheDir == "" {
 		cacheDir = s.cfg.TLS.CacheDir
+	}
+	if challengePort < 1 || challengePort > 65535 {
+		challengePort = s.cfg.TLS.ChallengePort
 	}
 	manager := s.tlsManager
 	challenge := s.challenge
@@ -449,9 +466,9 @@ func (s *Server) ObtainCertificate(ctx context.Context, req CertificateRequest) 
 		if err != nil {
 			return webcert.Info{}, err
 		}
-		challenge, err = webcert.StartChallenge(manager, webcert.DefaultChallengeAddr)
+		challenge, err = webcert.StartChallenge(manager, challengeAddr(challengePort))
 		if err != nil {
-			return webcert.Info{}, fmt.Errorf("%v。自动申请需要公网能访问本机的 80 端口；如果端口不可用，请改用手动证书", err)
+			return webcert.Info{}, fmt.Errorf("%v。自动申请需要公网能访问本机的 %d 端口；请在公网服务器把 80 映射到本机 %d，或改用手动证书", err, challengePort, challengePort)
 		}
 		defer func() { _ = challenge.Close() }()
 	}
@@ -460,7 +477,7 @@ func (s *Server) ObtainCertificate(ctx context.Context, req CertificateRequest) 
 	defer cancel()
 	cert, err := webcert.Obtain(obtainCtx, manager, domain)
 	if err != nil {
-		return webcert.Info{}, err
+		return webcert.Info{}, fmt.Errorf("%v。请确认公网能访问 http://%s/.well-known/acme-challenge/（把公网 80 端口映射到本机 %d 端口）", err, domain, challengePort)
 	}
 	info, err := webcert.Describe(cert, domain)
 	if err != nil {
@@ -1433,18 +1450,20 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 // 证书只写入磁盘，不会立刻切换监听；前端随后保存"启用 HTTPS"再重启服务。
 func (s *Server) handleApplyWebTLS(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Domain       string `json:"domain"`
-		Email        string `json:"email"`
-		DirectoryURL string `json:"directoryUrl"`
+		Domain        string `json:"domain"`
+		Email         string `json:"email"`
+		DirectoryURL  string `json:"directoryUrl"`
+		ChallengePort int    `json:"challengePort"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 	info, err := s.ObtainCertificate(r.Context(), CertificateRequest{
-		Domain:       body.Domain,
-		Email:        body.Email,
-		DirectoryURL: body.DirectoryURL,
+		Domain:        body.Domain,
+		Email:         body.Email,
+		DirectoryURL:  body.DirectoryURL,
+		ChallengePort: body.ChallengePort,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)

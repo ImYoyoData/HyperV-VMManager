@@ -79,6 +79,7 @@ const form = reactive({
     tlsCertFile: "",
     tlsKeyFile: "",
     tlsDirectoryUrl: "",
+    tlsChallengePort: 80,
   },
 });
 
@@ -313,7 +314,8 @@ async function applyCertificate() {
     const info = await HyperVService.ApplyWebCertificate(
       domain,
       form.web.tlsEmail.trim(),
-      (form.web.tlsDirectoryUrl ?? "").trim()
+      (form.web.tlsDirectoryUrl ?? "").trim(),
+      Number(form.web.tlsChallengePort) || 80
     );
     if (!info) throw new Error("证书申请没有返回结果");
     certResult.value = info;
@@ -964,6 +966,15 @@ onMounted(() => {
             <n-form-item label="邮箱（可选）">
               <n-input v-model:value="form.web.tlsEmail" placeholder="接收证书到期提醒" />
             </n-form-item>
+            <n-form-item label="本机验证端口">
+              <n-input-number
+                v-model:value="form.web.tlsChallengePort"
+                :min="1"
+                :max="65535"
+                style="width: 100%"
+              />
+              <div class="form-hint">公网 80 端口映射到本机这个端口，默认 80。</div>
+            </n-form-item>
           </div>
           <n-form-item label="ACME 服务地址（可选）">
             <n-input
@@ -972,9 +983,10 @@ onMounted(() => {
             />
           </n-form-item>
           <n-alert type="info" :show-icon="true">
-            一键申请使用 Let's Encrypt，免费 90 天并自动续期。申请前请确认：
-            域名已解析到本机公网 IP，公网能访问本机 80 端口；
-            如果通过路由器或 frp 暴露，需要在公网侧把 80 端口映射到本机 80。
+            一键申请使用 Let's Encrypt，免费 90 天并自动续期。证书只和域名绑定，
+            和网页控制台使用哪个端口（包括内网穿透的其他端口）无关；申请时只需要让
+            公网 80 端口能从外部访问到本机的“验证端口”。如果是 frp/路由器暴露，
+            增加一条“公网 80 → 本机验证端口”的映射即可；公网 80 被占用时可以改用手动证书。
           </n-alert>
           <div class="input-with-button" style="align-items: center">
             <n-button type="primary" :loading="applyingCert" @click="applyCertificate">

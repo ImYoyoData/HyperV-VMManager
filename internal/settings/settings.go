@@ -44,6 +44,9 @@ type WebConfig struct {
 	TLSCertFile     string `json:"tlsCertFile"`
 	TLSKeyFile      string `json:"tlsKeyFile"`
 	TLSDirectoryURL string `json:"tlsDirectoryUrl"`
+	// TLSChallengePort 是本机 HTTP-01 验证端口，默认 80。
+	// 通过内网穿透暴露时，把公网 80 映射到本机这个端口即可。
+	TLSChallengePort int `json:"tlsChallengePort"`
 }
 
 // TunnelConfig 是内置 frp 客户端（内网穿透）的配置。
@@ -522,6 +525,9 @@ func normalize(value Settings) Settings {
 	value.Web.TLSCertFile = strings.TrimSpace(value.Web.TLSCertFile)
 	value.Web.TLSKeyFile = strings.TrimSpace(value.Web.TLSKeyFile)
 	value.Web.TLSDirectoryURL = strings.TrimSpace(value.Web.TLSDirectoryURL)
+	if value.Web.TLSChallengePort < 1 || value.Web.TLSChallengePort > 65535 {
+		value.Web.TLSChallengePort = 80
+	}
 
 	value.Tunnel.ServerAddr = strings.TrimSpace(value.Tunnel.ServerAddr)
 	value.Tunnel.User = strings.TrimSpace(value.Tunnel.User)

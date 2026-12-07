@@ -660,11 +660,12 @@ const webService = {
     }),
   // 一键申请免费证书（Let's Encrypt）。证书只写入服务端缓存，
   // 之后保存"启用 HTTPS"才会切换监听。
-  ApplyWebCertificate: (domain: string, email: string, directoryURL: string) =>
+  ApplyWebCertificate: (domain: string, email: string, directoryURL: string, challengePort: number) =>
     postJSON<WebCertificateInfo>("/web/tls/apply", {
       domain,
       email,
       directoryUrl: directoryURL,
+      challengePort,
     }),
 
   ListAPIKeys: () => webFetch<APIKey[]>("/apikeys"),

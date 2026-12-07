@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	appVersion   = "0.14.1"
+	appVersion   = "0.14.2"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -1072,7 +1072,8 @@ func webTLSEqual(a, b settings.WebConfig) bool {
 		a.TLSEmail == b.TLSEmail &&
 		a.TLSCertFile == b.TLSCertFile &&
 		a.TLSKeyFile == b.TLSKeyFile &&
-		a.TLSDirectoryURL == b.TLSDirectoryURL
+		a.TLSDirectoryURL == b.TLSDirectoryURL &&
+		a.TLSChallengePort == b.TLSChallengePort
 }
 
 func webAuthEqual(a, b settings.Settings) bool {
@@ -1242,14 +1243,15 @@ func (s *HyperVService) webConfig(value settings.Settings) httpapi.Config {
 		Password:      value.Web.Password,
 		APIKeys:       value.APIKeys,
 		TLS: httpapi.TLSConfig{
-			Enabled:      value.Web.TLSEnabled,
-			Mode:         value.Web.TLSMode,
-			Domain:       value.Web.TLSDomain,
-			Email:        value.Web.TLSEmail,
-			CertFile:     value.Web.TLSCertFile,
-			KeyFile:      value.Web.TLSKeyFile,
-			DirectoryURL: value.Web.TLSDirectoryURL,
-			CacheDir:     filepath.Join(s.settings.DataDir(), "certs"),
+			Enabled:       value.Web.TLSEnabled,
+			Mode:          value.Web.TLSMode,
+			Domain:        value.Web.TLSDomain,
+			Email:         value.Web.TLSEmail,
+			CertFile:      value.Web.TLSCertFile,
+			KeyFile:       value.Web.TLSKeyFile,
+			DirectoryURL:  value.Web.TLSDirectoryURL,
+			CacheDir:      filepath.Join(s.settings.DataDir(), "certs"),
+			ChallengePort: value.Web.TLSChallengePort,
 		},
 	}
 }
@@ -1334,15 +1336,16 @@ type WebCertificateInfo struct {
 
 // ApplyWebCertificate 为网页控制台申请/续期 Let's Encrypt 证书。
 // 只申请并保存证书，不会自动切换监听；调用方保存设置后才启用 HTTPS。
-func (s *HyperVService) ApplyWebCertificate(domain, email, directoryURL string) (*WebCertificateInfo, error) {
+func (s *HyperVService) ApplyWebCertificate(domain, email, directoryURL string, challengePort int) (*WebCertificateInfo, error) {
 	if s.api == nil {
 		return nil, errors.New("网页服务未初始化")
 	}
 	info, err := s.api.ObtainCertificate(context.Background(), httpapi.CertificateRequest{
-		Domain:       domain,
-		Email:        email,
-		DirectoryURL: directoryURL,
-		CacheDir:     filepath.Join(s.settings.DataDir(), "certs"),
+		Domain:        domain,
+		Email:         email,
+		DirectoryURL:  directoryURL,
+		ChallengePort: challengePort,
+		CacheDir:      filepath.Join(s.settings.DataDir(), "certs"),
 	})
 	if err != nil {
 		return nil, err
