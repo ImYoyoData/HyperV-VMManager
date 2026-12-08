@@ -934,6 +934,17 @@ func (s *Server) routes() http.Handler {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
+		// 只拿到 IP 不代表 3389 真的在监听：虚拟机可能在启动、远程桌面被关闭，
+		// 或者防火墙拦截。先做一次短 TCP 探测，把“握手到一半超时”变成可读原因。
+		conn, dialErr := net.DialTimeout("tcp", address, 3*time.Second)
+		if dialErr != nil {
+			writeError(w, http.StatusConflict, fmt.Errorf(
+				"虚拟机正在运行，但远程桌面端口 %s 不可达：%v。请确认虚拟机内的“远程桌面”已开启，且防火墙允许 3389 端口",
+				address, dialErr,
+			))
+			return
+		}
+		_ = conn.Close()
 		writeJSON(w, http.StatusOK, map[string]any{"address": address, "port": 3389})
 	})
 	// 远程桌面延迟：对虚拟机 3389 做一次短 TCP 连接测量。

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -51,8 +52,16 @@ func Relay(ws *websocket.Conn, target Target) error {
 			// 以便浏览器端显示可读的错误。
 			code = ErrorTargetUnreachable
 		}
-		_ = ws.Write(ctx, websocket.MessageBinary, EncodeError(code, 502))
-		_ = ws.Close(websocket.StatusInternalError, err.Error())
+		if strings.Contains(strings.ToLower(err.Error()), "tls") {
+			code = ErrorTLSHandshake
+		}
+		// 握手超时会让上面的 ctx 过期；写错误 PDU 必须换一个短超时，
+		// 否则 ws.Write 立即失败，浏览器只能看到连接被关闭，报
+		// “read RDCleanPath request: not enough bytes”这种无意义的错误。
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = ws.Write(writeCtx, websocket.MessageBinary, EncodeError(code, 502))
+		writeCancel()
+		_ = ws.Close(websocket.StatusInternalError, "远程桌面握手失败")
 		return err
 	}
 	defer upstream.Close()
@@ -62,8 +71,13 @@ func Relay(ws *websocket.Conn, target Target) error {
 		_ = ws.Close(websocket.StatusInternalError, err.Error())
 		return err
 	}
-	if err := ws.Write(ctx, websocket.MessageBinary, response); err != nil {
-		return err
+	// 握手成功也可能刚好用掉大部分超时；响应必须用一个独立超时写完，
+	// 否则写一半被取消，浏览器只会看到 “not enough bytes”。
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	writeErr := ws.Write(writeCtx, websocket.MessageBinary, response)
+	writeCancel()
+	if writeErr != nil {
+		return writeErr
 	}
 
 	// 中转阶段不设总超时：桌面会话可能持续很久。连接是否还活着由

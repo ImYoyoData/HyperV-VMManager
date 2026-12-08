@@ -407,6 +407,9 @@ function describeIronError(err: unknown): string {
     .filter(Boolean)
     .pop();
   if (hint) {
+    if (/not enough bytes|RDCleanPath request/i.test(hint)) {
+      return "远程桌面握手没有完成：管理服务在返回结果前断开了连接。通常是虚拟机的 3389 端口暂时不可达或握手超时；请确认虚拟机内“远程桌面”已开启、防火墙放行 3389，然后重试。";
+    }
     if (/tls|handshake/i.test(hint)) {
       return "与虚拟机的 TLS 握手失败，请确认虚拟机内已开启远程桌面并允许网络级身份验证。";
     }
