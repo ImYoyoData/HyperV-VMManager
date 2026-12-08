@@ -243,6 +243,14 @@ type CloneRequest struct {
 	InheritSource bool `json:"inheritSource,omitempty"`
 }
 
+// ReplaceDisksRequest 用源虚拟机的硬盘文件覆盖目标虚拟机。
+// 目标虚拟机的配置（名称、内存、网络等）保持不变，只替换虚拟硬盘内容。
+type ReplaceDisksRequest struct {
+	SourceName     string `json:"sourceName"`
+	TargetName     string `json:"targetName"`
+	DeleteOldDisks bool   `json:"deleteOldDisks"`
+}
+
 // CreateRequest 对应新建虚拟机向导的完整参数。
 type CreateRequest struct {
 	Name                 string        `json:"name"`

@@ -13,6 +13,7 @@ import type {
   HostCapacity,
   CreateRequest,
   CloneRequest,
+  ReplaceDisksRequest,
   EditRequest,
   CreateSwitchRequest,
   MemoryOptions,
@@ -79,6 +80,7 @@ export type {
   PortForwardStatus,
   CreateRequest,
   CloneRequest,
+  ReplaceDisksRequest,
   EditRequest,
   CreateSwitchRequest,
   MemoryOptions,
@@ -670,6 +672,11 @@ const webService = {
     }),
   SubmitClone: (req: CloneRequest) =>
     webFetch<Task>(`/vms/${segment(req.sourceName)}/clone`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  SubmitReplaceDisks: (req: ReplaceDisksRequest) =>
+    webFetch<Task>(`/vms/${segment(req.targetName)}/replace-disks`, {
       method: "POST",
       body: JSON.stringify(req),
     }),

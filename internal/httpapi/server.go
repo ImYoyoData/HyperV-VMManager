@@ -185,6 +185,7 @@ type Backend interface {
 
 	SubmitCreate(req hyperv.CreateRequest) (*tasks.Task, error)
 	SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error)
+	SubmitReplaceDisks(req hyperv.ReplaceDisksRequest) (*tasks.Task, error)
 	SubmitEdit(name string, req hyperv.EditRequest) (*tasks.Task, error)
 	SubmitDelete(name string, deleteFiles bool) (*tasks.Task, error)
 	SubmitPower(name string, action string) (*tasks.Task, error)
@@ -1085,6 +1086,7 @@ func (s *Server) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /api/v1/vms", s.handleCreateVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/clone", s.handleCloneVM)
+	mux.HandleFunc("POST /api/v1/vms/{name}/replace-disks", s.handleReplaceDisks)
 	mux.HandleFunc("PATCH /api/v1/vms/{name}", s.handleEditVM)
 	mux.HandleFunc("DELETE /api/v1/vms/{name}", s.handleDeleteVM)
 	mux.HandleFunc("POST /api/v1/vms/{name}/power", s.handlePower)
@@ -1873,6 +1875,22 @@ func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request) {
 	}
 	req.SourceName = r.PathValue("name")
 	task, err := s.backend.SubmitClone(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeAccepted(w, task)
+}
+
+// handleReplaceDisks 用请求体里的源虚拟机硬盘覆盖路径里的目标虚拟机。
+func (s *Server) handleReplaceDisks(w http.ResponseWriter, r *http.Request) {
+	var req hyperv.ReplaceDisksRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	req.TargetName = r.PathValue("name")
+	task, err := s.backend.SubmitReplaceDisks(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

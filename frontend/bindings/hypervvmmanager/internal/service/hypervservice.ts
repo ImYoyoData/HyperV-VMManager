@@ -775,6 +775,13 @@ export function SubmitPower(name: string, action: string): $CancellablePromise<t
 }
 
 /**
+ * SubmitReplaceDisks 提交“用源虚拟机的硬盘覆盖目标虚拟机”的任务。
+ */
+export function SubmitReplaceDisks(req: hyperv$0.ReplaceDisksRequest): $CancellablePromise<tasks$0.Task | null> {
+    return $Call.ByID(398248560, req);
+}
+
+/**
  * SuggestCloneDirectory 返回适合存放克隆机的目录（源虚拟机的同级目录）。
  * 不能返回源虚拟机自己的目录，否则克隆会落在源机目录内部，出现“套娃”。
  */

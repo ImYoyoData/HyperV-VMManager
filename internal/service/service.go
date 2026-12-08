@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,7 +35,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.4"
+	appVersion   = "0.16.5"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -126,6 +127,11 @@ type HyperVService struct {
 	switchCache  ttlCache[[]hyperv.VirtualSwitch]
 	adapterCache ttlCache[[]hyperv.HostNetworkAdapter]
 	natCache     ttlCache[[]hyperv.NATNetwork]
+
+	// 主机信息在启动、总览和容量计算里都会读取，短时间缓存避免重复查询。
+	hostInfoMu sync.Mutex
+	hostInfo   *hyperv.HostInfo
+	hostInfoAt time.Time
 }
 
 // summaryCall 用于合并并发的摘要查询；等待者共享同一次 PowerShell 结果。
@@ -305,6 +311,32 @@ func (s *HyperVService) cloneSourceLock(name string) *sync.Mutex {
 	return value.(*sync.Mutex)
 }
 
+// lockVMs 按名称排序后锁住多台虚拟机，避免两个操作互相等待对方持有的锁。
+func (s *HyperVService) lockVMs(names ...string) func() {
+	unique := make(map[string]*sync.Mutex, len(names))
+	keys := make([]string, 0, len(names))
+	for _, name := range names {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if _, ok := unique[key]; ok {
+			continue
+		}
+		unique[key] = s.cloneSourceLock(name)
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		unique[key].Lock()
+	}
+	return func() {
+		for i := len(keys) - 1; i >= 0; i-- {
+			unique[keys[i]].Unlock()
+		}
+	}
+}
+
 func (s *HyperVService) registerHandlers() {
 	s.queue.Register(tasks.KindClone, func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
 		var task cloneTaskPayload
@@ -324,6 +356,21 @@ func (s *HyperVService) registerHandlers() {
 			return nil, err
 		}
 		return map[string]any{"name": req.NewName, "host": task.HostID}, nil
+	})
+
+	s.queue.Register(tasks.KindReplaceDisks, func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
+		var req hyperv.ReplaceDisksRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			return nil, fmt.Errorf("任务参数无效: %w", err)
+		}
+		unlock := s.lockVMs(req.SourceName, req.TargetName)
+		defer unlock()
+		rep.Log("用 %s 的硬盘覆盖 %s（保留目标机配置）", req.SourceName, req.TargetName)
+		if err := s.client.ReplaceDisks(ctx, req, rep.Progress); err != nil {
+			return nil, err
+		}
+		s.invalidateVMSummaryCache()
+		return map[string]any{"name": req.TargetName, "source": req.SourceName}, nil
 	})
 
 	s.queue.Register(tasks.KindCreate, func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
@@ -459,9 +506,6 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 		bootstrap.API = s.api.Status()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
@@ -470,7 +514,7 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		info, err := s.currentClient().HostInfo(ctx)
+		info, err := s.GetHostInfo()
 		if err != nil {
 			bootstrap.HostError = err.Error()
 			return
@@ -497,9 +541,20 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 
 // GetHostInfo 读取主机信息。
 func (s *HyperVService) GetHostInfo() (*hyperv.HostInfo, error) {
+	s.hostInfoMu.Lock()
+	defer s.hostInfoMu.Unlock()
+	if s.hostInfo != nil && time.Since(s.hostInfoAt) < 3*time.Second {
+		return s.hostInfo, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	return s.currentClient().HostInfo(ctx)
+	info, err := s.currentClient().HostInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.hostInfo = info
+	s.hostInfoAt = time.Now()
+	return info, nil
 }
 
 // environmentCacheTTL 是环境检查结果的缓存时长。
@@ -618,7 +673,7 @@ func (s *HyperVService) GetHostCapacity() (*hyperv.HostCapacity, error) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		info, infoErr = client.HostInfo(ctx)
+		info, infoErr = s.GetHostInfo()
 	}()
 	go func() {
 		defer wg.Done()
@@ -754,6 +809,28 @@ func (s *HyperVService) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error
 	}
 	// 检查与入队在队列锁内原子完成，避免连点导致重复提交同名任务。
 	return s.queue.SubmitUnique(localHostID, tasks.KindClone, req.NewName, cloneTaskPayload{HostID: localHostID, Request: req})
+}
+
+// SubmitReplaceDisks 提交“用源虚拟机的硬盘覆盖目标虚拟机”的任务。
+func (s *HyperVService) SubmitReplaceDisks(req hyperv.ReplaceDisksRequest) (*tasks.Task, error) {
+	req.SourceName = strings.TrimSpace(req.SourceName)
+	req.TargetName = strings.TrimSpace(req.TargetName)
+	if req.SourceName == "" {
+		return nil, errors.New("请选择源虚拟机")
+	}
+	if req.TargetName == "" {
+		return nil, errors.New("目标虚拟机不能为空")
+	}
+	if err := hyperv.ValidateName(req.SourceName); err != nil {
+		return nil, fmt.Errorf("源虚拟机名称无效: %w", err)
+	}
+	if err := hyperv.ValidateName(req.TargetName); err != nil {
+		return nil, fmt.Errorf("目标虚拟机名称无效: %w", err)
+	}
+	if strings.EqualFold(req.SourceName, req.TargetName) {
+		return nil, errors.New("源虚拟机和目标虚拟机不能是同一台")
+	}
+	return s.queue.SubmitUnique(localHostID, tasks.KindReplaceDisks, req.TargetName, req)
 }
 
 // SubmitCreate 提交新建任务。

@@ -161,6 +161,8 @@ export function taskKindLabel(kind: string): string {
   switch (kind) {
     case "clone":
       return "克隆";
+    case "replace-disks":
+      return "覆盖硬盘";
     case "create":
       return "新建";
     case "edit":
@@ -180,6 +182,8 @@ export function taskKindTag(kind: string): TagType {
   switch (kind) {
     case "clone":
       return "primary";
+    case "replace-disks":
+      return "warning";
     case "create":
       return "success";
     case "edit":

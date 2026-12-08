@@ -730,6 +730,57 @@ const checkedOff = computed(() =>
   checkedVMs.value.filter((vm) => vm.state === "Off" || vm.state === "Saved")
 );
 
+// 批量删除需要输入“删除”二次确认，并且可以选择是否连带删除虚拟机文件目录。
+const showBatchDelete = ref(false);
+const batchDeleteFiles = ref(false);
+const batchDeleteConfirm = ref("");
+const batchDeleting = ref(false);
+const batchDeleteValid = computed(
+  () => checkedVMs.value.length > 0 && batchDeleteConfirm.value.trim() === "删除"
+);
+
+function openBatchDelete() {
+  if (checkedVMs.value.length === 0) return;
+  batchDeleteFiles.value = false;
+  batchDeleteConfirm.value = "";
+  showBatchDelete.value = true;
+}
+
+async function confirmBatchDelete() {
+  if (!batchDeleteValid.value || batchDeleting.value) return;
+  const targets = checkedVMs.value.slice();
+  batchDeleting.value = true;
+  const results = await Promise.allSettled(
+    targets.map((vm) => HyperVService.SubmitDelete(vm.name, batchDeleteFiles.value))
+  );
+  batchDeleting.value = false;
+  let submitted = 0;
+  const failures: string[] = [];
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      submitted += 1;
+    } else {
+      failures.push(`${targets[index].name}：${errorMessage(result.reason)}`);
+    }
+  });
+  void taskStore.fetch();
+  if (submitted > 0) {
+    showBatchDelete.value = false;
+    checkedNames.value = [];
+  }
+  if (failures.length === 0) {
+    message.success(`已提交 ${submitted} 个删除任务，可在任务队列查看进度`);
+  } else if (submitted === 0) {
+    message.error(`全部 ${failures.length} 台提交失败：${failures[0]}`);
+  } else {
+    message.warning(
+      `已提交 ${submitted} 个任务，${failures.length} 台失败：${failures[0]}${
+        failures.length > 1 ? " 等" : ""
+      }`
+    );
+  }
+}
+
 /** 批量提交电源操作：每台虚拟机一个独立任务，并行执行。 */
 async function batchPower(action: "start" | "stop") {
   const targets = action === "start" ? checkedOff.value : checkedRunning.value;
@@ -782,6 +833,65 @@ async function batchPower(action: "start" | "stop") {
   });
 }
 
+// ---------- 用其他虚拟机的磁盘覆盖目标机 ----------
+const showReplaceDisks = ref(false);
+const replaceTarget = ref<VM | null>(null);
+const replaceSourceName = ref("");
+const replaceDeleteOld = ref(false);
+const replaceSubmitting = ref(false);
+
+// 只列出关机、代数相同的其他虚拟机；硬盘数量/格式等更细的校验由任务执行。
+const replaceCandidates = computed(() => {
+  const target = replaceTarget.value;
+  if (!target) return [];
+  return vmStore.items.filter(
+    (vm) =>
+      vm.name !== target.name &&
+      vm.state === "Off" &&
+      vm.generation === target.generation
+  );
+});
+
+const replaceSourceOptions = computed(() =>
+  replaceCandidates.value.map((vm) => ({
+    label: `${vm.name}（第 ${vm.generation} 代）`,
+    value: vm.name,
+  }))
+);
+
+function openReplaceDisks(vm: VM) {
+  if (vm.state !== "Off") {
+    message.warning("请先关机，再覆盖虚拟机的硬盘");
+    return;
+  }
+  replaceTarget.value = vm;
+  replaceSourceName.value = "";
+  replaceDeleteOld.value = false;
+  showReplaceDisks.value = true;
+}
+
+async function confirmReplaceDisks() {
+  const target = replaceTarget.value;
+  if (!target || !replaceSourceName.value || replaceSubmitting.value) return;
+  replaceSubmitting.value = true;
+  try {
+    const task = await HyperVService.SubmitReplaceDisks({
+      sourceName: replaceSourceName.value,
+      targetName: target.name,
+      deleteOldDisks: replaceDeleteOld.value,
+    });
+    message.success(
+      `覆盖硬盘任务已提交${task ? `（${task.id}）` : ""}，可在任务队列查看进度`
+    );
+    showReplaceDisks.value = false;
+    void taskStore.fetch();
+  } catch (err) {
+    message.error(errorMessage(err));
+  } finally {
+    replaceSubmitting.value = false;
+  }
+}
+
 function actionOptions(vm: VM): DropdownOption[] {
   return [
     ...(consoleAvailable.value
@@ -790,6 +900,11 @@ function actionOptions(vm: VM): DropdownOption[] {
     {
       label: "编辑配置",
       key: "edit",
+    },
+    {
+      label: "用其他虚拟机的磁盘覆盖…（需先关机）",
+      key: "replace-disks",
+      disabled: vm.state !== "Off",
     },
     {
       label: "远程桌面账号",
@@ -831,6 +946,9 @@ async function handleAction(key: string, vm: VM) {
       return;
     case "edit":
       openEdit(vm);
+      return;
+    case "replace-disks":
+      openReplaceDisks(vm);
       return;
     case "credential":
       openCredential(vm);
@@ -1888,6 +2006,15 @@ async function restartElevated() {
       >
         批量关机{{ checkedRunning.length > 0 ? `（${checkedRunning.length}）` : "" }}
       </n-button>
+      <n-button
+        size="small"
+        type="error"
+        :loading="batchDeleting"
+        :disabled="checkedNames.length === 0"
+        @click="openBatchDelete"
+      >
+        批量删除{{ checkedNames.length > 0 ? `（${checkedNames.length}）` : "" }}
+      </n-button>
       <n-button size="small" quaternary @click="checkedNames = []">取消选择</n-button>
     </div>
   </transition>
@@ -2789,6 +2916,107 @@ async function restartElevated() {
       </n-space>
     </template>
   </n-modal>
+
+  <n-modal v-model:show="showBatchDelete" preset="card" title="批量删除虚拟机" style="width: 620px">
+    <div v-if="checkedVMs.length > 0">
+      <n-alert type="error" :show-icon="true" style="margin-bottom: 14px">
+        将删除 {{ checkedVMs.length }} 台虚拟机，删除操作不可撤销。运行中的虚拟机会先强制关机，未保存的数据会丢失。
+      </n-alert>
+      <div class="batch-delete-list">
+        <n-tag
+          v-for="vm in checkedVMs"
+          :key="vm.name"
+          size="small"
+          type="error"
+          :bordered="false"
+        >
+          {{ vm.name }}
+        </n-tag>
+      </div>
+      <n-alert
+        v-if="batchDeleteFiles"
+        type="error"
+        :show-icon="true"
+        style="margin-bottom: 10px; margin-top: 12px"
+      >
+        已勾选删除文件目录：这些虚拟机的虚拟硬盘、快照和配置文件都会被永久删除，无法恢复。
+      </n-alert>
+      <n-checkbox v-model:checked="batchDeleteFiles" style="margin-top: 12px">
+        同时删除虚拟机文件目录（不可恢复）
+      </n-checkbox>
+      <n-form label-placement="top" size="small" style="margin-top: 12px">
+        <n-form-item label="输入「删除」以确认">
+          <n-input v-model:value="batchDeleteConfirm" placeholder="删除" />
+        </n-form-item>
+      </n-form>
+    </div>
+    <template #footer>
+      <n-space justify="end">
+        <n-button size="small" :disabled="batchDeleting" @click="showBatchDelete = false">
+          取消
+        </n-button>
+        <n-button
+          size="small"
+          type="error"
+          :loading="batchDeleting"
+          :disabled="!batchDeleteValid || batchDeleting"
+          @click="confirmBatchDelete"
+        >
+          确认删除 {{ checkedVMs.length }} 台
+        </n-button>
+      </n-space>
+    </template>
+  </n-modal>
+
+  <n-modal
+    v-model:show="showReplaceDisks"
+    preset="card"
+    title="用其他虚拟机的磁盘覆盖"
+    style="width: 620px"
+  >
+    <div v-if="replaceTarget">
+      <n-alert type="warning" :show-icon="true" style="margin-bottom: 14px">
+        会用源虚拟机的硬盘文件覆盖「{{ replaceTarget.name }}」的硬盘，目标机的系统、软件和数据都会变成源机的。
+        两台虚拟机必须都已关机、代数相同、硬盘数量和格式一致，且目标机没有检查点。
+        覆盖完成后不要同时运行两台机器，避免客户机磁盘签名冲突。
+      </n-alert>
+      <n-form label-placement="top" size="small">
+        <n-form-item label="目标虚拟机（名称、内存、网络等配置保持不变）">
+          <n-input :value="replaceTarget.name" disabled />
+        </n-form-item>
+        <n-form-item label="用哪台虚拟机的硬盘覆盖">
+          <n-select
+            v-model:value="replaceSourceName"
+            :options="replaceSourceOptions"
+            filterable
+            placeholder="选择一台已关机、同代的其他虚拟机"
+          />
+        </n-form-item>
+        <n-alert v-if="replaceCandidates.length === 0" type="info" :show-icon="true">
+          没有可用的源虚拟机：需要另一台已关机、代数相同的虚拟机。
+        </n-alert>
+        <n-checkbox v-model:checked="replaceDeleteOld" style="margin-top: 8px">
+          覆盖成功后删除原来的硬盘备份文件（不可恢复）
+        </n-checkbox>
+      </n-form>
+    </div>
+    <template #footer>
+      <n-space justify="end">
+        <n-button size="small" :disabled="replaceSubmitting" @click="showReplaceDisks = false">
+          取消
+        </n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :loading="replaceSubmitting"
+          :disabled="!replaceSourceName || replaceSubmitting"
+          @click="confirmReplaceDisks"
+        >
+          开始覆盖
+        </n-button>
+      </n-space>
+    </template>
+  </n-modal>
 </template>
 
 <style scoped>
@@ -3258,6 +3486,15 @@ async function restartElevated() {
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--text-2);
+}
+
+.batch-delete-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 4px 0;
 }
 
 .mapping-arrow {

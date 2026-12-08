@@ -36,6 +36,7 @@ export type {
     NetworkAdapterUpdate,
     PartitionableGPU,
     RemoveNATStaticMappingRequest,
+    ReplaceDisksRequest,
     SecurityUpdate,
     VM,
     VMLatency,

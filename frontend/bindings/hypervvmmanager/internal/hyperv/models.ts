@@ -646,6 +646,16 @@ export interface RemoveNATStaticMappingRequest {
 }
 
 /**
+ * ReplaceDisksRequest 用源虚拟机的硬盘文件覆盖目标虚拟机。
+ * 目标虚拟机的配置（名称、内存、网络等）保持不变，只替换虚拟硬盘内容。
+ */
+export interface ReplaceDisksRequest {
+    "sourceName": string;
+    "targetName": string;
+    "deleteOldDisks": boolean;
+}
+
+/**
  * SecurityUpdate 是虚拟机安全与固件设置。
  */
 export interface SecurityUpdate {

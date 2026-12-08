@@ -289,6 +289,10 @@ func (f *fakeBackend) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error) 
 	return &tasks.Task{ID: "T-CLONE", Kind: "clone", Target: req.NewName, Status: "queued"}, nil
 }
 
+func (f *fakeBackend) SubmitReplaceDisks(req hyperv.ReplaceDisksRequest) (*tasks.Task, error) {
+	return &tasks.Task{ID: "T-REPLACE-DISKS", Kind: "replace-disks", Target: req.TargetName, Status: "queued"}, nil
+}
+
 func (f *fakeBackend) SubmitEdit(name string, req hyperv.EditRequest) (*tasks.Task, error) {
 	return &tasks.Task{ID: "T-EDIT", Kind: "edit", Target: name, Status: "queued"}, nil
 }

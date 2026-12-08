@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     编译 Hyper-V 网页控制台套壳（Windows）。
@@ -9,10 +9,10 @@
     没有安装也可以编译，只是 exe 使用默认图标。
 
 .EXAMPLE
-    .\shell\build.ps1 -Version 0.16.4
+    .\shell\build.ps1 -Version 0.16.5
 
 .EXAMPLE
-    .\shell\build.ps1 -Version 0.16.4 -Arch arm64 -Output dist
+    .\shell\build.ps1 -Version 0.16.5 -Arch arm64 -Output dist
 #>
 [CmdletBinding()]
 param(

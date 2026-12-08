@@ -18,12 +18,13 @@ const (
 
 // 任务类型。
 const (
-	KindClone      = "clone"
-	KindCreate     = "create"
-	KindEdit       = "edit"
-	KindDelete     = "delete"
-	KindPower      = "power"
-	KindCheckpoint = "checkpoint"
+	KindClone        = "clone"
+	KindReplaceDisks = "replace-disks"
+	KindCreate       = "create"
+	KindEdit         = "edit"
+	KindDelete       = "delete"
+	KindPower        = "power"
+	KindCheckpoint   = "checkpoint"
 )
 
 // TaskLog 是一条任务日志。
@@ -72,6 +73,8 @@ func KindLabel(kind string) string {
 	switch kind {
 	case KindClone:
 		return "克隆虚拟机"
+	case KindReplaceDisks:
+		return "覆盖硬盘"
 	case KindCreate:
 		return "新建虚拟机"
 	case KindEdit:
