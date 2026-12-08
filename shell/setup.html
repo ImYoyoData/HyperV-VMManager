@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>设置服务器地址</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e1014;
+        --panel: #171b22;
+        --border: #2a313c;
+        --text: #e8edf5;
+        --muted: #8b95a5;
+        --primary: #4f8cff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.6 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        width: 100%;
+        max-width: 430px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 24px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 17px;
+        font-weight: 600;
+      }
+      .sub {
+        margin: 0 0 18px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      label {
+        display: block;
+        margin-bottom: 6px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      input[type="url"] {
+        width: 100%;
+        height: 38px;
+        padding: 0 11px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #0f1319;
+        color: var(--text);
+        font-size: 13px;
+        outline: none;
+      }
+      input[type="url"]:focus { border-color: var(--primary); }
+      .note {
+        margin: 14px 0 18px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: #121a2a;
+        border: 1px solid #223453;
+        color: #9fbbf0;
+        font-size: 11.5px;
+        line-height: 1.7;
+      }
+      .error {
+        min-height: 18px;
+        color: #ef6464;
+        font-size: 12px;
+        margin-top: 6px;
+      }
+      .actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      button {
+        height: 34px;
+        padding: 0 16px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--text);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button.primary {
+        border-color: var(--primary);
+        background: var(--primary);
+        color: #fff;
+        font-weight: 600;
+      }
+      button:disabled { opacity: 0.6; cursor: default; }
+      .version {
+        margin-top: 14px;
+        text-align: right;
+        color: var(--muted);
+        font-size: 10.5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Hyper-V 控制台</h1>
+      <p class="sub">首次使用请填写网页控制台的地址，之后启动会自动打开，并可随时在「服务器」菜单中修改。</p>
+      <label for="url">服务器地址</label>
+      <input id="url" type="url" spellcheck="false" placeholder="https://vmm.example.com:17890" autofocus />
+      <div class="note">
+        套壳会接受自签名 HTTPS 证书，只应该连接你自己管理的 Hyper-V 控制台。地址支持 http:// 或 https://。
+      </div>
+      <div id="error" class="error"></div>
+      <div class="actions">
+        <button id="cancel">取消</button>
+        <button id="save" class="primary">保存并连接</button>
+      </div>
+      <div id="version" class="version"></div>
+    </div>
+    <script src="setup.js"></script>
+  </body>
+</html>

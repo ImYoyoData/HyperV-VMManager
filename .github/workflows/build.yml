@@ -123,10 +123,96 @@ jobs:
           path: dist/tunnelserver/hv-tunnelserver-*
           if-no-files-found: error
 
+  shell-windows:
+    name: Build console shell (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: shell/package-lock.json
+
+      - name: Sync shell version
+        shell: pwsh
+        run: |
+          $VERSION = (Select-String -Path build/config.yml -Pattern 'version:\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $VERSION) { throw "无法从 build/config.yml 读取版本号" }
+          Push-Location shell
+          npm version $VERSION --no-git-tag-version --allow-same-version
+          Pop-Location
+          Write-Host "Shell version: $VERSION"
+
+      - name: Install shell dependencies
+        working-directory: shell
+        run: npm ci
+
+      - name: Build Windows shell
+        working-directory: shell
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:win
+
+      - name: Upload console shell artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hv-console-shell-windows
+          path: shell/dist/*.exe
+          if-no-files-found: error
+
+  shell-macos:
+    name: Build console shell (macOS)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: shell/package-lock.json
+
+      - name: Sync shell version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' build/config.yml | head -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "无法从 build/config.yml 读取版本号" >&2
+            exit 1
+          fi
+          cd shell
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          echo "Shell version: $VERSION"
+
+      - name: Install shell dependencies
+        working-directory: shell
+        run: npm ci
+
+      - name: Build macOS shell
+        working-directory: shell
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:mac
+
+      - name: Upload console shell artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hv-console-shell-macos
+          path: shell/dist/*.zip
+          if-no-files-found: error
+
   release:
     name: Publish release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [build, tunnelserver]
+    needs: [build, tunnelserver, shell-windows, shell-macos]
     runs-on: ubuntu-latest
 
     steps:
@@ -176,7 +262,16 @@ jobs:
           | `hv-tunnelserver-linux-arm64` | 内网穿透服务端 | Linux ARM64 服务器 |
           | `hv-tunnelserver-windows-amd64.exe` | 内网穿透服务端 | Windows x64 服务器 |
           | `hv-tunnelserver-windows-arm64.exe` | 内网穿透服务端 | Windows ARM64 服务器 |
-          | `promo.mp4` | 产品宣传片 | 两分钟 1080p 浅色主题宣传片 |
+          | `HyperV-Console-Shell-*-x64.exe` | 控制台套壳（Windows） | 首次输入网页控制台地址，之后自动打开 |
+          | `HyperV-Console-Shell-*-x64.zip` / `*-arm64.zip` | 控制台套壳（macOS） | 解压后打开应用，可连接自签名 HTTPS |
+
+          ### 控制台套壳
+
+          - 不想在浏览器里反复输入地址，或桌面端 WebView2 无法跳过自签名 HTTPS 证书时使用。
+          - 首次启动会要求填写网页控制台地址（例如 `https://vmm.example.com:17890`），保存后会记住；
+            之后每次打开都自动加载该地址，可在菜单「服务器 → 更改服务器地址…」中随时修改。
+          - Windows 下载后直接运行；macOS 版本未签名，首次打开请右键选择「打开」。
+          - 套壳会接受自签名证书，请只连接你自己管理的 Hyper-V 控制台。
 
           ### 桌面主程序
 
@@ -198,7 +293,7 @@ jobs:
 
           - 旧版本的远程主机配置文件 `hosts.json` 不再读取或写入，可以安全删除。
           - 旧版的默认 frps 连接会自动迁移为普通独立穿透配置。
-          - 网页服务端重启后，旧的网页登录会话会失效，需要重新登录并完成滑块验证。
+          - 网页服务端重启后，0.15.0 起的双 token 登录会话会保留；从更早版本升级时需要重新登录一次。
           EOF
 
       - name: Create or update release
@@ -210,8 +305,8 @@ jobs:
           files: |
             artifacts/HyperV-VMManager-*.exe
             artifacts/hv-tunnelserver-*
-            promo-video/promo.mp4
-            promo-video/poster.jpg
+            artifacts/HyperV-Console-Shell-*.exe
+            artifacts/HyperV-Console-Shell-*.zip
           generate_release_notes: false
           fail_on_unmatched_files: true
         env:

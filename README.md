@@ -9,11 +9,6 @@
 > Wails v3 + Go + Vue 3 + Naive UI
 > 仓库：<https://github.com/ImYoyoData/HyperV-VMManager>
 > 更新日志：<https://github.com/ImYoyoData/HyperV-VMManager/blob/main/CHANGELOG.md>
-> 两分钟产品宣传片（浅色主题）
-
-[![Hyper-V 虚拟机管理助手 · 两分钟宣传片（点击播放）](promo-video/preview.gif)](https://cdn.jsdelivr.net/gh/ImYoyoData/HyperV-VMManager@main/promo-video/promo-web-720p.mp4)
-
-点击动图在浏览器中播放 720p 预览（2 分钟，含旁白）。完整 1080p 文件见 [`promo-video/promo.mp4`](promo-video/promo.mp4)。
 
 ## 为什么做这个
 
@@ -120,6 +115,16 @@
   证书没准备好时服务端会继续使用 HTTP，并在设置页显示原因，不会把控制台切到打不开的地址。
 - 默认只监听本机；如需公网访问，请启用 HTTPS 或配合反向代理 / 内网穿透，不要直接暴露明文端口。
 - 端口转发、内网穿透配置和 API Key 管理在网页端与桌面端通用；VMConnect、打开本机管理工具这类必须依赖桌面进程的操作会在网页端直接隐藏。
+
+### 控制台套壳（Windows / macOS）
+
+Release 里额外提供两个轻量套壳（`HyperV-Console-Shell-*`）：
+
+- 首次启动填写网页控制台地址（例如 `https://vmm.example.com:17890`），保存后记住；
+  之后每次打开都会自动加载该地址，可在菜单「服务器 → 更改服务器地址…」中修改。
+- 使用 Electron/Chromium 加载网页，明确接受自签名 HTTPS 证书，解决桌面端 WebView2/WKWebView
+  无法跳过证书错误的问题；请只连接你自己管理的控制台。
+- Windows 下载后直接运行；macOS 版本未签名，首次打开请右键选择「打开」。
 
 ### 浏览器远程桌面（无需安装客户端）
 
@@ -368,7 +373,7 @@ internal/tunnel/              frpc 客户端封装、粘贴配置解析、自建
 internal/httpapi/             内置网页控制台 / HTTP API / 登录会话 / 滑块验证
 internal/settings/            设置读写与迁移
 tunnelserver/                 独立的内网穿透服务端（frps 封装 + 检测接口）
-promo-video/                  两分钟宣传片工程（HTML/JS 逐帧渲染，含提示词、成片与封面）
+shell/                        Windows / macOS 网页控制台套壳（Electron）
 frontend/src/pages/           总览、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
 docs/architecture.md          总体设计与 API
 docs/roadmap.md               端口映射、网页访问、内网穿透设计
@@ -386,7 +391,8 @@ docs/roadmap.md               端口映射、网页访问、内网穿透设计
 ## CI / 发布
 
 - 推送到 `dev`：构建 Windows x64 / ARM64 / x86，不发布。
-- 推送到 `main`：构建三个架构，并按 `build/config.yml` 版本号创建 GitHub Release；同时构建 Linux/Windows 的 `hv-tunnelserver` 服务端并附带到 Release。
+- 推送到 `main`：构建三个架构，并按 `build/config.yml` 版本号创建 GitHub Release；同时构建 Linux/Windows 的 `hv-tunnelserver` 服务端和 Windows/macOS 的控制台套壳并附带到 Release。
+- 控制台套壳的源码在 `shell/`，本地构建 Windows 版：`cd shell && npm ci && npm run dist:win`；macOS 版需要在 macOS 上执行 `npm run dist:mac`。
 - 详见 `.github/workflows/build.yml`。
 
 ## 许可
