@@ -93,6 +93,9 @@ let unbindInput: (() => void) | null = null;
 // 拖入/发送文件后，虚拟机剪贴板里是文件列表：下一次 Ctrl+V 要原样送进虚拟机，
 // 而不是被页面的本机剪贴板粘贴逻辑吞掉。
 const rdpPasteState = { forwardNextPaste: false };
+// 等待 paste 事件的兜底转发，以及文件列表的自动粘贴定时器。
+let pasteFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+let autoPasteTimer: ReturnType<typeof setTimeout> | undefined;
 let unsubscribeWasmProgress: (() => void) | null = null;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 let clipboardTimer: ReturnType<typeof setInterval> | undefined;
@@ -278,7 +281,26 @@ async function connect() {
 
   unbindInput?.();
   rdpPasteState.forwardNextPaste = false;
-  unbindInput = bindInput(canvas.value, () => session, () => rdpPasteState.forwardNextPaste);
+  cancelPasteFallback();
+  cancelAutoPaste();
+  unbindInput = bindInput(
+    canvas.value,
+    () => session,
+    () => {
+      if (rdpPasteState.forwardNextPaste) {
+        // 用户手动按 Ctrl+V 时优先走手动粘贴，取消已经排队的自动粘贴，避免粘贴两次。
+        rdpPasteState.forwardNextPaste = false;
+        cancelAutoPaste();
+        return true;
+      }
+      if (!clipboardSync.value) return true;
+      // 非 HTTPS/localhost 读不到本机剪贴板，页面里的 paste 事件无法可靠区分
+      // “本机内容”和“虚拟机自己复制的内容”。这时直接把 Ctrl+V 交给虚拟机，
+      // 保证虚拟机内部的复制粘贴可用；本机→虚拟机的文字同步需要 HTTPS。
+      return !clipboardReadable.value;
+    },
+    schedulePasteFallback
+  );
 
   try {
     if (minimized.value) emit("restore");
@@ -399,6 +421,8 @@ function disconnect() {
   session = null;
   connected.value = false;
   rdpPasteState.forwardNextPaste = false;
+  cancelPasteFallback();
+  cancelAutoPaste();
   if (handle) {
     handle.releaseInputs();
     handle.close();
@@ -629,6 +653,33 @@ async function pingManagementServer(): Promise<void> {
 }
 
 // ---------- 文件传输 ----------
+function schedulePasteFallback() {
+  if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
+  const target = session;
+  if (!target) return;
+  // 浏览器会先触发 paste 事件：本机有内容时由 onPaste 处理并取消这里；
+  // 如果本机剪贴板为空（比如在虚拟机里复制后再粘贴），160ms 后把 Ctrl+V
+  // 补发给虚拟机，让虚拟机使用它自己的剪贴板。
+  pasteFallbackTimer = window.setTimeout(() => {
+    pasteFallbackTimer = undefined;
+    if (session === target) sendPasteShortcut(target);
+  }, 160);
+}
+
+function cancelPasteFallback() {
+  if (pasteFallbackTimer) {
+    clearTimeout(pasteFallbackTimer);
+    pasteFallbackTimer = undefined;
+  }
+}
+
+function cancelAutoPaste() {
+  if (autoPasteTimer) {
+    clearTimeout(autoPasteTimer);
+    autoPasteTimer = undefined;
+  }
+}
+
 function uploadFiles(files: File[], fromLocalPaste = false) {
   if (!files.length) return;
   if (!session) {
@@ -645,9 +696,13 @@ function uploadFiles(files: File[], fromLocalPaste = false) {
       `已发送 ${count} 个文件到虚拟机，正在粘贴到当前窗口；如果焦点不在目标文件夹，请在虚拟机里按 Ctrl+V。`,
       { duration: 6000 }
     );
-    // 文件列表走 CLIPRDR，需要一点时间让虚拟机更新剪贴板；随后补发 Ctrl+V，
-    // 这样“拖进去松手”就会直接粘贴到虚拟机当前焦点（桌面或资源管理器）。
-    window.setTimeout(() => {
+    // 文件列表走 CLIPRDR，需要一点时间让虚拟机更新剪贴板；随后自动补发
+    // Ctrl+V，让“拖进去松手”直接粘贴到虚拟机当前焦点。用户手动按 Ctrl+V
+    // 会取消这次自动粘贴，避免粘贴两次。
+    cancelAutoPaste();
+    autoPasteTimer = window.setTimeout(() => {
+      autoPasteTimer = undefined;
+      rdpPasteState.forwardNextPaste = false;
       if (session === target) sendPasteShortcut(target);
     }, fromLocalPaste ? 150 : 350);
   } catch (err) {
@@ -725,6 +780,7 @@ function onPaste(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files ?? []);
   if (files.length) {
     event.preventDefault();
+    cancelPasteFallback();
     uploadFiles(files, true);
     return;
   }
@@ -733,6 +789,7 @@ function onPaste(event: ClipboardEvent) {
   const text = event.clipboardData?.getData("text/plain") ?? "";
   if (!text || !session) return;
   event.preventDefault();
+  cancelPasteFallback();
   // 本机文本即将覆盖虚拟机剪贴板，之后 Ctrl+V 不再走文件列表。
   rdpPasteState.forwardNextPaste = false;
   const target = session;
@@ -844,6 +901,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disconnect();
+  cancelPasteFallback();
+  cancelAutoPaste();
   window.removeEventListener("dragenter", onGlobalDragEnter, true);
   window.removeEventListener("dragover", onGlobalDragOver, true);
   window.removeEventListener("dragleave", onGlobalDragLeave, true);

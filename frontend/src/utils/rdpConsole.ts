@@ -461,7 +461,8 @@ const SCANCODES: Record<string, number> = {
 export function bindInput(
   canvas: HTMLCanvasElement,
   handle: () => RdpSessionHandle | null,
-  forwardPaste?: () => boolean
+  forwardPaste?: () => boolean,
+  onLocalPaste?: () => void
 ): () => void {
   const send = (event: DeviceEvent) => {
     const active = handle();
@@ -488,6 +489,9 @@ export function bindInput(
       if (!forwardPaste?.()) {
         // 本机剪贴板里有内容时交给页面里的 paste 事件处理：
         // 这样可以拿到本机文件并走 CLIPRDR，也能在非 HTTPS 下可靠地粘贴文字。
+        // 同时通知页面安排一次兜底转发：如果 paste 事件是空的（例如在虚拟机里
+        // 复制文本后再粘贴），稍后把 Ctrl+V 补发给虚拟机，避免快捷键失效。
+        onLocalPaste?.();
         return;
       }
       pasteForwardActive = true;
