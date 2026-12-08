@@ -73,6 +73,9 @@ param(
     # 跳过 Wails 绑定生成。
     [switch]$SkipBindings,
 
+    # 跳过 Windows 控制台套壳编译。
+    [switch]$SkipShell,
+
     # 调试构建：保留控制台窗口和调试符号。
     [switch]$DebugBuild
 )
@@ -385,6 +388,37 @@ try {
         $env:CGO_ENABLED = $oldCGO
     }
 
+    # ---------- 4.5 Windows 控制台套壳 ----------
+    # 套壳用 Wails v3（WebView2）实现，只编译 Windows；macOS 版本由 CI 在
+    # macOS runner 上编译（需要 cgo 和 Xcode 工具链）。
+    $shellLabel = "未构建"
+    if ($SkipShell) {
+        Write-Step "跳过 Windows 控制台套壳（-SkipShell）"
+        $shellLabel = "跳过（-SkipShell）"
+    }
+    elseif (-not $buildDesktop) {
+        Write-Step "跳过 Windows 控制台套壳（本次未编译桌面版）"
+        $shellLabel = "未构建（本次未编译桌面版）"
+    }
+    else {
+        Write-Step "编译 Windows 控制台套壳"
+        $shellScript = Join-Path $ProjectRoot "shell\build.ps1"
+        if (-not (Test-Path $shellScript)) {
+            Write-Warn "缺少 shell/build.ps1，跳过控制台套壳。"
+            $shellLabel = "跳过（缺少套壳工程）"
+        }
+        else {
+            & $shellScript -Version $Version -Arch $Arch -Output $VersionDir
+            $archLabel = if ($Arch -eq "amd64") { "x64" } else { $Arch }
+            $shellTarget = Join-Path $VersionDir "HyperV-Console-Shell-$Version-Windows-$archLabel.exe"
+            if (-not (Test-Path $shellTarget)) {
+                throw "套壳构建完成，但没有找到 $shellTarget。"
+            }
+            $shellLabel = Split-Path $shellTarget -Leaf
+            Write-Ok "控制台套壳：$shellTarget"
+        }
+    }
+
     # ---------- 5. 说明文件与校验和 ----------
     Write-Step "写入构建信息"
     $commit = "unknown"
@@ -419,6 +453,7 @@ Git 提交    : $commit
 Go 版本     : $goVersion
 桌面程序    : $desktopLabel
 服务器程序  : $serverLabel
+控制台套壳  : $shellLabel
 构建目录    : $VersionDir
 "@
     $buildInfoPath = Join-Path $VersionDir "BUILD-INFO.txt"

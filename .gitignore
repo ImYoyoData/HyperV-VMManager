@@ -10,7 +10,6 @@ frontend/node_modules
 # 本地测试与打包产物
 .test-appdata/
 /dist/
-shell/node_modules/
 shell/dist/
 
 # 临时测试目录

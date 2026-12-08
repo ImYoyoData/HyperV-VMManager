@@ -122,9 +122,16 @@ Release 里额外提供两个轻量套壳（`HyperV-Console-Shell-*`）：
 
 - 首次启动填写网页控制台地址（例如 `https://vmm.example.com:17890`），保存后记住；
   之后每次打开都会自动加载该地址，可在菜单「服务器 → 更改服务器地址…」中修改。
-- 使用 Electron/Chromium 加载网页，明确接受自签名 HTTPS 证书，解决桌面端 WebView2/WKWebView
-  无法跳过证书错误的问题；请只连接你自己管理的控制台。
-- Windows 下载后直接运行；macOS 版本未签名，首次打开请右键选择「打开」。
+- 使用系统自带 WebView 实现（Windows WebView2、macOS WKWebView），安装包约 12 MB，
+  不再打包 Chromium，也不需要额外运行时。
+- 套壳在本机 `127.0.0.1` 启动一个反向代理，由 Go 负责连接远程控制台并接受自签名证书，
+  浏览器只访问本机 HTTP 地址。因此自签名 HTTPS、内网穿透的非 443 端口都能直接使用，
+  剪贴板、全屏、通知等网页能力也不会受混合内容限制；登录 Cookie 在套壳重启后仍然有效。
+- Windows 下载 `*-Windows-x64.exe` 直接运行；macOS 下载 `*-macOS-x64.dmg` 或
+  `*-macOS-arm64.dmg`，打开后把应用拖进 Applications。macOS 版本未签名，首次打开
+  请右键选择「打开」；若提示已损坏，执行
+  `xattr -cr "/Applications/Hyper-V 控制台.app"`。
+- 请只连接你自己管理的 Hyper-V 控制台。
 
 ### 浏览器远程桌面（无需安装客户端）
 
@@ -373,7 +380,7 @@ internal/tunnel/              frpc 客户端封装、粘贴配置解析、自建
 internal/httpapi/             内置网页控制台 / HTTP API / 登录会话 / 滑块验证
 internal/settings/            设置读写与迁移
 tunnelserver/                 独立的内网穿透服务端（frps 封装 + 检测接口）
-shell/                        Windows / macOS 网页控制台套壳（Electron）
+shell/                        Windows / macOS 网页控制台套壳（Wails + 本机反向代理）
 frontend/src/pages/           总览、虚拟机、新建、克隆、任务、网络、端口转发、内网穿透、主机、设置、环境、API 文档
 docs/architecture.md          总体设计与 API
 docs/roadmap.md               端口映射、网页访问、内网穿透设计
@@ -392,7 +399,7 @@ docs/roadmap.md               端口映射、网页访问、内网穿透设计
 
 - 推送到 `dev`：构建 Windows x64 / ARM64 / x86，不发布。
 - 推送到 `main`：构建三个架构，并按 `build/config.yml` 版本号创建 GitHub Release；同时构建 Linux/Windows 的 `hv-tunnelserver` 服务端和 Windows/macOS 的控制台套壳并附带到 Release。
-- 控制台套壳的源码在 `shell/`，本地构建 Windows 版：`cd shell && npm ci && npm run dist:win`；macOS 版需要在 macOS 上执行 `npm run dist:mac`。
+- 控制台套壳的源码在 `shell/`，本地构建 Windows 版：`.\shell\build.ps1 -Version <版本号>`；macOS 版需要在 macOS 上执行 `./shell/build-macos.sh <版本号>`。
 - 详见 `.github/workflows/build.yml`。
 
 ## 许可

@@ -2,6 +2,18 @@
 
 本项目每个版本都会在 GitHub Release 中提供完整说明和文件用途。这里保留一份简化索引。
 
+## v0.16.2（2026-12-08）
+
+### 套壳改用 Wails，体积大幅减小
+
+- 控制台套壳不再使用 Electron/Chromium，改为 Go + Wails v3（Windows WebView2、
+  macOS WKWebView），安装包从约 100 MB 降到约 12 MB，不需要额外运行时。
+- 套壳通过本机 `127.0.0.1` 反向代理访问网页控制台：自签名 HTTPS 证书、
+  内网穿透的非 443 端口都能直接连接，WebSocket 远程桌面和剪贴板正常中转。
+- 代理会把 Secure Cookie 降级到本机 HTTP，登录会话在套壳重启后仍然保留。
+- 修复套壳中的网页控制台被误判为 Wails 桌面端、调用不存在的本地绑定的问题。
+- 本地 `build.ps1` 会顺带编译 Windows 套壳；macOS 的 x64 / arm64 DMG 仍由 CI 构建。
+
 ## v0.16.0（2026-12-08）
 
 ### 新增 Windows / macOS 控制台套壳

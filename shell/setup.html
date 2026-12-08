@@ -116,7 +116,8 @@
       <label for="url">服务器地址</label>
       <input id="url" type="url" spellcheck="false" placeholder="https://vmm.example.com:17890" autofocus />
       <div class="note">
-        套壳会接受自签名 HTTPS 证书，只应该连接你自己管理的 Hyper-V 控制台。地址支持 http:// 或 https://。
+        套壳会通过本机反向代理加载控制台，自动接受自签名 HTTPS 证书，因此地址填 https 也可以正常使用。
+        地址支持 http:// 或 https://，只应该连接你自己管理的 Hyper-V 控制台。
       </div>
       <div id="error" class="error"></div>
       <div class="actions">
@@ -125,6 +126,6 @@
       </div>
       <div id="version" class="version"></div>
     </div>
-    <script src="setup.js"></script>
+    <script src="/__shell/setup.js"></script>
   </body>
 </html>

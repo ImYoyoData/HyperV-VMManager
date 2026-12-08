@@ -131,32 +131,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: shell/package-lock.json
+          go-version: "1.27.x"
+          cache: true
 
-      - name: Sync shell version
+      - name: Install Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          echo "$(go env GOPATH)/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run shell tests
+        run: go test ./shell
+
+      - name: Build Windows shell
         shell: pwsh
         run: |
           $VERSION = (Select-String -Path build/config.yml -Pattern 'version:\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           if (-not $VERSION) { throw "无法从 build/config.yml 读取版本号" }
-          Push-Location shell
-          npm version $VERSION --no-git-tag-version --allow-same-version
-          Pop-Location
-          Write-Host "Shell version: $VERSION"
-
-      - name: Install shell dependencies
-        working-directory: shell
-        run: npm ci
-
-      - name: Build Windows shell
-        working-directory: shell
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npm run dist:win
+          .\shell\build.ps1 -Version $VERSION -Arch amd64 -Output shell/dist
 
       - name: Upload console shell artifact
         uses: actions/upload-artifact@v4
@@ -173,14 +167,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: shell/package-lock.json
+          go-version: "1.27.x"
+          cache: true
 
-      - name: Sync shell version
+      - name: Run shell tests
+        run: go test ./shell
+
+      - name: Build macOS shell
         shell: bash
         run: |
           VERSION=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' build/config.yml | head -n 1)
@@ -188,25 +184,14 @@ jobs:
             echo "无法从 build/config.yml 读取版本号" >&2
             exit 1
           fi
-          cd shell
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
-          echo "Shell version: $VERSION"
-
-      - name: Install shell dependencies
-        working-directory: shell
-        run: npm ci
-
-      - name: Build macOS shell
-        working-directory: shell
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npm run dist:mac
+          chmod +x shell/build-macos.sh
+          ./shell/build-macos.sh "$VERSION" shell/dist
 
       - name: Upload console shell artifact
         uses: actions/upload-artifact@v4
         with:
           name: hv-console-shell-macos
-          path: shell/dist/*.zip
+          path: shell/dist/*.dmg
           if-no-files-found: error
 
   release:
@@ -262,16 +247,22 @@ jobs:
           | `hv-tunnelserver-linux-arm64` | 内网穿透服务端 | Linux ARM64 服务器 |
           | `hv-tunnelserver-windows-amd64.exe` | 内网穿透服务端 | Windows x64 服务器 |
           | `hv-tunnelserver-windows-arm64.exe` | 内网穿透服务端 | Windows ARM64 服务器 |
-          | `HyperV-Console-Shell-*-x64.exe` | 控制台套壳（Windows） | 首次输入网页控制台地址，之后自动打开 |
-          | `HyperV-Console-Shell-*-x64.zip` / `*-arm64.zip` | 控制台套壳（macOS） | 解压后打开应用，可连接自签名 HTTPS |
+          | `HyperV-Console-Shell-*-Windows-x64.exe` | 控制台套壳（Windows） | 首次输入网页控制台地址，之后自动打开 |
+          | `HyperV-Console-Shell-*-macOS-x64.dmg` / `*-macOS-arm64.dmg` | 控制台套壳（macOS） | 打开 DMG，把应用拖进 Applications |
 
           ### 控制台套壳
 
-          - 不想在浏览器里反复输入地址，或桌面端 WebView2 无法跳过自签名 HTTPS 证书时使用。
+          - 不想在浏览器里反复输入地址，或者想把网页控制台当成独立应用使用时下载。
+          - 基于系统自带 WebView（Windows WebView2 / macOS WKWebView）实现，体积约 12 MB，
+            不需要额外安装运行时；Windows 10/11 已自带 WebView2。
           - 首次启动会要求填写网页控制台地址（例如 `https://vmm.example.com:17890`），保存后会记住；
             之后每次打开都自动加载该地址，可在菜单「服务器 → 更改服务器地址…」中随时修改。
-          - Windows 下载后直接运行；macOS 版本未签名，首次打开请右键选择「打开」。
-          - 套壳会接受自签名证书，请只连接你自己管理的 Hyper-V 控制台。
+          - 套壳通过本机 `127.0.0.1` 反向代理访问控制台，自动接受自签名 HTTPS 证书，所以内网穿透的
+            非 443 端口、自签名证书都可以直接连接；登录 Cookie 会在套壳重启后保留。
+          - Windows 下载后直接运行；macOS 下载 `.dmg`，打开后把应用拖进 Applications。
+          - macOS 版本未签名，首次打开请右键选择「打开」；若提示已损坏，在终端执行
+            `xattr -cr "/Applications/Hyper-V 控制台.app"`。
+          - 套壳只应该连接你自己管理的 Hyper-V 控制台。
 
           ### 桌面主程序
 
@@ -306,7 +297,7 @@ jobs:
             artifacts/HyperV-VMManager-*.exe
             artifacts/hv-tunnelserver-*
             artifacts/HyperV-Console-Shell-*.exe
-            artifacts/HyperV-Console-Shell-*.zip
+            artifacts/HyperV-Console-Shell-*.dmg
           generate_release_notes: false
           fail_on_unmatched_files: true
         env:

@@ -238,15 +238,15 @@ export interface GuestDHCPResult {
 
 // Wails 桌面端使用 WebView2 / WKWebView / WebKitGTK；普通浏览器没有这些原生桥接。
 // 注意：@wailsio/runtime 在普通浏览器里也会创建 window._wails 对象，
-// 因此不能用 _wails 是否存在来判断运行模式。
+// 而且控制台套壳同样用 WebView2 / WKWebView 打开远程网页，页面里也会出现
+// window.chrome.webview / window.wails，因此不能只看这些对象。
+// 桌面端的页面由 Wails 内嵌资源服务器提供（Windows 是 http://wails.localhost，
+// macOS 是 wails://localhost），用页面来源判断最可靠；套壳代理的页面来源是
+// http://127.0.0.1:<端口>，会继续走网页模式（HTTP + Cookie）。
 function hasNativeWebview(): boolean {
   if (typeof window === "undefined") return false;
-  const w = window as unknown as {
-    chrome?: { webview?: unknown };
-    wails?: unknown;
-    webkit?: { messageHandlers?: { external?: unknown } };
-  };
-  return !!w.chrome?.webview || !!w.wails || !!w.webkit?.messageHandlers?.external;
+  const location = window.location;
+  return location.protocol === "wails:" || location.hostname === "wails.localhost";
 }
 
 // Wails v3 server 模式会额外加载 /wails/ 运行时脚本；自定义网页控制台没有。
