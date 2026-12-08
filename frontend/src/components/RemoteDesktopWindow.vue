@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useMessage } from "naive-ui";
 import {
   CloseOutline,
-  CloudUploadOutline,
   ContractOutline,
   CopyOutline,
   DesktopOutline,
@@ -652,16 +651,14 @@ function uploadFiles(files: File[], fromLocalPaste = false) {
     // 否则快捷键会被本机剪贴板逻辑吞掉，只能右键粘贴。
     rdpPasteState.forwardNextPaste = true;
     message.success(
-      `已把 ${count} 个文件放进虚拟机剪贴板。请在虚拟机里打开目标文件夹，按 Ctrl+V 或右键粘贴。`,
+      `已发送 ${count} 个文件到虚拟机，正在粘贴到当前窗口；如果焦点不在目标文件夹，请在虚拟机里按 Ctrl+V。`,
       { duration: 6000 }
     );
-    if (fromLocalPaste) {
-      // 这次 Ctrl+V 已经被页面拦截用于读取本机文件，直接把粘贴快捷键补发给虚拟机。
-      // 文件列表会留在虚拟机剪贴板里，后续 Ctrl+V 仍然继续转发。
-      window.setTimeout(() => {
-        if (session === target) sendPasteShortcut(target);
-      }, 150);
-    }
+    // 文件列表走 CLIPRDR，需要一点时间让虚拟机更新剪贴板；随后补发 Ctrl+V，
+    // 这样“拖进去松手”就会直接粘贴到虚拟机当前焦点（桌面或资源管理器）。
+    window.setTimeout(() => {
+      if (session === target) sendPasteShortcut(target);
+    }, fromLocalPaste ? 150 : 350);
   } catch (err) {
     message.error(`文件传输失败：${errorMessage(err)}`);
   }
@@ -1055,11 +1052,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="dragOver" class="drop-overlay">
-            <n-icon :component="CloudUploadOutline" :size="28" />
-            <div>松开鼠标，把文件复制到虚拟机剪贴板</div>
-          </div>
-
           <div
             v-if="isFullscreen"
             class="fs-bar"
@@ -1320,6 +1312,11 @@ onBeforeUnmount(() => {
   cursor: copy !important;
 }
 
+.rdp-window.file-drag {
+  outline: 2px solid var(--primary, #4f8cff);
+  outline-offset: -2px;
+}
+
 .connect-overlay {
   position: absolute;
   inset: 0;
@@ -1451,19 +1448,8 @@ onBeforeUnmount(() => {
 }
 
 .drop-overlay {
-  position: absolute;
-  inset: 10px;
-  border: 2px dashed rgba(79, 140, 255, 0.8);
-  border-radius: 10px;
-  background: rgba(15, 32, 64, 0.6);
-  color: #cfe0ff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  font-size: 13px;
-  pointer-events: none;
+  /* 已改用窗口边框和拖放光标提示，不再显示全屏蒙版。 */
+  display: none;
 }
 
 .fs-bar {
