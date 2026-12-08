@@ -923,6 +923,12 @@ func canonicalOnOff(value *string, label string) error {
 
 const deleteVMScript = `
 $vm = Get-VM -Name $opts.name -ErrorAction Stop
+$configPath = "$($vm.Path)"
+$configDir = Split-Path -Parent $configPath
+$vmRoot = Split-Path -Parent $configDir
+$disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { "$($_.Path)" })
+$hostConfig = "$((Get-VMHost).VirtualMachinePath)".TrimEnd('\')
+$hostVhd = "$((Get-VMHost).VirtualHardDiskPath)".TrimEnd('\')
 if ($vm.State -ne 'Off') {
   Stop-VM -VM $vm -Force -ErrorAction Stop
   $deadline = (Get-Date).AddSeconds(180)
@@ -931,16 +937,59 @@ if ($vm.State -ne 'Off') {
     Start-Sleep -Seconds 1
   }
 }
-$currentPath = "$($vm.Path)"
 Remove-VM -VM $vm -Force -ErrorAction Stop
 if ([bool]$opts.deleteFiles) {
-  if ($currentPath -ne $opts.vmPath) {
-    throw "虚拟机路径已变化，已删除虚拟机配置但拒绝删除文件（期望：$($opts.vmPath)，当前：$currentPath）"
+  if ($configPath -ne $opts.vmPath) {
+    throw "虚拟机路径已变化，已删除虚拟机配置但拒绝删除文件（期望：$($opts.vmPath)，当前：$configPath）"
   }
-  $targets = @($currentPath, (Join-Path (Split-Path $currentPath -Parent) $opts.name)) | Where-Object { $_ } | Select-Object -Unique
-  foreach ($t in $targets) {
-    if ((Test-Path -LiteralPath $t) -and ((Split-Path -Parent $t) -ne '')) {
+  $targets = New-Object System.Collections.Generic.List[string]
+  $deleteRoot = $false
+  if ($vmRoot -and ((Split-Path -Leaf $vmRoot) -ieq $opts.name) -and
+      ((Split-Path -Parent $vmRoot) -ne '') -and
+      ($vmRoot -ine $hostConfig) -and ($vmRoot -ine $hostVhd) -and
+      ($vmRoot -ine (Split-Path -Parent $hostConfig)) -and ($vmRoot -ine (Split-Path -Parent $hostVhd))) {
+    # 应用创建的虚拟机目录是 <存储目录>\<虚拟机名>\{Virtual Machines,Virtual Hard Disks}。
+    # 目录名与虚拟机名一致时整个目录删除，磁盘、快照和空子目录会一起清掉。
+    $targets.Add($vmRoot)
+    $deleteRoot = $true
+  } else {
+    $targets.Add($configPath)
+    $targets.Add((Join-Path $configDir $opts.name))
+  }
+  foreach ($disk in $disks) {
+    if (-not $disk) { continue }
+    if ($deleteRoot -and ($disk -like "$vmRoot\*")) { continue }
+    $diskDir = Split-Path -Parent $disk
+    if ($diskDir -and ((Split-Path -Leaf $diskDir) -ieq $opts.name)) {
+      $targets.Add($diskDir)
+    } else {
+      $targets.Add($disk)
+    }
+  }
+  foreach ($t in ($targets | Where-Object { $_ } | Select-Object -Unique)) {
+    if (Test-Path -LiteralPath $t) {
       Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  # 删除文件后再清理因此变成空目录的层级。只删空目录，绝不删还有内容的目录；
+  # 默认 Hyper-V 配置目录是共享的，清到虚拟机根目录就停，避免误删其他虚拟机的东西。
+  $rootIsDefault = ($vmRoot -ieq $hostConfig) -or ($vmRoot -ieq $hostVhd) -or
+                   ($vmRoot -ieq (Split-Path -Parent $hostConfig)) -or ($vmRoot -ieq (Split-Path -Parent $hostVhd))
+  $cleanupStop = if ($rootIsDefault) { $vmRoot } else { Split-Path -Parent $vmRoot }
+  # 不知道边界（路径异常）时不做空目录上溯，避免一路删到盘符根。
+  if ($cleanupStop) {
+    $starts = @($configDir) + @($disks | ForEach-Object { Split-Path -Parent $_ })
+    foreach ($start in ($starts | Where-Object { $_ } | Select-Object -Unique)) {
+      $current = $start
+      while ($current -and (Test-Path -LiteralPath $current)) {
+        if ($current -ieq $cleanupStop) { break }
+        if (@(Get-ChildItem -LiteralPath $current -Force -ErrorAction SilentlyContinue).Count -gt 0) { break }
+        $parent = Split-Path -Parent $current
+        if (-not $parent -or $parent -eq $current) { break }
+        Remove-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        $current = $parent
+      }
     }
   }
 }
