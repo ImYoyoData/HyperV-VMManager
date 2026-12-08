@@ -204,7 +204,7 @@ const editForm = reactive({
   maximumMB: 8192,
   cpuCount: 4,
   switchName: "",
-  bandwidthMbps: 100,
+  bandwidthMbps: 0,
   checkpointsEnabled: true,
   nestedVirtualization: false,
   notes: "",
@@ -1065,7 +1065,9 @@ function fillEditForm(source: VM) {
   editForm.maximumMB = source.memoryMaximumMB || Math.max(source.memoryStartupMB, 8192);
   editForm.cpuCount = source.processorCount;
   editForm.switchName = "";
-  editForm.bandwidthMbps = 100;
+  editForm.bandwidthMbps = Math.round(
+    (source.networks?.[0]?.maximumBandwidthBps ?? 0) / 1_000_000
+  );
   editForm.checkpointsEnabled = source.checkpointType !== "Disabled";
   editForm.nestedVirtualization = source.nestedVirtualization;
   editForm.notes = source.notes ?? "";

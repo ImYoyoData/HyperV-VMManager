@@ -19,6 +19,8 @@ let fetchGeneration = 0;
 const SILENT_DEDUPE_MS = 1500;
 // 普通刷新也做一个很短的合并窗口，避免首屏多处同时触发。
 const FETCH_DEDUPE_MS = 800;
+// 已有数据时，切换页面在短时间内直接复用，不再重新请求。
+const CACHE_FRESH_MS = 3000;
 
 const inFlightDetails = new Map<string, Promise<VM | null>>();
 
@@ -52,10 +54,15 @@ export const useVMStore = defineStore("vms", {
       if (!options.force) {
         const window = options.silent ? SILENT_DEDUPE_MS : FETCH_DEDUPE_MS;
         if (Date.now() - lastFetchAt < window) return;
+        // 已经有列表时，切换页面直接先显示缓存，3 秒内不再重新拉取。
+        if (this.items.length > 0 && Date.now() - lastFetchAt < CACHE_FRESH_MS) return;
       }
 
       const generation = fetchGeneration;
-      if (options.silent) {
+      const hasData = this.items.length > 0;
+      // 有缓存时后台刷新：保留表格内容，不显示阻塞式 loading 遮罩。
+      const background = options.silent || (hasData && !options.force);
+      if (background) {
         this.refreshing = true;
       } else {
         this.loading = true;
@@ -64,7 +71,9 @@ export const useVMStore = defineStore("vms", {
 
       const run = (async () => {
         try {
-          const items = await HyperVService.ListVMSummaries();
+          const items = options.force
+            ? await HyperVService.RefreshVMSummaries()
+            : await HyperVService.ListVMSummaries();
           if (generation !== fetchGeneration) return;
           this.applySummaries(items ?? []);
           lastFetchAt = Date.now();

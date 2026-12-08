@@ -418,6 +418,10 @@ export function ListVMCredentials(): $CancellablePromise<vault$0.View[] | null> 
 
 /**
  * ListVMSummaries 返回轻量虚拟机列表，供自动刷新和仪表盘统计使用。
+ * 
+ * 多个页面（虚拟机列表、总览、克隆页、端口转发、主机容量）经常同时读取，
+ * 这里做一次很短的缓存并合并并发请求：一次 Get-VM 调用就能服务所有页面，
+ * 不会因为页面多就重复启动 PowerShell。任务结束后会主动失效。
  */
 export function ListVMSummaries(): $CancellablePromise<hyperv$0.VM[] | null> {
     return $Call.ByID(4208156629);
@@ -532,6 +536,13 @@ export function RefreshDHCP(): $CancellablePromise<dhcp$0.Status> {
  */
 export function RefreshEnvironmentStatus(): $CancellablePromise<hyperv$0.EnvironmentStatus | null> {
     return $Call.ByID(1872968032);
+}
+
+/**
+ * RefreshVMSummaries 清掉摘要缓存后重新读取，供用户点“刷新”时强制更新。
+ */
+export function RefreshVMSummaries(): $CancellablePromise<hyperv$0.VM[] | null> {
+    return $Call.ByID(4260810700);
 }
 
 /**

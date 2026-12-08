@@ -11,6 +11,7 @@ import { HyperVService, errorMessage, isBrowserMode } from "../api";
 import type { CloneRequest, HostCapacity, VM, VirtualSwitch } from "../api";
 import { useAppStore } from "../stores/app";
 import { useTaskStore } from "../stores/tasks";
+import { useVMStore } from "../stores/vms";
 import { formatMB, switchTypeLabel, vmStateLabel } from "../utils/format";
 import { supportsNestedVirtualization } from "../utils/capabilities";
 
@@ -18,11 +19,16 @@ const router = useRouter();
 const message = useMessage();
 const app = useAppStore();
 const taskStore = useTaskStore();
+const vmStore = useVMStore();
 
 const switches = ref<VirtualSwitch[]>([]);
-const sourceVMs = ref<VM[]>([]);
+// 直接复用虚拟机列表的摘要缓存：切换页面时先显示旧数据，再静默刷新，
+// 不再为了下拉框重新跑一次完整详情查询。
+const sourceVMs = computed(() => vmStore.items);
+const loadingVMs = ref(false);
+const sourceVMsError = ref("");
+const sourceDetailLoading = ref(false);
 const submitting = ref(false);
-const loadingPath = ref(false);
 const defaultsApplied = ref(false);
 const targetCapacity = ref<HostCapacity | null>(null);
 const capacityLoading = ref(false);
@@ -61,7 +67,7 @@ const form = reactive({
   maximumMB: 8192,
   cpuCount: 4,
   switchName: "",
-  bandwidthMbps: 100,
+  bandwidthMbps: 0,
   nestedVirtualization: false,
 });
 
@@ -136,6 +142,9 @@ const sourceDiskBytes = computed(() =>
   )
 );
 
+// 摘要列表不带磁盘信息；选中源机后才补一次详情，避免为整个列表逐台拉详情。
+const sourceDiskBytesKnown = computed(() => (sourceVM.value?.hardDrives?.length ?? 0) > 0);
+
 const freeGB = computed(() => (targetDisk.value?.freeBytes ?? 0) / 1024 ** 3);
 
 function resourceLevel(requested: number, available: number): "ok" | "warn" | "bad" {
@@ -193,7 +202,7 @@ function applyDefaults() {
   form.minimumMB = settings.defaultMemoryMinimumMB || 1024;
   form.maximumMB = settings.defaultMemoryMaximumMB || 8192;
   form.cpuCount = settings.defaultCPUCount || 4;
-  form.bandwidthMbps = settings.defaultBandwidthMbps || 100;
+  form.bandwidthMbps = settings.defaultBandwidthMbps ?? 0;
 }
 
 watch(
@@ -202,18 +211,41 @@ watch(
   { immediate: true }
 );
 
-async function refreshSourceDirectory(name: string) {
-  if (!name) return;
-  loadingPath.value = true;
+/** 从列表摘要里的虚拟机根目录推断克隆存放目录，不再额外跑一次 Get-VM。 */
+function suggestCloneDirectory(vm: VM): string {
+  const raw = (vm.path || "").trim();
+  if (!raw) return app.settings?.storageRoot || "";
+  const clean = raw.replace(/[\\/]+$/, "");
+  const segments = clean.split(/[\\/]+/);
+  const base = segments[segments.length - 1] || "";
+  const parent = segments.slice(0, -1).join("\\");
+  if (base.toLowerCase() === vm.name.toLowerCase()) {
+    return parent;
+  }
+  // 目录名与虚拟机名不一致（默认配置目录、导入的虚拟机）时，使用默认存储目录。
+  return app.settings?.storageRoot || parent;
+}
+
+function refreshSourceDirectory(name: string) {
+  const vm = sourceVMs.value.find((item) => item.name === name);
+  if (!vm) return;
+  const directory = suggestCloneDirectory(vm);
+  if (directory) {
+    form.targetDirectory = directory;
+  }
+}
+
+/** 只给当前选中的源机补一次详情，用于源盘大小和嵌套虚拟化提示。 */
+async function loadSourceDetail(name: string) {
+  sourceDetailLoading.value = true;
   try {
-    const directory = await HyperVService.SuggestCloneDirectory(name);
-    if (directory) {
-      form.targetDirectory = directory;
-    }
-  } catch (err) {
-    message.warning(`无法自动获取源虚拟机目录：${errorMessage(err)}`);
+    const detail = await vmStore.fetchDetail(name);
+    if (!detail || form.sourceName !== name) return;
+    form.nestedVirtualization = detail.nestedVirtualization;
+  } catch {
+    // 详情失败不影响克隆参数，任务执行时还会再检查。
   } finally {
-    loadingPath.value = false;
+    sourceDetailLoading.value = false;
   }
 }
 
@@ -229,15 +261,16 @@ async function onSourceChange(name: string) {
   form.nestedVirtualization = vm.nestedVirtualization;
   form.switchName = "";
   if (form.followSource) {
-    await refreshSourceDirectory(name);
+    refreshSourceDirectory(name);
   }
+  void loadSourceDetail(name);
 }
 
 watch(
   () => form.followSource,
   (follow) => {
     if (follow && form.sourceName) {
-      void refreshSourceDirectory(form.sourceName);
+      refreshSourceDirectory(form.sourceName);
     }
   }
 );
@@ -293,6 +326,7 @@ async function submit() {
   try {
     const request: CloneRequest = {
       sourceName: form.sourceName,
+      sourcePath: sourceVM.value?.path || "",
       newName: form.newName.trim(),
       targetDirectory: form.targetDirectory.trim(),
       stopSourceIfRunning: form.stopSourceIfRunning,
@@ -329,17 +363,28 @@ async function loadSwitches() {
 }
 
 async function loadSourceVMs() {
+  sourceVMsError.value = "";
+  const hasCache = vmStore.items.length > 0;
+  if (!hasCache) loadingVMs.value = true;
   try {
-    sourceVMs.value = (await HyperVService.ListVMs()) ?? [];
+    // 有缓存时静默刷新，下拉框先显示旧列表，不再出现整页等待。
+    await vmStore.fetch({ silent: hasCache });
+    if (vmStore.error) {
+      sourceVMsError.value = vmStore.error;
+    }
   } catch (err) {
-    sourceVMs.value = [];
-    message.warning(`读取虚拟机列表失败：${errorMessage(err)}`);
+    sourceVMsError.value = errorMessage(err);
+  } finally {
+    loadingVMs.value = false;
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   applyDefaults();
-  await Promise.all([loadSwitches(), loadSourceVMs(), loadCapacity()]);
+  // 页面立即渲染；虚拟机、交换机、主机容量分别在后台加载。
+  void loadSwitches();
+  void loadSourceVMs();
+  void loadCapacity();
 });
 </script>
 
@@ -358,11 +403,24 @@ onMounted(async () => {
       </div>
 
       <n-form label-placement="top" size="small">
+        <n-alert
+          v-if="sourceVMsError"
+          type="warning"
+          :show-icon="true"
+          style="margin-bottom: 12px"
+          title="读取虚拟机列表失败"
+        >
+          <div class="running-alert">
+            <span>{{ sourceVMsError }}</span>
+            <n-button size="tiny" type="primary" ghost @click="loadSourceVMs">重试</n-button>
+          </div>
+        </n-alert>
         <div class="form-grid">
           <n-form-item label="源虚拟机">
             <n-select
               v-model:value="form.sourceName"
               :options="vmOptions"
+              :loading="loadingVMs"
               filterable
               placeholder="选择要克隆的虚拟机"
               @update:value="onSourceChange"
@@ -407,7 +465,7 @@ onMounted(async () => {
           </template>
           <div class="input-with-button">
             <n-input v-model:value="form.targetDirectory" placeholder="例如 D:\VMs" />
-            <n-button size="small" :loading="loadingPath" @click="browseDirectory">
+            <n-button size="small" @click="browseDirectory">
               <template #icon>
                 <n-icon :component="FolderOutline" />
               </template>
@@ -417,7 +475,7 @@ onMounted(async () => {
         </n-form-item>
         <div class="path-line">
           <n-checkbox v-model:checked="form.followSource">跟随源虚拟机所在目录</n-checkbox>
-          <span class="form-hint" v-if="loadingPath">正在读取源目录...</span>
+          <span class="form-hint" v-if="sourceDetailLoading">正在读取源盘大小...</span>
         </div>
         <div class="form-hint" style="margin-bottom: 12px">
           新虚拟机最终目录：<span class="mono-text">{{ finalDirectory }}</span>
@@ -494,7 +552,9 @@ onMounted(async () => {
               {{ formatGB(targetDisk?.totalBytes ?? 0) }}
             </div>
             <div v-if="form.diskMode === 'copy'">
-              源盘文件占用约 {{ formatGB(sourceDiskBytes) }}
+              <template v-if="sourceDiskBytesKnown">源盘文件占用约 {{ formatGB(sourceDiskBytes) }}</template>
+              <template v-else-if="sourceDetailLoading">正在读取源盘大小…</template>
+              <template v-else>源盘大小将在任务执行时检查</template>
             </div>
             <div v-else>差异磁盘占用空间较小</div>
           </div>

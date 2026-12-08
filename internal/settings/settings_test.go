@@ -1,6 +1,41 @@
 package settings
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadMigratesLegacyBandwidthDefault(t *testing.T) {
+	dir := t.TempDir()
+	SetDataDirOverride(dir)
+	defer SetDataDirOverride("")
+
+	// 旧版配置文件没有 settingsVersion，带宽默认值是 100。
+	legacy, err := json.Marshal(map[string]any{
+		"defaultBandwidthMbps": 100,
+		"logDir":               filepath.Join(dir, "logs"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := store.Get()
+	if value.DefaultBandwidthMbps != 0 {
+		t.Fatalf("旧版默认带宽 100 应迁移为 0（不限制），实际 %d", value.DefaultBandwidthMbps)
+	}
+	if value.SettingsVersion != settingsVersion {
+		t.Fatalf("迁移后应写入配置版本 %d，实际 %d", settingsVersion, value.SettingsVersion)
+	}
+}
 
 func TestNormalizeBootStartDisablesAutoStart(t *testing.T) {
 	value := Defaults()

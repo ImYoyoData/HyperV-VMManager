@@ -582,6 +582,7 @@ const webService = {
 
   ListVMs: () => listItems<VM>("/vms"),
   ListVMSummaries: () => listItems<VM>("/vms?summary=1"),
+  RefreshVMSummaries: () => listItems<VM>("/vms?summary=1&refresh=1"),
   GetVM: (name: string) => webFetch<VM>(`/vms/${segment(name)}`),
   CheckVMConsole: (name: string, network?: string) =>
     webFetch<{ address: string; port: number }>(

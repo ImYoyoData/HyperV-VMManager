@@ -224,7 +224,10 @@ type EnhancedSessionStatus struct {
 
 // CloneRequest 对应克隆虚拟机向导的完整参数。
 type CloneRequest struct {
-	SourceName           string        `json:"sourceName"`
+	SourceName string `json:"sourceName"`
+	// SourcePath 是列表摘要里已知的源虚拟机根目录，用于提交前快速校验目标目录，
+	// 避免为了校验再跑一次 Get-VM（克隆进行中时它可能很慢）。
+	SourcePath           string        `json:"sourcePath,omitempty"`
 	NewName              string        `json:"newName"`
 	TargetDirectory      string        `json:"targetDirectory"`
 	StopSourceIfRunning  bool          `json:"stopSourceIfRunning"`

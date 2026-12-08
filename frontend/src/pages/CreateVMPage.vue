@@ -98,7 +98,7 @@ const form = reactive({
   cpuCount: 4,
 
   switchName: "",
-  bandwidthMbps: 100,
+  bandwidthMbps: 0,
   disableCheckpoints: true,
   nestedVirtualization: false,
 });
@@ -114,7 +114,7 @@ function applyDefaults() {
   form.minimumMB = settings.defaultMemoryMinimumMB || 1024;
   form.maximumMB = settings.defaultMemoryMaximumMB || 8192;
   form.cpuCount = settings.defaultCPUCount || 4;
-  form.bandwidthMbps = settings.defaultBandwidthMbps || 100;
+  form.bandwidthMbps = settings.defaultBandwidthMbps ?? 0;
   if (!form.name) {
     form.name = `NewVM-${new Date().toISOString().slice(5, 10).replace("-", "")}`;
   }

@@ -60,7 +60,7 @@ const form = reactive({
   defaultMemoryMinimumMB: 1024,
   defaultMemoryMaximumMB: 8192,
   defaultCPUCount: 4,
-  defaultBandwidthMbps: 100,
+  defaultBandwidthMbps: 0,
   autoRefreshSeconds: 10,
   theme: "system",
   closeBehavior: "ask",

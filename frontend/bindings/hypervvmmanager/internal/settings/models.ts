@@ -31,6 +31,10 @@ export interface APIKey {
  * Settings 是应用级配置，对应原 TUI 脚本的 $defaults。
  */
 export interface Settings {
+    /**
+     * SettingsVersion 用于一次性迁移旧版默认值；旧配置文件里没有这个字段。
+     */
+    "settingsVersion"?: number;
     "storageRoot": string;
     "logDir": string;
     "defaultGeneration": number;

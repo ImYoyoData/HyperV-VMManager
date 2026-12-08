@@ -19,6 +19,9 @@ const (
 	PermissionAdmin = "admin"
 )
 
+// settingsVersion 记录配置结构版本，用于一次性迁移旧默认值。
+const settingsVersion = 1
+
 // APIConfig 是旧版单 Token API 配置，仅用于配置迁移。
 type APIConfig struct {
 	Enabled       bool   `json:"enabled"`
@@ -124,6 +127,8 @@ type APIKey struct {
 
 // Settings 是应用级配置，对应原 TUI 脚本的 $defaults。
 type Settings struct {
+	// SettingsVersion 用于一次性迁移旧版默认值；旧配置文件里没有这个字段。
+	SettingsVersion        int    `json:"settingsVersion,omitempty"`
 	StorageRoot            string `json:"storageRoot"`
 	LogDir                 string `json:"logDir"`
 	DefaultGeneration      int    `json:"defaultGeneration"`
@@ -150,6 +155,7 @@ type Settings struct {
 // Defaults 返回默认配置。网页控制台默认开启，账号 admin，密码随机生成。
 func Defaults() Settings {
 	return Settings{
+		SettingsVersion:        1,
 		StorageRoot:            `D:\VMs`,
 		DefaultGeneration:      2,
 		DefaultMemoryStartupMB: 4096,
@@ -157,7 +163,7 @@ func Defaults() Settings {
 		DefaultMemoryMinimumMB: 1024,
 		DefaultMemoryMaximumMB: 8192,
 		DefaultCPUCount:        4,
-		DefaultBandwidthMbps:   100,
+		DefaultBandwidthMbps:   0,
 		AutoRefreshSeconds:     10,
 		Theme:                  "system",
 		CloseBehavior:          "ask",
@@ -317,6 +323,20 @@ func (s *Store) load() error {
 		return s.persist()
 	}
 
+	// 旧版没有 settingsVersion 字段：把当时的默认带宽 100 Mbps 迁移为
+	// 0（不限制）。用户主动设置的其他值保持不变。
+	var meta struct {
+		SettingsVersion      *int `json:"settingsVersion"`
+		DefaultBandwidthMbps *int `json:"defaultBandwidthMbps"`
+	}
+	_ = json.Unmarshal(data, &meta)
+	if meta.SettingsVersion == nil {
+		if meta.DefaultBandwidthMbps != nil && *meta.DefaultBandwidthMbps == 100 {
+			loaded.DefaultBandwidthMbps = 0
+		}
+		loaded.SettingsVersion = settingsVersion
+	}
+
 	if legacy.Web == nil && legacy.API != nil {
 		loaded.Web.Enabled = true
 		if strings.TrimSpace(legacy.API.ListenAddress) != "" {
@@ -461,6 +481,9 @@ func (s *Store) persistLocked() error {
 }
 
 func normalize(value Settings) Settings {
+	if value.SettingsVersion < settingsVersion {
+		value.SettingsVersion = settingsVersion
+	}
 	value.StorageRoot = strings.TrimSpace(value.StorageRoot)
 	value.LogDir = strings.TrimSpace(value.LogDir)
 	if value.DefaultGeneration != 1 && value.DefaultGeneration != 2 {

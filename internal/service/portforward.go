@@ -203,7 +203,7 @@ func (s *HyperVService) reconcilePortForwards(parent context.Context, force bool
 	var vmErr error
 	for _, rule := range rules {
 		if rule.Enabled && strings.TrimSpace(rule.VMName) != "" {
-			vms, vmErr = client.ListVMSummaries(ctx)
+			vms, vmErr = s.ListVMSummaries()
 			break
 		}
 	}

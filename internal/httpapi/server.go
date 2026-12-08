@@ -103,6 +103,7 @@ type Status struct {
 type Backend interface {
 	ListVMs() ([]hyperv.VM, error)
 	ListVMSummaries() ([]hyperv.VM, error)
+	RefreshVMSummaries() ([]hyperv.VM, error)
 	GetVM(name string) (*hyperv.VM, error)
 	GetHostInfo() (*hyperv.HostInfo, error)
 	GetCapabilities() *hyperv.HostCapabilities
@@ -1826,7 +1827,11 @@ func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if wantsSummary {
-		vms, err = s.backend.ListVMSummaries()
+		if r.URL.Query().Get("refresh") == "1" {
+			vms, err = s.backend.RefreshVMSummaries()
+		} else {
+			vms, err = s.backend.ListVMSummaries()
+		}
 	} else {
 		vms, err = s.backend.ListVMs()
 	}

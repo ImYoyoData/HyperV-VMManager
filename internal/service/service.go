@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.3"
+	appVersion   = "0.16.4"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -112,6 +112,27 @@ type HyperVService struct {
 	forwardStatuses map[string]portforward.Status
 	forwardCancel   context.CancelFunc
 	forwardWG       sync.WaitGroup
+
+	// 同一台源虚拟机同时只允许一个克隆在导出，不同源机仍然可以并行。
+	cloneLocks sync.Map // map[string]*sync.Mutex
+
+	// 虚拟机摘要列表缓存：多个页面/接口同时读取时只启动一次 PowerShell。
+	summaryMu     sync.Mutex
+	summaryItems  []hyperv.VM
+	summaryAt     time.Time
+	summaryFlight *summaryCall
+
+	// 变化不频繁的网络列表做 5 秒缓存，页面来回切换时不重复启动 PowerShell。
+	switchCache  ttlCache[[]hyperv.VirtualSwitch]
+	adapterCache ttlCache[[]hyperv.HostNetworkAdapter]
+	natCache     ttlCache[[]hyperv.NATNetwork]
+}
+
+// summaryCall 用于合并并发的摘要查询；等待者共享同一次 PowerShell 结果。
+type summaryCall struct {
+	done  chan struct{}
+	items []hyperv.VM
+	err   error
 }
 
 // New 组装服务并注册任务执行器。
@@ -137,6 +158,9 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 		credentialVault, _ = vault.NewStore(filepath.Join(store.DataDir(), "vm-credentials-empty.json"))
 	}
 	s.credentialVault = credentialVault
+	s.switchCache.ttl = 5 * time.Second
+	s.adapterCache.ttl = 5 * time.Second
+	s.natCache.ttl = 5 * time.Second
 	s.registerHandlers()
 	return s
 }
@@ -185,6 +209,7 @@ func (s *HyperVService) ServiceStartup(ctx context.Context, _ application.Servic
 				applog.Error("任务 %s 失败: %s", task.ID, task.Error)
 			}
 			if task.Status != tasks.StatusQueued && task.Status != tasks.StatusRunning {
+				s.invalidateVMSummaryCache()
 				app.Event.Emit("task:finished", task)
 			}
 		})
@@ -272,6 +297,14 @@ func (s *HyperVService) ServiceShutdown() error {
 	return nil
 }
 
+// cloneSourceLock 返回某台源虚拟机对应的克隆锁。
+// 同一台源机同时只允许一个 Export-VM；不同源机使用不同的锁，可以并行克隆。
+func (s *HyperVService) cloneSourceLock(name string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(name))
+	value, _ := s.cloneLocks.LoadOrStore(key, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+
 func (s *HyperVService) registerHandlers() {
 	s.queue.Register(tasks.KindClone, func(ctx context.Context, rep *tasks.Reporter, payload json.RawMessage) (map[string]any, error) {
 		var task cloneTaskPayload
@@ -280,6 +313,12 @@ func (s *HyperVService) registerHandlers() {
 		}
 		client := s.client
 		req := task.Request
+		cloneLock := s.cloneSourceLock(req.SourceName)
+		if !cloneLock.TryLock() {
+			rep.Log("源虚拟机 %s 正在执行另一个克隆任务，等待它完成后再导出", req.SourceName)
+			cloneLock.Lock()
+		}
+		defer cloneLock.Unlock()
 		rep.Log("克隆源虚拟机 %s -> %s", req.SourceName, req.NewName)
 		if err := client.Clone(ctx, req, rep.Progress); err != nil {
 			return nil, err
@@ -440,7 +479,7 @@ func (s *HyperVService) GetBootstrap() (*Bootstrap, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		vms, err := s.currentClient().ListVMSummaries(ctx)
+		vms, err := s.ListVMSummaries()
 		if err != nil {
 			bootstrap.VMError = err.Error()
 			return
@@ -504,10 +543,60 @@ func (s *HyperVService) ListVMs() ([]hyperv.VM, error) {
 }
 
 // ListVMSummaries 返回轻量虚拟机列表，供自动刷新和仪表盘统计使用。
+//
+// 多个页面（虚拟机列表、总览、克隆页、端口转发、主机容量）经常同时读取，
+// 这里做一次很短的缓存并合并并发请求：一次 Get-VM 调用就能服务所有页面，
+// 不会因为页面多就重复启动 PowerShell。任务结束后会主动失效。
 func (s *HyperVService) ListVMSummaries() ([]hyperv.VM, error) {
+	s.summaryMu.Lock()
+	if s.summaryItems != nil && time.Since(s.summaryAt) < 3*time.Second {
+		items := append([]hyperv.VM(nil), s.summaryItems...)
+		s.summaryMu.Unlock()
+		return items, nil
+	}
+	if s.summaryFlight != nil {
+		call := s.summaryFlight
+		s.summaryMu.Unlock()
+		<-call.done
+		return call.items, call.err
+	}
+	call := &summaryCall{done: make(chan struct{})}
+	s.summaryFlight = call
+	s.summaryMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	return s.currentClient().ListVMSummaries(ctx)
+	items, err := s.currentClient().ListVMSummaries(ctx)
+	cancel()
+	if items == nil {
+		items = []hyperv.VM{}
+	}
+
+	s.summaryMu.Lock()
+	if err == nil {
+		s.summaryItems = items
+		s.summaryAt = time.Now()
+	}
+	call.items = items
+	call.err = err
+	s.summaryFlight = nil
+	close(call.done)
+	s.summaryMu.Unlock()
+
+	return items, err
+}
+
+// RefreshVMSummaries 清掉摘要缓存后重新读取，供用户点“刷新”时强制更新。
+func (s *HyperVService) RefreshVMSummaries() ([]hyperv.VM, error) {
+	s.invalidateVMSummaryCache()
+	return s.ListVMSummaries()
+}
+
+// invalidateVMSummaryCache 在任务结束后清掉摘要缓存，让下一次读取拿到新状态。
+func (s *HyperVService) invalidateVMSummaryCache() {
+	s.summaryMu.Lock()
+	s.summaryItems = nil
+	s.summaryAt = time.Time{}
+	s.summaryMu.Unlock()
 }
 
 // GetHostCapacity 汇总本机的 CPU / 内存 / 磁盘分配与剩余情况。
@@ -533,7 +622,7 @@ func (s *HyperVService) GetHostCapacity() (*hyperv.HostCapacity, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		vms, vmsError = client.ListVMSummaries(ctx)
+		vms, vmsError = s.ListVMSummaries()
 	}()
 	go func() {
 		defer wg.Done()
@@ -623,14 +712,22 @@ func (s *HyperVService) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error
 		return nil, err
 	}
 	// 提交前就拦住宿主目录套娃，而不是等任务跑到一半才失败。
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	sourceVM, err := s.currentClient().GetVM(ctx, req.SourceName)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	if err := hyperv.ValidateCloneTarget(sourceVM.Path, req.TargetDirectory); err != nil {
-		return nil, err
+	// 页面会把列表摘要里的源机路径一起提交，避免这里再跑一次 Get-VM；
+	// 直接调用 API 没带路径时才回退到查询。
+	if sourcePath := strings.TrimSpace(req.SourcePath); sourcePath != "" {
+		if err := hyperv.ValidateCloneTarget(sourcePath, req.TargetDirectory); err != nil {
+			return nil, err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		sourceVM, err := s.currentClient().GetVM(ctx, req.SourceName)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if err := hyperv.ValidateCloneTarget(sourceVM.Path, req.TargetDirectory); err != nil {
+			return nil, err
+		}
 	}
 	if err := hyperv.ValidateMemory(req.Memory); err != nil {
 		return nil, err
@@ -861,37 +958,51 @@ func (s *HyperVService) GetTaskStats() tasks.Stats {
 
 // ListSwitches 返回虚拟交换机列表。
 func (s *HyperVService) ListSwitches() ([]hyperv.VirtualSwitch, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	return s.currentClient().ListSwitches(ctx)
+	return s.switchCache.get(func() ([]hyperv.VirtualSwitch, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return s.currentClient().ListSwitches(ctx)
+	})
 }
 
 // ListHostNetworkAdapters 返回可用于外部交换机的物理网卡。
 func (s *HyperVService) ListHostNetworkAdapters() ([]hyperv.HostNetworkAdapter, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	return s.currentClient().ListHostNetworkAdapters(ctx)
+	return s.adapterCache.get(func() ([]hyperv.HostNetworkAdapter, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return s.currentClient().ListHostNetworkAdapters(ctx)
+	})
 }
 
 // CreateSwitch 创建虚拟交换机。
 func (s *HyperVService) CreateSwitch(req hyperv.CreateSwitchRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	return s.currentClient().CreateSwitch(ctx, req)
+	if err := s.currentClient().CreateSwitch(ctx, req); err != nil {
+		return err
+	}
+	s.switchCache.invalidate()
+	return nil
 }
 
 // RemoveSwitch 删除虚拟交换机。
 func (s *HyperVService) RemoveSwitch(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return s.currentClient().RemoveSwitch(ctx, name)
+	if err := s.currentClient().RemoveSwitch(ctx, name); err != nil {
+		return err
+	}
+	s.switchCache.invalidate()
+	return nil
 }
 
 // ListNATNetworks 返回主机上的 Windows NAT 实例和端口转发规则。
 func (s *HyperVService) ListNATNetworks() ([]hyperv.NATNetwork, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	return s.currentClient().ListNATNetworks(ctx)
+	return s.natCache.get(func() ([]hyperv.NATNetwork, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		return s.currentClient().ListNATNetworks(ctx)
+	})
 }
 
 // CreateNATNetwork 创建内部交换机 + 自建 NAT。
@@ -901,6 +1012,8 @@ func (s *HyperVService) CreateNATNetwork(req hyperv.CreateNATRequest) error {
 	if err := s.currentClient().CreateNATNetwork(ctx, req); err != nil {
 		return err
 	}
+	s.natCache.invalidate()
+	s.switchCache.invalidate()
 	// NAT 建好后立即拉起 DHCP，让新虚拟机可以直接“自动获取 IP”。
 	go s.refreshDHCP()
 	return nil
@@ -913,6 +1026,7 @@ func (s *HyperVService) RemoveNATNetwork(name string) error {
 	if err := s.currentClient().RemoveNATNetwork(ctx, name); err != nil {
 		return err
 	}
+	s.natCache.invalidate()
 	go s.refreshDHCP()
 	return nil
 }
@@ -921,14 +1035,22 @@ func (s *HyperVService) RemoveNATNetwork(name string) error {
 func (s *HyperVService) AddNATStaticMapping(req hyperv.NATStaticMappingRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return s.currentClient().AddNATStaticMapping(ctx, req)
+	if err := s.currentClient().AddNATStaticMapping(ctx, req); err != nil {
+		return err
+	}
+	s.natCache.invalidate()
+	return nil
 }
 
 // RemoveNATStaticMapping 删除 NAT 端口转发。
 func (s *HyperVService) RemoveNATStaticMapping(req hyperv.RemoveNATStaticMappingRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return s.currentClient().RemoveNATStaticMapping(ctx, req)
+	if err := s.currentClient().RemoveNATStaticMapping(ctx, req); err != nil {
+		return err
+	}
+	s.natCache.invalidate()
+	return nil
 }
 
 // GetEnhancedSessionStatus 读取增强会话状态。

@@ -50,6 +50,10 @@ func (f *fakeBackend) ListVMSummaries() ([]hyperv.VM, error) {
 	return []hyperv.VM{{Name: "vm1", State: "Running"}}, nil
 }
 
+func (f *fakeBackend) RefreshVMSummaries() ([]hyperv.VM, error) {
+	return f.ListVMSummaries()
+}
+
 func (f *fakeBackend) GetVM(name string) (*hyperv.VM, error) {
 	return &hyperv.VM{Name: name, State: "Off"}, nil
 }
