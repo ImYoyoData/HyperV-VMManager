@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "0.14.6",
-		"product_version": "0.14.6"
+		"file_version": "0.14.7",
+		"product_version": "0.14.7"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "0.14.6",
-			"ProductVersion": "0.14.6",
+			"FileVersion": "0.14.7",
+			"ProductVersion": "0.14.7",
 			"CompanyName": "YoyoData",
 			"FileDescription": "面向云电脑与 AI Agent 的 Hyper-V 虚拟机管理助手",
 			"LegalCopyright": "© 2026, Yoyo",

@@ -664,43 +664,70 @@ function uploadFiles(files: File[], fromLocalPaste = false) {
   }
 }
 
-function onDrop(event: DragEvent) {
-  dragOver.value = false;
+function preferredDropEffect(event: DragEvent): "copy" | "move" | "link" {
+  const allowed = event.dataTransfer?.effectAllowed ?? "all";
+  // 拖拽源只允许 move/link 时，坚持用 copy 会被浏览器显示成禁止光标。
+  if (allowed === "move") return "move";
+  if (allowed === "link") return "link";
+  return "copy";
+}
+
+function dragHasFiles(event: DragEvent): boolean {
+  // 拖拽过程中 dataTransfer.files 可能为空，但 types 里会包含 Files。
+  const types = event.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes("Files");
+}
+
+// 用捕获阶段的全局监听接管拖拽：即使指针落在画布、遮罩或某个阻止冒泡的
+// 子元素上，也能正确显示复制光标并接收 drop。
+function onGlobalDragEnter(event: DragEvent) {
+  if (!session || !rootEl.value) return;
+  const target = event.target as Node | null;
+  if (!target || !rootEl.value.contains(target) || !dragHasFiles(event)) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = preferredDropEffect(event);
+  }
+  dragOver.value = true;
+}
+
+function onGlobalDragOver(event: DragEvent) {
+  if (!session || !rootEl.value) return;
+  const target = event.target as Node | null;
+  if (!target || !rootEl.value.contains(target) || !dragHasFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = preferredDropEffect(event);
+  }
+  dragOver.value = true;
+}
+
+function onGlobalDragLeave(event: DragEvent) {
+  const target = event.target as Node | null;
+  if (rootEl.value && target && rootEl.value.contains(target)) {
+    const related = event.relatedTarget as Node | null;
+    if (!related || !rootEl.value.contains(related)) {
+      dragOver.value = false;
+    }
+  }
+}
+
+function onGlobalDrop(event: DragEvent) {
+  if (!session || !rootEl.value) return;
+  const target = event.target as Node | null;
+  if (!target || !rootEl.value.contains(target)) return;
   const files = Array.from(event.dataTransfer?.files ?? []);
-  if (files.length) {
-    event.preventDefault();
-    uploadFiles(files);
-  }
-}
-
-function onDragEnter(event: DragEvent) {
-  if (!session) return;
-  // dragenter 也要阻止默认行为并指定 copy，部分浏览器才会在进入窗口时
-  // 立刻把光标切换成“可复制”的拖放光标，而不是禁止图标。
+  if (!files.length) return;
   event.preventDefault();
-  if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = "copy";
-  }
-  dragOver.value = true;
+  event.stopPropagation();
+  dragOver.value = false;
+  uploadFiles(files);
 }
 
-function onDragOver(event: DragEvent) {
-  // 必须阻止默认行为，浏览器才会把文件交给页面而不是直接打开。
-  event.preventDefault();
-  if (!session) return;
-  // 明确告诉浏览器这是“复制”操作：鼠标会显示带加号的拖放光标。
-  if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = "copy";
-  }
-  dragOver.value = true;
-}
-
-function onDragLeave(event: DragEvent) {
-  // 在子元素之间移动时 relatedTarget 仍在窗口内，不要误关闭遮罩。
-  const related = event.relatedTarget as Node | null;
-  if (!rootEl.value || !related || !rootEl.value.contains(related)) {
-    dragOver.value = false;
-  }
+function onGlobalDragEnd() {
+  dragOver.value = false;
 }
 
 function onPaste(event: ClipboardEvent) {
@@ -806,6 +833,13 @@ function changeAccount() {
 
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
+  // 捕获阶段监听整个页面，但只处理落在远程桌面窗口内的文件拖拽。
+  // 这样不会依赖某个子元素是否阻止冒泡，也能覆盖 WASM 画布。
+  window.addEventListener("dragenter", onGlobalDragEnter, true);
+  window.addEventListener("dragover", onGlobalDragOver, true);
+  window.addEventListener("dragleave", onGlobalDragLeave, true);
+  window.addEventListener("drop", onGlobalDrop, true);
+  window.addEventListener("dragend", onGlobalDragEnd, true);
   // 打开窗口就开始预下载 WASM 组件，避免点“连接”后才开始等 5MB；
   // 同一个页面里多个窗口会共用这次下载和编译结果。
   unsubscribeWasmProgress = onWasmProgress((ratio) => {
@@ -819,6 +853,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disconnect();
+  window.removeEventListener("dragenter", onGlobalDragEnter, true);
+  window.removeEventListener("dragover", onGlobalDragOver, true);
+  window.removeEventListener("dragleave", onGlobalDragLeave, true);
+  window.removeEventListener("drop", onGlobalDrop, true);
+  window.removeEventListener("dragend", onGlobalDragEnd, true);
   unsubscribeWasmProgress?.();
   unsubscribeWasmProgress = null;
   if (resizeTimer) clearTimeout(resizeTimer);
@@ -851,10 +890,6 @@ onBeforeUnmount(() => {
       "
       @pointerdown="focusWindow"
       @paste="onPaste"
-      @dragenter="onDragEnter"
-      @dragover="onDragOver"
-      @dragleave="onDragLeave"
-      @drop="onDrop"
       @mousemove="isFullscreen && showFullscreenBar()"
     >
       <div class="window-header" @pointerdown="startDrag" @dblclick="toggleMaximize">
@@ -908,7 +943,12 @@ onBeforeUnmount(() => {
               <i class="latency-dot"></i>
               {{ latency === null ? "--" : latency }} ms
             </span>
-            <n-button size="tiny" :disabled="!connected" @click="pickFiles">
+            <n-button
+              size="tiny"
+              :disabled="!connected"
+              title="拖拽显示禁止图标时，用这里选择文件发送到虚拟机"
+              @click="pickFiles"
+            >
               <template #icon><SendOutline /></template>
               发送文件
             </n-button>
