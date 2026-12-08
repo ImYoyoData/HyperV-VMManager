@@ -457,7 +457,8 @@ const SCANCODES: Record<string, number> = {
 /** 把键盘鼠标事件绑定到画布，返回解绑函数。 */
 export function bindInput(
   canvas: HTMLCanvasElement,
-  handle: () => RdpSessionHandle | null
+  handle: () => RdpSessionHandle | null,
+  forwardPaste?: () => boolean
 ): () => void {
   const send = (event: DeviceEvent) => {
     const active = handle();
@@ -471,15 +472,23 @@ export function bindInput(
     }
   };
 
+  const isPasteShortcut = (e: KeyboardEvent) =>
+    e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
+  // 拖入/发送文件后，虚拟机剪贴板里已经有文件列表，此时必须把 Ctrl+V
+  // 原样送进虚拟机，让资源管理器执行粘贴；否则右键能粘贴、快捷键不行。
+  let pasteForwardActive = false;
+
   const onKeyDown = (e: KeyboardEvent) => {
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
-    // Ctrl/Cmd+V 交给页面里的 paste 事件处理：这样能拿到本机剪贴板里的
-    // 文件并走 CLIPRDR 文件传输，也能在非 HTTPS 环境下可靠地粘贴文字。
-    // 这里不发送按键，避免虚拟机先粘贴一次旧剪贴板内容。
-    const isPasteShortcut =
-      e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
-    if (isPasteShortcut) return;
+    if (isPasteShortcut(e)) {
+      if (!forwardPaste?.()) {
+        // 本机剪贴板里有内容时交给页面里的 paste 事件处理：
+        // 这样可以拿到本机文件并走 CLIPRDR，也能在非 HTTPS 下可靠地粘贴文字。
+        return;
+      }
+      pasteForwardActive = true;
+    }
     e.preventDefault();
     e.stopPropagation();
     send(DeviceEvent.keyPressed(scancode));
@@ -487,9 +496,10 @@ export function bindInput(
   const onKeyUp = (e: KeyboardEvent) => {
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
-    const isPasteShortcut =
-      e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
-    if (isPasteShortcut) return;
+    if (isPasteShortcut(e)) {
+      if (!pasteForwardActive) return;
+      pasteForwardActive = false;
+    }
     e.preventDefault();
     e.stopPropagation();
     send(DeviceEvent.keyReleased(scancode));
@@ -558,6 +568,7 @@ export function bindInput(
       moveFrame = undefined;
     }
     pendingMove = null;
+    pasteForwardActive = false;
   };
 }
 

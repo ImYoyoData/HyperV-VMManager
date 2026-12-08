@@ -93,6 +93,9 @@ const clipboardReadable = computed(
 
 let session: RdpSessionHandle | null = null;
 let unbindInput: (() => void) | null = null;
+// 拖入/发送文件后，虚拟机剪贴板里是文件列表：下一次 Ctrl+V 要原样送进虚拟机，
+// 而不是被页面的本机剪贴板粘贴逻辑吞掉。
+const rdpPasteState = { forwardNextPaste: false };
 let unsubscribeWasmProgress: (() => void) | null = null;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 let clipboardTimer: ReturnType<typeof setInterval> | undefined;
@@ -278,7 +281,8 @@ async function connect() {
   statusText.value = "正在连接…";
 
   unbindInput?.();
-  unbindInput = bindInput(canvas.value, () => session);
+  rdpPasteState.forwardNextPaste = false;
+  unbindInput = bindInput(canvas.value, () => session, () => rdpPasteState.forwardNextPaste);
 
   try {
     if (minimized.value) emit("restore");
@@ -398,6 +402,7 @@ function disconnect() {
   const handle = session;
   session = null;
   connected.value = false;
+  rdpPasteState.forwardNextPaste = false;
   if (handle) {
     handle.releaseInputs();
     handle.close();
@@ -515,6 +520,8 @@ async function syncLocalClipboard(force: boolean) {
   if (!text) return;
   if (text === lastLocalText || text === lastRemoteText) return;
   lastLocalText = text;
+  // 本机文本已同步到虚拟机剪贴板，文件列表已被覆盖。
+  rdpPasteState.forwardNextPaste = false;
   await sendClipboardText(session, text);
 }
 
@@ -632,18 +639,29 @@ async function pingManagementServer(): Promise<void> {
 }
 
 // ---------- 文件传输 ----------
-function uploadFiles(files: File[]) {
+function uploadFiles(files: File[], fromLocalPaste = false) {
   if (!files.length) return;
   if (!session) {
     message.warning("请先连接虚拟机桌面，再拖入文件");
     return;
   }
   try {
-    const count = session.sendFiles(files);
+    const target = session;
+    const count = target.sendFiles(files);
+    // 文件已经通过 CLIPRDR 放进虚拟机剪贴板；下一次 Ctrl+V 必须交给虚拟机，
+    // 否则快捷键会被本机剪贴板逻辑吞掉，只能右键粘贴。
+    rdpPasteState.forwardNextPaste = true;
     message.success(
-      `已准备 ${count} 个文件。请到虚拟机里打开目标文件夹，按 Ctrl+V 粘贴保存。`,
+      `已把 ${count} 个文件放进虚拟机剪贴板。请在虚拟机里打开目标文件夹，按 Ctrl+V 或右键粘贴。`,
       { duration: 6000 }
     );
+    if (fromLocalPaste) {
+      // 这次 Ctrl+V 已经被页面拦截用于读取本机文件，直接把粘贴快捷键补发给虚拟机。
+      // 文件列表会留在虚拟机剪贴板里，后续 Ctrl+V 仍然继续转发。
+      window.setTimeout(() => {
+        if (session === target) sendPasteShortcut(target);
+      }, 150);
+    }
   } catch (err) {
     message.error(`文件传输失败：${errorMessage(err)}`);
   }
@@ -666,7 +684,9 @@ function onDragOver(event: DragEvent) {
 }
 
 function onDragLeave(event: DragEvent) {
-  if (event.currentTarget === event.target) {
+  // 在子元素之间移动时 relatedTarget 仍在窗口内，不要误关闭遮罩。
+  const related = event.relatedTarget as Node | null;
+  if (!rootEl.value || !related || !rootEl.value.contains(related)) {
     dragOver.value = false;
   }
 }
@@ -675,7 +695,7 @@ function onPaste(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files ?? []);
   if (files.length) {
     event.preventDefault();
-    uploadFiles(files);
+    uploadFiles(files, true);
     return;
   }
   // 文字粘贴：显式把这次粘贴的内容送进虚拟机，再发送 Ctrl+V。
@@ -683,6 +703,8 @@ function onPaste(event: ClipboardEvent) {
   const text = event.clipboardData?.getData("text/plain") ?? "";
   if (!text || !session) return;
   event.preventDefault();
+  // 本机文本即将覆盖虚拟机剪贴板，之后 Ctrl+V 不再走文件列表。
+  rdpPasteState.forwardNextPaste = false;
   const target = session;
   void (async () => {
     await sendClipboardText(target, text);
@@ -816,6 +838,9 @@ onBeforeUnmount(() => {
       "
       @pointerdown="focusWindow"
       @paste="onPaste"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
       @mousemove="isFullscreen && showFullscreenBar()"
     >
       <div class="window-header" @pointerdown="startDrag" @dblclick="toggleMaximize">
@@ -888,9 +913,6 @@ onBeforeUnmount(() => {
           v-show="!minimized"
           ref="stageWrap"
           class="window-body"
-          @dragover="onDragOver"
-          @dragleave="onDragLeave"
-          @drop="onDrop"
         >
           <canvas ref="canvas" class="rdp-canvas" tabindex="0"></canvas>
 
