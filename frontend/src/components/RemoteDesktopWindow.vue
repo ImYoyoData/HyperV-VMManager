@@ -676,10 +676,25 @@ function onDrop(event: DragEvent) {
   }
 }
 
+function onDragEnter(event: DragEvent) {
+  if (!session) return;
+  // dragenter 也要阻止默认行为并指定 copy，部分浏览器才会在进入窗口时
+  // 立刻把光标切换成“可复制”的拖放光标，而不是禁止图标。
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = "copy";
+  }
+  dragOver.value = true;
+}
+
 function onDragOver(event: DragEvent) {
   // 必须阻止默认行为，浏览器才会把文件交给页面而不是直接打开。
   event.preventDefault();
   if (!session) return;
+  // 明确告诉浏览器这是“复制”操作：鼠标会显示带加号的拖放光标。
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = "copy";
+  }
   dragOver.value = true;
 }
 
@@ -824,6 +839,7 @@ onBeforeUnmount(() => {
         maximized,
         minimized,
         fullscreen: isFullscreen,
+        'file-drag': dragOver,
       }"
       :style="
         maximized || isFullscreen
@@ -838,6 +854,7 @@ onBeforeUnmount(() => {
       "
       @pointerdown="focusWindow"
       @paste="onPaste"
+      @dragenter="onDragEnter"
       @dragover="onDragOver"
       @dragleave="onDragLeave"
       @drop="onDrop"
@@ -1294,6 +1311,13 @@ onBeforeUnmount(() => {
 .rdp-window.maximized .rdp-canvas {
   max-width: 100%;
   max-height: 100%;
+}
+
+/* 拖入文件时显示“可复制”的拖放光标。WASM 会把远程桌面光标写成
+   画布的内联样式，所以这里必须用 !important 覆盖。 */
+.rdp-window.file-drag,
+.rdp-window.file-drag .rdp-canvas {
+  cursor: copy !important;
 }
 
 .connect-overlay {
