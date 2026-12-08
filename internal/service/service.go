@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	appVersion   = "0.14.8"
+	appVersion   = "0.15.0"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -1232,6 +1232,24 @@ func (s *HyperVService) validateAPIKeyRequest(request APIKeyRequest) error {
 	return nil
 }
 
+// webAuthKey 返回网页登录 token 的持久化 HMAC 密钥。
+// 密钥第一次生成后保存在数据目录，应用/服务重启不会让已登录的浏览器失效。
+func (s *HyperVService) webAuthKey() []byte {
+	path := filepath.Join(s.settings.DataDir(), "web-auth.key")
+	if data, err := os.ReadFile(path); err == nil && len(data) >= 32 {
+		return data
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		applog.Warn("生成网页登录密钥失败: %v", err)
+		return nil
+	}
+	if err := os.WriteFile(path, key, 0o600); err != nil {
+		applog.Warn("保存网页登录密钥失败（重启后需要重新登录）: %v", err)
+	}
+	return key
+}
+
 // webConfig 把设置映射成网页服务的运行时配置。启动、保存和更新凭据
 // 共用同一份映射，避免漏掉 HTTPS 等字段。
 func (s *HyperVService) webConfig(value settings.Settings) httpapi.Config {
@@ -1242,6 +1260,7 @@ func (s *HyperVService) webConfig(value settings.Settings) httpapi.Config {
 		Username:      value.Web.Username,
 		Password:      value.Web.Password,
 		APIKeys:       value.APIKeys,
+		AuthKey:       s.webAuthKey(),
 		TLS: httpapi.TLSConfig{
 			Enabled:       value.Web.TLSEnabled,
 			Mode:          value.Web.TLSMode,

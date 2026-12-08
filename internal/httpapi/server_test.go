@@ -1381,3 +1381,91 @@ func TestServerFallsBackToHTTPWhenAutoCertificateMissing(t *testing.T) {
 		t.Fatal("回退 HTTP 时应说明原因")
 	}
 }
+
+func cookieValue(cookies []*http.Cookie, name string) string {
+	for _, cookie := range cookies {
+		if cookie.Name == name {
+			return cookie.Value
+		}
+	}
+	return ""
+}
+
+func requestWithCookie(method, url, name, value string) (*http.Response, []byte) {
+	request, _ := http.NewRequest(method, url, nil)
+	if name != "" {
+		request.AddCookie(&http.Cookie{Name: name, Value: value})
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return &http.Response{StatusCode: 0}, []byte(err.Error())
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return response, body
+}
+
+func TestSessionAndRefreshTokenSurviveRestart(t *testing.T) {
+	key := bytes.Repeat([]byte{9}, 32)
+	newServer := func() (*httpapi.Server, string, func()) {
+		server := httpapi.New(&fakeBackend{}, nil)
+		status := server.Apply(httpapi.Config{
+			Enabled:       true,
+			ListenAddress: "127.0.0.1",
+			Port:          0,
+			Username:      "admin",
+			Password:      "secret",
+			AuthKey:       key,
+			CaptchaDebug:  true,
+		})
+		if !status.Running {
+			t.Fatalf("API 启动失败: %s", status.Error)
+		}
+		return server, "http://" + status.Address, server.Shutdown
+	}
+
+	server, base, _ := newServer()
+	captchaToken := solveCaptcha(t, base)
+	response, body := doRequest(t, http.MethodPost, base+"/api/v1/auth/login", "", map[string]string{
+		"username": "admin", "password": "secret", "captchaToken": captchaToken,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("登录失败: %d %s", response.StatusCode, body)
+	}
+	access := cookieValue(response.Cookies(), "hvvm_session")
+	refresh := cookieValue(response.Cookies(), "hvvm_refresh")
+	if access == "" || refresh == "" {
+		t.Fatalf("登录应同时签发访问与刷新 token，实际 access=%q refresh=%q", access, refresh)
+	}
+
+	// 模拟应用重启：换一个监听端口，但使用同一份持久化签名密钥。
+	server.Shutdown()
+	server2, base2, shutdown2 := newServer()
+	defer shutdown2()
+
+	me, meBody := requestWithCookie(http.MethodGet, base2+"/api/v1/auth/me", "hvvm_session", access)
+	if me.StatusCode != http.StatusOK {
+		t.Fatalf("重启后访问 token 应仍然有效，实际 %d: %s", me.StatusCode, meBody)
+	}
+
+	refreshResponse, refreshBody := requestWithCookie(http.MethodPost, base2+"/api/v1/auth/refresh", "hvvm_refresh", refresh)
+	if refreshResponse.StatusCode != http.StatusOK {
+		t.Fatalf("重启后 refresh token 应仍然有效，实际 %d: %s", refreshResponse.StatusCode, refreshBody)
+	}
+	if cookieValue(refreshResponse.Cookies(), "hvvm_session") == "" {
+		t.Fatal("refresh 应返回新的访问 token")
+	}
+
+	// 改密码后旧 token 必须失效。
+	server2.UpdateAuth(httpapi.Config{
+		Enabled:  true,
+		Username: "admin",
+		Password: "newsecret",
+		AuthKey:  key,
+	})
+	me, _ = requestWithCookie(http.MethodGet, base2+"/api/v1/auth/me", "hvvm_session", access)
+	if me.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("改密码后旧访问 token 应失效，实际 %d", me.StatusCode)
+	}
+}

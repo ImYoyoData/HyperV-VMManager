@@ -14,34 +14,58 @@ const form = reactive({
   password: "",
 });
 const loading = ref(false);
+const showCaptcha = ref(false);
 const captchaToken = ref("");
 const captchaResetKey = ref(0);
+const captchaError = ref("");
 
-async function submit() {
+function requestLogin() {
   if (isWebMode === false) {
-    await router.replace("/");
+    void router.replace("/");
     return;
   }
   if (!form.username.trim() || !form.password) {
     message.warning("请输入用户名和密码");
     return;
   }
+  // 先校验账号密码格式，点登录后才弹出滑块，不再让滑块一直占着页面。
   if (!captchaToken.value) {
-    message.warning("请先拖动滑块完成验证");
+    captchaError.value = "";
+    showCaptcha.value = true;
     return;
   }
+  void loginWithCaptcha(captchaToken.value);
+}
+
+async function loginWithCaptcha(token: string) {
   loading.value = true;
+  captchaError.value = "";
   try {
-    await webLogin(form.username.trim(), form.password, captchaToken.value);
+    await webLogin(form.username.trim(), form.password, token);
+    showCaptcha.value = false;
     await router.replace("/");
   } catch (err) {
-    message.error(errorMessage(err));
+    captchaError.value = errorMessage(err);
+    message.error(captchaError.value);
     // 登录接口会消费滑块 token，失败后必须重新验证。
     captchaToken.value = "";
     captchaResetKey.value += 1;
   } finally {
     loading.value = false;
   }
+}
+
+function onCaptchaToken(token: string) {
+  captchaToken.value = token;
+  if (token && showCaptcha.value) {
+    void loginWithCaptcha(token);
+  }
+}
+
+function closeCaptcha() {
+  if (loading.value) return;
+  showCaptcha.value = false;
+  captchaError.value = "";
 }
 </script>
 
@@ -56,7 +80,7 @@ async function submit() {
         </div>
       </div>
 
-      <n-form label-placement="top" size="large" @submit.prevent="submit">
+      <n-form label-placement="top" size="large" @submit.prevent="requestLogin">
         <n-form-item label="用户名">
           <n-input v-model:value="form.username" placeholder="用户名">
             <template #prefix>
@@ -70,7 +94,7 @@ async function submit() {
             type="password"
             show-password-on="click"
             placeholder="密码"
-            @keyup.enter="submit"
+            @keyup.enter="requestLogin"
           >
             <template #prefix>
               <n-icon :component="LockClosedOutline" />
@@ -79,30 +103,52 @@ async function submit() {
         </n-form-item>
       </n-form>
 
-      <SliderCaptcha
-        v-model:token="captchaToken"
-        :reset-key="captchaResetKey"
-        :disabled="loading"
-      />
-
       <n-button
         type="primary"
         block
         size="large"
         :loading="loading"
-        :disabled="!captchaToken"
         style="margin-top: 6px"
-        @click="submit"
+        @click="requestLogin"
       >
         登录
       </n-button>
 
       <div class="login-hint">
-        滑块验证由服务端生成和校验，未通过验证无法提交登录请求。
-        默认用户名 <span class="mono-text">admin</span>，密码可在桌面端
+        点击登录后会弹出滑块验证。默认用户名
+        <span class="mono-text">admin</span>，密码可在桌面端
         “设置 → 网页服务端”中查看或修改。
       </div>
     </div>
+
+    <n-modal
+      v-model:show="showCaptcha"
+      preset="card"
+      title="安全验证"
+      style="width: 380px; max-width: calc(100vw - 32px)"
+      :mask-closable="!loading"
+      :closable="!loading"
+    >
+      <div class="captcha-intro">拖动滑块完成验证后会自动登录。</div>
+      <SliderCaptcha
+        :reset-key="captchaResetKey"
+        :disabled="loading"
+        @update:token="onCaptchaToken"
+      />
+      <n-alert
+        v-if="captchaError"
+        type="error"
+        :show-icon="true"
+        style="margin-top: 10px"
+      >
+        {{ captchaError }}
+      </n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button size="small" :disabled="loading" @click="closeCaptcha">取消</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -167,5 +213,11 @@ async function submit() {
   line-height: 1.7;
   color: var(--muted);
   text-align: center;
+}
+
+.captcha-intro {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
 }
 </style>

@@ -270,6 +270,30 @@ export const isBrowserMode = isWebMode || isServerMode;
 
 interface WebRequestOptions {
   silent?: boolean;
+  /** 内部使用：刷新 token 本身或登录失败时不要再触发刷新。 */
+  skipRefresh?: boolean;
+}
+
+let refreshPromise: Promise<boolean> | null = null;
+
+/** 用 refresh cookie 换取新的访问 token；并发请求共用一次刷新。 */
+function refreshWebSession(): Promise<boolean> {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const response = await fetch("/api/v1/auth/refresh", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        return response.ok;
+      } catch {
+        return false;
+      }
+    })().finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
 }
 
 async function webFetch<T>(
@@ -281,51 +305,66 @@ async function webFetch<T>(
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  const canRefresh =
+    !options.skipRefresh &&
+    !path.startsWith("/auth/login") &&
+    !path.startsWith("/auth/captcha") &&
+    !path.startsWith("/auth/logout") &&
+    !path.startsWith("/auth/refresh");
 
-  // 请求超时：宿主机执行 PowerShell 可能较慢，但超过 30 秒仍然没有响应时
-  // 应该明确告诉用户，而不是让按钮一直转圈。
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30000);
-  let response: Response;
-  try {
-    response = await fetch(`/api/v1${path}`, {
-      credentials: "same-origin",
-      signal: controller.signal,
-      ...init,
-      headers,
-    });
-  } catch (err) {
-    // fetch 本身失败（服务未启动、网络断开）时浏览器只抛英文 TypeError，
-    // 这里替换成可执行的中文提示。
-    if ((err as Error)?.name === "AbortError") {
-      throw new Error("请求超时：管理服务 30 秒内没有响应，请稍后重试或查看服务端日志。");
-    }
-    throw new Error("无法连接到管理服务，请确认服务仍在运行后重试。");
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  const text = await response.text();
-  let data: unknown = null;
-  if (text) {
+  // 401 时先用 refresh token 静默续期，再重试一次原请求。
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // 请求超时：宿主机执行 PowerShell 可能较慢，但超过 30 秒仍然没有响应时
+    // 应该明确告诉用户，而不是让按钮一直转圈。
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    let response: Response;
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
+      response = await fetch(`/api/v1${path}`, {
+        credentials: "same-origin",
+        signal: controller.signal,
+        ...init,
+        headers,
+      });
+    } catch (err) {
+      // fetch 本身失败（服务未启动、网络断开）时浏览器只抛英文 TypeError，
+      // 这里替换成可执行的中文提示。
+      if ((err as Error)?.name === "AbortError") {
+        throw new Error("请求超时：管理服务 30 秒内没有响应，请稍后重试或查看服务端日志。");
+      }
+      throw new Error("无法连接到管理服务，请确认服务仍在运行后重试。");
+    } finally {
+      clearTimeout(timeout);
     }
+
+    const text = await response.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    if (!response.ok) {
+      if (response.status === 401 && attempt === 0 && canRefresh) {
+        if (await refreshWebSession()) {
+          continue;
+        }
+      }
+      if (response.status === 401 && !options.silent) {
+        window.dispatchEvent(new CustomEvent("hvvm:unauthorized"));
+      }
+      let message = defaultStatusMessage(response.status);
+      if (data && typeof data === "object" && "error" in data) {
+        const error = String((data as Record<string, unknown>).error).trim();
+        if (error) message = error;
+      }
+      throw new Error(message);
+    }
+    return data as T;
   }
-  if (!response.ok) {
-    if (response.status === 401 && !options.silent) {
-      window.dispatchEvent(new CustomEvent("hvvm:unauthorized"));
-    }
-    let message = defaultStatusMessage(response.status);
-    if (data && typeof data === "object" && "error" in data) {
-      const error = String((data as Record<string, unknown>).error).trim();
-      if (error) message = error;
-    }
-    throw new Error(message);
-  }
-  return data as T;
+  throw new Error(defaultStatusMessage(401));
 }
 
 /** 服务端没给出具体原因时的兜底文案，说清楚发生了什么以及该做什么。 */

@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,7 +40,14 @@ import (
 	"hypervvmmanager/internal/webcert"
 )
 
-const sessionCookieName = "hvvm_session"
+const (
+	sessionCookieName = "hvvm_session"
+	refreshCookieName = "hvvm_refresh"
+	// 访问 token 有效期较短；过期后前端用 refresh cookie 静默续期。
+	accessTokenTTL = 12 * time.Hour
+	// refresh token 有效期较长，且签名密钥持久化在数据目录，应用重启后仍然有效。
+	refreshTokenTTL = 30 * 24 * time.Hour
+)
 
 // TLSConfig 是网页控制台的 HTTPS 配置。
 type TLSConfig struct {
@@ -64,6 +74,9 @@ type Config struct {
 	Password      string
 	APIKeys       []settings.APIKey
 	TLS           TLSConfig
+	// AuthKey 是登录 token 的 HMAC 密钥。由服务层从数据目录持久化读取，
+	// 这样应用重启后访问/刷新 token 仍然有效。
+	AuthKey []byte
 	// CaptchaDebug 仅供测试使用：在验证码响应中附带正确偏移量。
 	// 生产配置必须保持 false，否则滑块验证会失去意义。
 	CaptchaDebug bool
@@ -190,9 +203,11 @@ type Backend interface {
 	IsAdmin() bool
 }
 
-type session struct {
-	Username string
-	Expires  time.Time
+type sessionClaims struct {
+	Username string `json:"u"`
+	Kind     string `json:"k"` // access | refresh
+	Version  string `json:"v"`
+	Expires  int64  `json:"e"`
 }
 
 // loginAttempt 记录单个客户端地址的失败次数，用于限制网页控制台的暴力破解。
@@ -229,10 +244,10 @@ type Server struct {
 	mu            sync.Mutex
 	server        *http.Server
 	cfg           Config
+	authKey       []byte
 	status        Status
 	tlsManager    *autocert.Manager
 	challenge     *webcert.ChallengeServer
-	sessions      map[string]session
 	loginAttempts map[string]*loginAttempt
 	captcha       *captcha.Store
 	captchaIssued map[string]*captchaRate
@@ -243,7 +258,6 @@ func New(backend Backend, assets fs.FS) *Server {
 		backend:       backend,
 		assets:        assets,
 		status:        Status{Enabled: false},
-		sessions:      map[string]session{},
 		loginAttempts: map[string]*loginAttempt{},
 		captcha:       captcha.NewStore(),
 		captchaIssued: map[string]*captchaRate{},
@@ -255,8 +269,15 @@ func (s *Server) Apply(cfg Config) Status {
 	s.Shutdown()
 
 	s.mu.Lock()
+	if len(cfg.AuthKey) < 32 {
+		// 测试或旧调用没有提供持久化密钥时生成一个临时密钥，
+		// 生产路径由服务层从数据目录读取，保证重启后 token 仍有效。
+		key := make([]byte, 32)
+		_, _ = rand.Read(key)
+		cfg.AuthKey = key
+	}
+	s.authKey = append([]byte(nil), cfg.AuthKey...)
 	s.cfg = cfg
-	s.sessions = map[string]session{}
 	s.mu.Unlock()
 
 	if !cfg.Enabled {
@@ -498,14 +519,14 @@ func (s *Server) ObtainCertificate(ctx context.Context, req CertificateRequest) 
 func (s *Server) UpdateAuth(cfg Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 密码变了就作废所有已登录会话：否则改密码无法把旧会话踢下线，
-	// 而改密码是用户唯一能用的“强制下线”手段。
-	if cfg.Username != s.cfg.Username || cfg.Password != s.cfg.Password {
-		s.sessions = map[string]session{}
-	}
+	// 密码变了以后旧的签名 token 会自动失效（token 里带版本号），
+	// 不需要在内存里维护会话表；改密码仍然能把所有浏览器踢下线。
 	s.cfg.Username = cfg.Username
 	s.cfg.Password = cfg.Password
 	s.cfg.APIKeys = cfg.APIKeys
+	if len(cfg.AuthKey) >= 32 {
+		s.authKey = append([]byte(nil), cfg.AuthKey...)
+	}
 }
 
 func (s *Server) withAuth(next http.Handler) http.Handler {
@@ -514,6 +535,7 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		// 静态资源、登录页、滑块验证与 AI 技能包需要匿名可访问。
 		anonymous := path == "/api/v1/health" ||
 			path == "/api/v1/auth/login" ||
+			path == "/api/v1/auth/refresh" ||
 			path == "/api/v1/auth/captcha" ||
 			path == "/api/v1/auth/captcha/verify" ||
 			path == "/api/v1/skill.md"
@@ -587,35 +609,137 @@ func verifySameOrigin(r *http.Request) error {
 	return fmt.Errorf("拒绝来自 %s 的跨站请求", parsed.Host)
 }
 
+// sessionVersion 把当前用户名/密码混进 token 签名：改密码或改用户名后，
+// 已签发的访问/刷新 token 会自动失效。
+func sessionVersion(key []byte, username, password string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(username))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(password))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+func (s *Server) signSession(kind, username string, ttl time.Duration) (string, time.Time) {
+	s.mu.Lock()
+	key := append([]byte(nil), s.authKey...)
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	expires := time.Now().Add(ttl)
+	claims := sessionClaims{
+		Username: username,
+		Kind:     kind,
+		Version:  sessionVersion(key, cfg.Username, cfg.Password),
+		Expires:  expires.Unix(),
+	}
+	payload, _ := json.Marshal(claims)
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(encoded))
+	signature := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return encoded + "." + signature, expires
+}
+
+func (s *Server) verifySession(token, kind string) (*sessionClaims, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return nil, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, false
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+
+	s.mu.Lock()
+	key := append([]byte(nil), s.authKey...)
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(parts[0]))
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return nil, false
+	}
+	var claims sessionClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, false
+	}
+	if claims.Kind != kind || time.Now().Unix() >= claims.Expires {
+		return nil, false
+	}
+	if claims.Version != sessionVersion(key, cfg.Username, cfg.Password) {
+		return nil, false
+	}
+	return &claims, true
+}
+
+func (s *Server) issueSessionCookies(w http.ResponseWriter, r *http.Request, username string) {
+	access, accessExpires := s.signSession("access", username, accessTokenTTL)
+	refresh, refreshExpires := s.signSession("refresh", username, refreshTokenTTL)
+	secure := r.TLS != nil
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    access,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		Expires:  accessExpires,
+		MaxAge:   int(accessTokenTTL.Seconds()),
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     refreshCookieName,
+		Value:    refresh,
+		Path:     "/api/v1/auth",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		Expires:  refreshExpires,
+		MaxAge:   int(refreshTokenTTL.Seconds()),
+	})
+}
+
+func (s *Server) clearSessionCookies(w http.ResponseWriter) {
+	expired := time.Unix(1, 0)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  expired,
+		MaxAge:   -1,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     refreshCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  expired,
+		MaxAge:   -1,
+	})
+}
+
 func (s *Server) authenticate(r *http.Request) *authInfo {
-	var (
-		username   string
-		hasSession bool
-		cfg        Config
-	)
 	sessionToken := ""
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		sessionToken = cookie.Value
 	}
-
-	s.mu.Lock()
 	if sessionToken != "" {
-		if sess, ok := s.sessions[sessionToken]; ok {
-			if time.Now().Before(sess.Expires) {
-				username = sess.Username
-				hasSession = true
-			} else {
-				delete(s.sessions, sessionToken)
-			}
+		if claims, ok := s.verifySession(sessionToken, "access"); ok {
+			return &authInfo{IsWeb: true, Username: claims.Username}
 		}
 	}
-	cfg = s.cfg
+
+	s.mu.Lock()
+	cfg := s.cfg
 	s.mu.Unlock()
-
-	if hasSession {
-		return &authInfo{IsWeb: true, Username: username}
-	}
-
 	token := bearerToken(r)
 	if token == "" {
 		return nil
@@ -745,6 +869,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/captcha", s.handleCaptcha)
 	mux.HandleFunc("POST /api/v1/auth/captcha/verify", s.handleCaptchaVerify)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleMe)
 
@@ -1258,29 +1383,33 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearLoginFailures(r)
 
-	token := randomHex(16)
-	expires := time.Now().Add(12 * time.Hour)
-	s.mu.Lock()
-	now := time.Now()
-	for key, sess := range s.sessions {
-		if now.After(sess.Expires) {
-			delete(s.sessions, key)
-		}
-	}
-	s.sessions[token] = session{Username: cfg.Username, Expires: expires}
-	s.mu.Unlock()
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
-		Expires:  expires,
-		MaxAge:   12 * 60 * 60,
-	})
+	// 访问 token + 刷新 token 都用持久化密钥签名：应用重启后 token 仍然有效，
+	// 访问 token 过期时前端用 refresh cookie 静默续期。
+	s.issueSessionCookies(w, r, cfg.Username)
 	writeJSON(w, http.StatusOK, map[string]any{"username": cfg.Username})
+}
+
+// handleRefresh 用 refresh token 换取新的访问 token。
+// refresh cookie 只发送到 /api/v1/auth 路径，降低暴露面。
+func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if err := verifySameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
+	cookie, err := r.Cookie(refreshCookieName)
+	if err != nil {
+		s.clearSessionCookies(w)
+		writeError(w, http.StatusUnauthorized, errors.New("登录状态已失效，请重新登录"))
+		return
+	}
+	claims, ok := s.verifySession(cookie.Value, "refresh")
+	if !ok {
+		s.clearSessionCookies(w)
+		writeError(w, http.StatusUnauthorized, errors.New("登录状态已失效，请重新登录"))
+		return
+	}
+	s.issueSessionCookies(w, r, claims.Username)
+	writeJSON(w, http.StatusOK, map[string]any{"username": claims.Username})
 }
 
 func loginClientIP(r *http.Request) string {
@@ -1351,18 +1480,7 @@ func (s *Server) clearLoginFailures(r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		s.mu.Lock()
-		delete(s.sessions, cookie.Value)
-		s.mu.Unlock()
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
+	s.clearSessionCookies(w)
 	w.WriteHeader(http.StatusOK)
 }
 
