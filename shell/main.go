@@ -1,7 +1,8 @@
 // Hyper-V 网页控制台套壳。
 //
 // 首次启动读取本地配置中的控制台地址；没有地址时显示设置页，保存后自动加载。
-// 之后每次启动都直接打开保存的地址，也可以在「服务器 → 更改服务器地址…」里修改。
+// 可以配置多个地址，启动时自动选择延迟最低且能连通的一台，也可以在
+// 「服务器 → 切换服务器…」里查看延迟并手动切换。
 //
 // 套壳使用 Wails v3（Windows 上是 WebView2，macOS 上是 WKWebView），体积远小于
 // Electron。远程控制台通过本机反向代理访问，见 proxy.go。
@@ -18,7 +19,7 @@ import (
 
 func main() {
 	initial := readConfig()
-	proxy, err := newProxyServer(initial.URL)
+	proxy, err := newProxyServer(initial)
 	if err != nil {
 		log.Fatalf("启动套壳失败：%v", err)
 	}
@@ -82,8 +83,8 @@ func main() {
 
 func buildMenu(app *application.App, window *application.WebviewWindow, proxy *proxyServer) *application.Menu {
 	serverMenu := application.NewMenu()
-	serverMenu.Add("更改服务器地址…").OnClick(func(*application.Context) {
-		window.SetURL(proxy.setupURL())
+	serverMenu.Add("切换服务器…").OnClick(func(*application.Context) {
+		window.SetURL(proxy.serversURL())
 		window.Focus()
 	})
 	serverMenu.Add("重新加载").SetAccelerator("CmdOrCtrl+R").OnClick(func(*application.Context) {

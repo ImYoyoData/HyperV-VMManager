@@ -12,9 +12,12 @@ import (
 // version 由构建脚本通过 -ldflags "-X main.version=..." 注入。
 var version = "dev"
 
-// 套壳自己的配置：只记住网页控制台地址。
+// 套壳自己的配置：记住所有网页控制台地址以及当前使用的地址。
 type config struct {
-	URL string `json:"url"`
+	Servers []string `json:"servers,omitempty"`
+	Current string   `json:"current,omitempty"`
+	// URL 是旧版单地址配置的字段，只用于读取迁移，不会再写入。
+	URL string `json:"url,omitempty"`
 }
 
 const configDirName = "HyperV-Console-Shell"
@@ -61,12 +64,58 @@ func readConfigFile(path string) (config, bool) {
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return config{}, false
 	}
-	value.URL = strings.TrimSpace(value.URL)
-	return value, true
+	return normalizeConfig(value), true
+}
+
+// normalizeConfig 规范化地址列表：补全协议、去重、丢掉非法地址，
+// 并保证 current 一定指向列表里的某一项。
+func normalizeConfig(value config) config {
+	servers := normalizeServerList(append(append([]string{}, value.Servers...), value.URL))
+	current := ""
+	if value.Current != "" {
+		if normalized, err := normalizeURL(value.Current); err == nil && containsString(servers, normalized) {
+			current = normalized
+		}
+	}
+	if current == "" && len(servers) > 0 {
+		current = servers[0]
+	}
+	return config{Servers: servers, Current: current}
+}
+
+// normalizeServerList 规范化并去重服务器地址，保持原有顺序。
+func normalizeServerList(input []string) []string {
+	seen := make(map[string]bool, len(input))
+	servers := make([]string, 0, len(input))
+	for _, raw := range input {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		normalized, err := normalizeURL(raw)
+		if err != nil {
+			continue
+		}
+		if seen[normalized] {
+			continue
+		}
+		seen[normalized] = true
+		servers = append(servers, normalized)
+	}
+	return servers
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // writeConfig 保存配置。配置文件里只有服务器地址，不包含任何凭据。
 func writeConfig(value config) error {
+	normalized := normalizeConfig(value)
 	path, err := configPath()
 	if err != nil {
 		return err
@@ -74,7 +123,7 @@ func writeConfig(value config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(value, "", "  ")
+	raw, err := json.MarshalIndent(normalized, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -103,5 +152,9 @@ func normalizeURL(input string) (string, error) {
 		return "", errors.New("地址缺少主机名")
 	}
 	parsed.Scheme = scheme
+	// 只有根路径时去掉末尾斜杠，让 https://host 和 https://host/ 视为同一个地址。
+	if parsed.Path == "/" && parsed.RawQuery == "" && parsed.Fragment == "" {
+		parsed.Path = ""
+	}
 	return parsed.String(), nil
 }

@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
@@ -20,8 +21,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -33,27 +36,60 @@ const (
 	// 固定端口让 WebView 的 Cookie（登录会话）在套壳重启后仍然有效。
 	preferredPort = 17891
 	assumedPorts  = 5
+	// 单个服务器的探测超时；启动时所有服务器并发探测。
+	probeTimeout = 3 * time.Second
+	// 探测结果缓存时间，避免打开服务器列表时重复等待。
+	probeCacheTTL = 15 * time.Second
 )
 
-type proxyServer struct {
-	srv    *http.Server
-	ln     net.Listener
-	port   int
-	target atomic.Pointer[url.URL]
-	proxy  *httputil.ReverseProxy
+// probeResult 是一个服务器的连通性与延迟检测结果。
+type probeResult struct {
+	URL       string `json:"url"`
+	Reachable bool   `json:"reachable"`
+	LatencyMS int64  `json:"latencyMs"`
+	Error     string `json:"error,omitempty"`
 }
 
-// newProxyServer 启动本机反向代理。initialURL 为空时先展示设置页。
-func newProxyServer(initialURL string) (*proxyServer, error) {
-	return newProxyServerOnPort(initialURL, preferredPort)
+type probeSnapshot struct {
+	Servers   []string      `json:"servers"`
+	Results   []probeResult `json:"results"`
+	CheckedAt time.Time     `json:"checkedAt"`
+}
+
+type proxyServer struct {
+	srv         *http.Server
+	ln          net.Listener
+	port        int
+	target      atomic.Pointer[url.URL]
+	proxy       *httputil.ReverseProxy
+	probeClient *http.Client
+
+	mu      sync.RWMutex
+	servers []string
+	current string
+
+	lastProbe atomic.Pointer[probeSnapshot]
+
+	// autoSelect 切换了服务器时，在第一个代理响应里清掉旧服务器的登录 Cookie。
+	pendingCookieClear atomic.Bool
+}
+
+// newProxyServer 启动本机反向代理，并在启动时自动选择延迟最低的可用服务器。
+func newProxyServer(cfg config) (*proxyServer, error) {
+	return newProxyServerOnPort(cfg, preferredPort)
 }
 
 // newProxyServerOnPort 允许测试指定端口；startPort 为 0 时由系统分配。
-func newProxyServerOnPort(initialURL string, startPort int) (*proxyServer, error) {
-	p := &proxyServer{}
-
-	if target, err := parseTarget(initialURL); err == nil && target != nil {
-		p.target.Store(target)
+func newProxyServerOnPort(cfg config, startPort int) (*proxyServer, error) {
+	normalized := normalizeConfig(cfg)
+	p := &proxyServer{
+		servers: normalized.Servers,
+		current: normalized.Current,
+	}
+	if normalized.Current != "" {
+		if target, err := url.Parse(normalized.Current); err == nil {
+			p.target.Store(target)
+		}
 	}
 
 	attempts := assumedPorts
@@ -91,6 +127,14 @@ func newProxyServerOnPort(initialURL string, startPort int) (*proxyServer, error
 		}).DialContext,
 	}
 
+	p.probeClient = &http.Client{
+		Transport: transport.Clone(),
+		Timeout:   probeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	p.proxy = &httputil.ReverseProxy{
 		Director:       p.director,
 		Transport:      transport,
@@ -111,6 +155,9 @@ func newProxyServerOnPort(initialURL string, startPort int) (*proxyServer, error
 			log.Printf("套壳代理退出：%v", err)
 		}
 	}()
+
+	// 启动时并发检测所有已配置地址，自动切到能连通且延迟最低的一个。
+	p.autoSelect()
 
 	return p, nil
 }
@@ -135,6 +182,10 @@ func (p *proxyServer) setupURL() string {
 	return p.baseURL() + "__shell/setup"
 }
 
+func (p *proxyServer) serversURL() string {
+	return p.baseURL() + "__shell/servers"
+}
+
 func (p *proxyServer) currentTarget() *url.URL {
 	return p.target.Load()
 }
@@ -146,34 +197,222 @@ func (p *proxyServer) currentTargetURL() string {
 	return ""
 }
 
-// setTarget 切换代理目标；地址非法时保持原目标不变。
-func (p *proxyServer) setTarget(raw string) (string, error) {
-	target, err := parseTarget(raw)
-	if err != nil {
-		return "", err
+func (p *proxyServer) serverList() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return append([]string{}, p.servers...)
+}
+
+func (p *proxyServer) currentServer() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.current
+}
+
+// applyConfig 保存新的服务器列表与当前地址，并立即切换代理目标。
+func (p *proxyServer) applyConfig(servers []string, current string) (config, bool, error) {
+	normalized := normalizeConfig(config{Servers: servers, Current: current})
+
+	p.mu.Lock()
+	changed := p.current != normalized.Current
+	p.servers = normalized.Servers
+	p.current = normalized.Current
+	var target *url.URL
+	if normalized.Current != "" {
+		target, _ = url.Parse(normalized.Current)
 	}
 	p.target.Store(target)
-	return target.String(), nil
+	p.mu.Unlock()
+
+	if err := writeConfig(normalized); err != nil {
+		return normalized, changed, err
+	}
+	return normalized, changed, nil
+}
+
+// switchServer 切换到列表里的某个地址。
+func (p *proxyServer) switchServer(raw string) (string, bool, error) {
+	normalized, err := normalizeURL(raw)
+	if err != nil {
+		return "", false, err
+	}
+
+	p.mu.Lock()
+	if !containsString(p.servers, normalized) {
+		p.mu.Unlock()
+		return "", false, errors.New("该地址不在服务器列表中")
+	}
+	changed := p.current != normalized
+	p.current = normalized
+	target, _ := url.Parse(normalized)
+	p.target.Store(target)
+	servers := append([]string{}, p.servers...)
+	p.mu.Unlock()
+
+	if err := writeConfig(config{Servers: servers, Current: normalized}); err != nil {
+		return normalized, changed, err
+	}
+	return normalized, changed, nil
+}
+
+// autoSelect 并发探测所有服务器，自动选择能连通且延迟最低的一个。
+func (p *proxyServer) autoSelect() {
+	servers := p.serverList()
+	if len(servers) == 0 {
+		return
+	}
+	snapshot := p.probeAndStore(servers)
+	best := chooseFastest(snapshot.Results)
+	if best == "" {
+		// 全部不通时清空代理目标，窗口会打开服务器列表并提示重新配置。
+		p.target.Store(nil)
+		return
+	}
+	p.mu.Lock()
+	if p.current != best {
+		p.pendingCookieClear.Store(true)
+	}
+	p.current = best
+	target, _ := url.Parse(best)
+	p.target.Store(target)
+	p.mu.Unlock()
+
+	_ = writeConfig(config{Servers: servers, Current: best})
+}
+
+func chooseFastest(results []probeResult) string {
+	best := ""
+	bestMS := int64(0)
+	for _, result := range results {
+		if !result.Reachable {
+			continue
+		}
+		if best == "" || result.LatencyMS < bestMS {
+			best = result.URL
+			bestMS = result.LatencyMS
+		}
+	}
+	return best
+}
+
+func (p *proxyServer) probeAll(servers []string) []probeResult {
+	results := make([]probeResult, len(servers))
+	var wg sync.WaitGroup
+	for i, raw := range servers {
+		wg.Add(1)
+		go func(index int, address string) {
+			defer wg.Done()
+			results[index] = p.probeOne(address)
+		}(i, raw)
+	}
+	wg.Wait()
+	return results
+}
+
+func (p *proxyServer) probeOne(raw string) probeResult {
+	result := probeResult{URL: raw}
+	target, err := parseTarget(raw)
+	if err != nil {
+		result.Error = "地址格式不正确"
+		return result
+	}
+	result.URL = target.String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		result.Error = "地址格式不正确"
+		return result
+	}
+	request.Header.Set("User-Agent", "HyperV-Console-Shell/"+version)
+	request.Header.Set("Accept", "text/html")
+
+	start := time.Now()
+	response, err := p.probeClient.Do(request)
+	elapsed := time.Since(start)
+	if err != nil {
+		result.Error = describeProbeError(err)
+		return result
+	}
+	_ = response.Body.Close()
+
+	result.Reachable = true
+	result.LatencyMS = elapsed.Milliseconds()
+	if result.LatencyMS < 1 {
+		result.LatencyMS = 1
+	}
+	return result
+}
+
+func describeProbeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "连接超时"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "连接超时"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "域名解析失败"
+	}
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "connection refused"):
+		return "连接被拒绝"
+	case strings.Contains(message, "no such host"):
+		return "域名解析失败"
+	case strings.Contains(message, "network is unreachable"):
+		return "网络不可达"
+	case strings.Contains(message, "certificate"):
+		return "证书校验失败"
+	}
+	return "无法连接"
+}
+
+func (p *proxyServer) probeAndStore(servers []string) *probeSnapshot {
+	results := p.probeAll(servers)
+	snapshot := &probeSnapshot{
+		Servers:   append([]string{}, servers...),
+		Results:   results,
+		CheckedAt: time.Now(),
+	}
+	p.lastProbe.Store(snapshot)
+	return snapshot
 }
 
 func (p *proxyServer) close() {
 	_ = p.srv.Close()
 }
 
-// ServeHTTP 先处理套壳自己的设置页，其余请求全部交给反向代理。
+// ServeHTTP 先处理套壳自己的管理页，其余请求全部交给反向代理。
 func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/__shell/") {
 		p.handleShell(w, r)
 		return
 	}
 
-	target := p.currentTarget()
-	if target == nil {
+	hasServers := len(p.serverList()) > 0
+	if !hasServers {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			http.Redirect(w, r, "/__shell/setup", http.StatusFound)
 			return
 		}
 		http.Error(w, "尚未配置网页控制台地址", http.StatusServiceUnavailable)
+		return
+	}
+
+	if p.currentTarget() == nil {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			http.Redirect(w, r, "/__shell/setup?unreachable=1", http.StatusFound)
+			return
+		}
+		http.Error(w, "当前服务器地址无法连接", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -183,12 +422,16 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *proxyServer) handleShell(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	switch r.URL.Path {
-	case "/__shell/setup":
+	case "/__shell/setup", "/__shell/servers":
 		p.serveEmbedded(w, "setup.html", "text/html; charset=utf-8")
 	case "/__shell/setup.js":
 		p.serveEmbedded(w, "setup.js", "text/javascript; charset=utf-8")
 	case "/__shell/config":
 		p.handleConfig(w, r)
+	case "/__shell/probe":
+		p.handleProbe(w, r)
+	case "/__shell/switch":
+		p.handleSwitch(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -207,34 +450,89 @@ func (p *proxyServer) serveEmbedded(w http.ResponseWriter, name, contentType str
 func (p *proxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]string{
-			"url":     p.currentTargetURL(),
+		writeJSON(w, http.StatusOK, map[string]any{
+			"servers": p.serverList(),
+			"current": p.currentServer(),
 			"version": version,
 		})
 	case http.MethodPost:
 		var body struct {
-			URL string `json:"url"`
+			Servers []string `json:"servers"`
+			Current string   `json:"current"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求内容不是有效的 JSON"})
 			return
 		}
-		normalized, err := p.setTarget(body.URL)
+		normalized, changed, err := p.applyConfig(body.Servers, body.Current)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		if err := writeConfig(config{URL: normalized}); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存配置失败：" + err.Error()})
 			return
 		}
-		// 换了服务器就清掉旧服务器的登录 Cookie，避免把旧凭据带给新服务器。
-		clearSessionCookies(w)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": normalized})
+		if changed {
+			clearSessionCookies(w)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"servers": normalized.Servers,
+			"current": normalized.Current,
+		})
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "不支持的请求方法", http.StatusMethodNotAllowed)
 	}
+}
+
+func (p *proxyServer) handleProbe(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		servers := p.serverList()
+		snapshot := p.lastProbe.Load()
+		if snapshot == nil || !slices.Equal(snapshot.Servers, servers) || time.Since(snapshot.CheckedAt) > probeCacheTTL {
+			snapshot = p.probeAndStore(servers)
+		}
+		writeJSON(w, http.StatusOK, snapshot)
+	case http.MethodPost:
+		var body struct {
+			Servers []string `json:"servers"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求内容不是有效的 JSON"})
+			return
+		}
+		servers := normalizeServerList(body.Servers)
+		if len(servers) == 0 {
+			servers = p.serverList()
+		}
+		writeJSON(w, http.StatusOK, p.probeAndStore(servers))
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "不支持的请求方法", http.StatusMethodNotAllowed)
+	}
+}
+
+func (p *proxyServer) handleSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "不支持的请求方法", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求内容不是有效的 JSON"})
+		return
+	}
+	normalized, changed, err := p.switchServer(body.URL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if changed {
+		clearSessionCookies(w)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": normalized})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -244,23 +542,32 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func clearSessionCookies(w http.ResponseWriter) {
+	for _, cookie := range expiredSessionCookies() {
+		http.SetCookie(w, cookie)
+	}
+}
+
+// expiredSessionCookies 返回让两个登录 Cookie 立即过期的 Set-Cookie。
+func expiredSessionCookies() []*http.Cookie {
 	expired := time.Unix(1, 0).UTC()
-	http.SetCookie(w, &http.Cookie{
-		Name:     "hvvm_session",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Expires:  expired,
-		MaxAge:   -1,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "hvvm_refresh",
-		Value:    "",
-		Path:     "/api/v1/auth",
-		HttpOnly: true,
-		Expires:  expired,
-		MaxAge:   -1,
-	})
+	return []*http.Cookie{
+		{
+			Name:     "hvvm_session",
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Expires:  expired,
+			MaxAge:   -1,
+		},
+		{
+			Name:     "hvvm_refresh",
+			Value:    "",
+			Path:     "/api/v1/auth",
+			HttpOnly: true,
+			Expires:  expired,
+			MaxAge:   -1,
+		},
+	}
 }
 
 func (p *proxyServer) director(req *http.Request) {
@@ -306,6 +613,13 @@ func joinURLPath(base, path string) string {
 //   - 去掉 HSTS/Alt-Svc，防止浏览器强制把本机代理升级成 HTTPS。
 func (p *proxyServer) modifyResponse(resp *http.Response) error {
 	target := p.currentTarget()
+
+	// 启动时自动切换了服务器：在第一个页面响应里清掉旧服务器的登录 Cookie。
+	if p.pendingCookieClear.Swap(false) {
+		for _, cookie := range expiredSessionCookies() {
+			resp.Header.Add("Set-Cookie", cookie.String())
+		}
+	}
 
 	if values := resp.Header.Values("Set-Cookie"); len(values) > 0 {
 		resp.Header.Del("Set-Cookie")
@@ -382,11 +696,11 @@ const errorPage = `<!doctype html>
     <h1>无法连接网页控制台</h1>
     <p>套壳已经启动，但连接下面这个地址失败：</p>
     <p><code>%s</code></p>
-    <p>请确认服务端已启动、地址和端口填写正确，并且当前网络能访问该服务器。</p>
+    <p>请确认服务端已启动、地址和端口填写正确，或者切换到其他服务器后再试。</p>
     <div class="detail">%s</div>
     <div class="actions">
       <a class="primary" href="/">重试</a>
-      <a href="/__shell/setup">更改服务器地址</a>
+      <a href="/__shell/setup">切换服务器</a>
     </div>
   </div>
 </body>
