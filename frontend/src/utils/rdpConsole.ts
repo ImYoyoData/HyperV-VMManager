@@ -195,6 +195,9 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // RDP 服务器普遍使用自签名证书；WASM 客户端通过 RDCleanPath 拿到证书链，
   // 这里不启用严格校验，与 VMConnect 的行为一致。
   builder.extension(new Extension("enable_credssp", true));
+  // 启用显示控制动态通道：进入/退出全屏、最大化时才能让虚拟机真正切换
+  // 分辨率，否则 session.resize() 只是发个请求，远端桌面大小不会变。
+  builder.extension(new Extension("display_control", true));
 
   builder.setCursorStyleCallbackContext(canvas);
   builder.setCursorStyleCallback((style: string) => {

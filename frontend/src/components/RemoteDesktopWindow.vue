@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useMessage } from "naive-ui";
 import {
   CloseOutline,
-  ContractOutline,
   CopyOutline,
   DesktopOutline,
   ExpandOutline,
@@ -57,7 +56,6 @@ const minimized = computed(() => props.minimized);
 const maximized = ref(false);
 const isFullscreen = ref(false);
 const dragOver = ref(false);
-const fsBarVisible = ref(false);
 
 const connected = ref(false);
 const connecting = ref(false);
@@ -101,7 +99,6 @@ let clipboardTimer: ReturnType<typeof setInterval> | undefined;
 let latencyTimer: ReturnType<typeof setInterval> | undefined;
 let frameTimer: ReturnType<typeof setInterval> | undefined;
 let frameSampleCanvas: HTMLCanvasElement | null = null;
-let fsBarTimer: ReturnType<typeof setTimeout> | undefined;
 let lastLocalText = "";
 let lastRemoteText = "";
 
@@ -449,7 +446,6 @@ function onFullscreenChange() {
   isFullscreen.value = document.fullscreenElement === rootEl.value;
   if (isFullscreen.value) {
     maximized.value = false;
-    showFullscreenBar();
   } else if (minimized.value) {
     // 从全屏退出时如果窗口已最小化，不再做一次无意义的远端分辨率调整。
     return;
@@ -474,17 +470,12 @@ async function toggleFullscreen() {
   }
 }
 
-function showFullscreenBar() {
-  fsBarVisible.value = true;
-  if (fsBarTimer) clearTimeout(fsBarTimer);
-  fsBarTimer = setTimeout(() => {
-    fsBarVisible.value = false;
-  }, 2200);
-}
-
 function toggleMaximize() {
   maximized.value = !maximized.value;
   if (maximized.value && minimized.value) emit("restore");
+  // 最大化/还原后按窗口实际尺寸调整远端分辨率；窗口布局需要一帧稳定。
+  void nextTick(resizeRemote);
+  setTimeout(resizeRemote, 300);
 }
 
 function toggleMinimize() {
@@ -861,7 +852,6 @@ onBeforeUnmount(() => {
   unsubscribeWasmProgress?.();
   unsubscribeWasmProgress = null;
   if (resizeTimer) clearTimeout(resizeTimer);
-  if (fsBarTimer) clearTimeout(fsBarTimer);
   document.removeEventListener("fullscreenchange", onFullscreenChange);
 });
 </script>
@@ -890,7 +880,6 @@ onBeforeUnmount(() => {
       "
       @pointerdown="focusWindow"
       @paste="onPaste"
-      @mousemove="isFullscreen && showFullscreenBar()"
     >
       <div class="window-header" @pointerdown="startDrag" @dblclick="toggleMaximize">
         <span class="window-state" :class="vm.state"></span>
@@ -939,10 +928,6 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="toolbar-right">
-            <span class="latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
-              <i class="latency-dot"></i>
-              {{ latency === null ? "--" : latency }} ms
-            </span>
             <n-button
               size="tiny"
               :disabled="!connected"
@@ -1089,34 +1074,6 @@ onBeforeUnmount(() => {
                   断开
                 </n-button>
               </div>
-            </div>
-          </div>
-
-          <div
-            v-if="isFullscreen"
-            class="fs-bar"
-            :class="{ visible: fsBarVisible }"
-            @pointerdown.stop
-          >
-            <span class="window-title">{{ vm.name }}</span>
-            <span class="window-status">{{ statusText }}</span>
-            <div class="toolbar-left">
-              <span class="toolbar-label">剪贴板同步</span>
-              <n-switch v-model:value="clipboardSync" size="small" />
-            </div>
-            <div class="toolbar-right">
-              <span class="latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
-                <i class="latency-dot"></i>
-                {{ latency === null ? "--" : latency }} ms
-              </span>
-              <n-button size="tiny" :disabled="!connected" @click="pickFiles">
-                <template #icon><SendOutline /></template>
-                发送文件
-              </n-button>
-              <n-button size="tiny" @click="toggleFullscreen">
-                <template #icon><ContractOutline /></template>
-                退出全屏
-              </n-button>
             </div>
           </div>
         </div>
@@ -1345,6 +1302,16 @@ onBeforeUnmount(() => {
   max-height: 100%;
 }
 
+/* 全屏时让画面按比例填满屏幕；远端分辨率切换完成后是 1:1，
+   切换过程中或服务器不支持动态分辨率时也不会留出大片黑边。 */
+.rdp-window.fullscreen .rdp-canvas {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+}
+
 /* 拖入文件时显示“可复制”的拖放光标。WASM 会把远程桌面光标写成
    画布的内联样式，所以这里必须用 !important 覆盖。 */
 .rdp-window.file-drag,
@@ -1490,31 +1457,6 @@ onBeforeUnmount(() => {
 .drop-overlay {
   /* 已改用窗口边框和拖放光标提示，不再显示全屏蒙版。 */
   display: none;
-}
-
-.fs-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 12px;
-  background: rgba(15, 18, 24, 0.92);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  opacity: 0;
-  transform: translateY(-100%);
-  transition: opacity 0.18s ease, transform 0.18s ease;
-  pointer-events: none;
-  z-index: 5;
-}
-
-.fs-bar.visible {
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
 }
 
 .resize-handle {
