@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	appVersion   = "0.15.2"
+	appVersion   = "0.15.3"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -581,7 +581,8 @@ func (s *HyperVService) GetVM(name string) (*hyperv.VM, error) {
 	return s.currentClient().GetVM(ctx, name)
 }
 
-// SuggestCloneDirectory 返回源虚拟机所在目录，供"跟随源机"使用。
+// SuggestCloneDirectory 返回适合存放克隆机的目录（源虚拟机的同级目录）。
+// 不能返回源虚拟机自己的目录，否则克隆会落在源机目录内部，出现“套娃”。
 func (s *HyperVService) SuggestCloneDirectory(sourceName string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -592,7 +593,16 @@ func (s *HyperVService) SuggestCloneDirectory(sourceName string) (string, error)
 	if strings.TrimSpace(vm.Path) == "" {
 		return "", errors.New("无法获取源虚拟机路径")
 	}
-	return filepath.Dir(vm.Path), nil
+	root := hyperv.VMRoot(vm.Path)
+	if root != "" && strings.EqualFold(filepath.Base(root), strings.TrimSpace(sourceName)) {
+		return filepath.Dir(root), nil
+	}
+	// 目录名与虚拟机名不一致（默认配置目录、导入的虚拟机）时，使用应用默认
+	// 存储目录，避免把克隆机放进 Hyper-V 的共享配置目录。
+	if storage := strings.TrimSpace(s.settings.Get().StorageRoot); storage != "" {
+		return storage, nil
+	}
+	return filepath.Dir(root), nil
 }
 
 // SubmitClone 提交克隆任务。
@@ -610,6 +620,16 @@ func (s *HyperVService) SubmitClone(req hyperv.CloneRequest) (*tasks.Task, error
 		return nil, errors.New("新名称不能与源虚拟机名称相同")
 	}
 	if err := hyperv.ValidateAbsoluteDirectory(req.TargetDirectory); err != nil {
+		return nil, err
+	}
+	// 提交前就拦住宿主目录套娃，而不是等任务跑到一半才失败。
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	sourceVM, err := s.currentClient().GetVM(ctx, req.SourceName)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if err := hyperv.ValidateCloneTarget(sourceVM.Path, req.TargetDirectory); err != nil {
 		return nil, err
 	}
 	if err := hyperv.ValidateMemory(req.Memory); err != nil {

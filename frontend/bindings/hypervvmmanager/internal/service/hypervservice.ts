@@ -764,7 +764,8 @@ export function SubmitPower(name: string, action: string): $CancellablePromise<t
 }
 
 /**
- * SuggestCloneDirectory 返回源虚拟机所在目录，供"跟随源机"使用。
+ * SuggestCloneDirectory 返回适合存放克隆机的目录（源虚拟机的同级目录）。
+ * 不能返回源虚拟机自己的目录，否则克隆会落在源机目录内部，出现“套娃”。
  */
 export function SuggestCloneDirectory(sourceName: string): $CancellablePromise<string> {
     return $Call.ByID(1063840088, sourceName);

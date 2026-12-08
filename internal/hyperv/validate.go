@@ -3,6 +3,7 @@ package hyperv
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -120,6 +121,52 @@ func validateDeletePath(p string) error {
 		if lower == root || strings.HasPrefix(lower, root+`\`) {
 			return fmt.Errorf("拒绝删除受保护的系统目录：%s", clean)
 		}
+	}
+	return nil
+}
+
+// VMRoot 从 Get-VM 返回的 Path 推断虚拟机根目录。
+// 常规布局是 <虚拟机根目录>\Virtual Machines\<GUID>.vmcx；
+// 也兼容 Path 本身就是虚拟机目录、或配置直接放在虚拟机目录下的情况。
+func VMRoot(path string) string {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if strings.TrimSpace(path) == "" || clean == "." {
+		return ""
+	}
+	if info, err := os.Stat(clean); err == nil && info.IsDir() {
+		return clean
+	}
+	dir := filepath.Dir(clean)
+	if strings.EqualFold(filepath.Base(dir), "Virtual Machines") {
+		return filepath.Dir(dir)
+	}
+	return dir
+}
+
+// isPathInside 判断 child 是否等于 parent 或位于 parent 目录内部。
+func isPathInside(child, parent string) bool {
+	child = filepath.Clean(strings.TrimSpace(child))
+	parent = filepath.Clean(strings.TrimSpace(parent))
+	if child == "" || parent == "" || child == "." || parent == "." {
+		return false
+	}
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// ValidateCloneTarget 检查克隆目标目录不在源虚拟机目录内部。
+// 源机目录是 <存储目录>\<虚拟机名>，克隆目标必须选它的上一级（或同级其他目录），
+// 否则新虚拟机会落在源机目录里，越克隆越深。
+func ValidateCloneTarget(sourcePath, targetDirectory string) error {
+	root := VMRoot(sourcePath)
+	if root != "" && isPathInside(targetDirectory, root) {
+		return fmt.Errorf("克隆目标目录不能位于源虚拟机目录内部（%s）；请选择它的上一级目录 %s", root, filepath.Dir(root))
 	}
 	return nil
 }

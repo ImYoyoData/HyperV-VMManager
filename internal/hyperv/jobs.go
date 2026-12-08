@@ -199,6 +199,15 @@ func (c *Client) Clone(ctx context.Context, req CloneRequest, progress ProgressF
 	}
 
 	report(progress, 3, "校验参数")
+	// 目标目录不能落在源虚拟机目录内部，否则会克隆成“源机目录\新名称”，
+	// 越克隆越深。源机目录的上一级才是同级存放目录。
+	source, err := c.GetVM(ctx, req.SourceName)
+	if err != nil {
+		return err
+	}
+	if err := ValidateCloneTarget(source.Path, req.TargetDirectory); err != nil {
+		return err
+	}
 	if req.DiskMode == "differencing" {
 		report(progress, 10, "检查源虚拟机并创建差异磁盘")
 		diffOpts := map[string]any{
