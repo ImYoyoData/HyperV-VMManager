@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { HyperVService, errorMessage } from "../api";
 import type { VM } from "../api";
+import { compareNatural } from "../utils/format";
 
 interface FetchOptions {
   /** 后台刷新：不触发表格 loading 遮罩，不阻塞用户操作。 */
@@ -105,17 +106,19 @@ export const useVMStore = defineStore("vms", {
       for (const name of Object.keys(this.details)) {
         if (!names.has(name)) delete this.details[name];
       }
-      this.items = items.map((summary) => {
-        const detail = this.details[summary.name];
-        if (!detail) return summary;
-        // 列表字段用最新摘要，磁盘等重字段沿用已拉取的详情。
-        return {
-          ...summary,
-          hardDrives: detail.hardDrives,
-          dvdDrives: detail.dvdDrives,
-          nestedVirtualization: detail.nestedVirtualization,
-        };
-      });
+      this.items = items
+        .map((summary) => {
+          const detail = this.details[summary.name];
+          if (!detail) return summary;
+          // 列表字段用最新摘要，磁盘等重字段沿用已拉取的详情。
+          return {
+            ...summary,
+            hardDrives: detail.hardDrives,
+            dvdDrives: detail.dvdDrives,
+            nestedVirtualization: detail.nestedVirtualization,
+          };
+        })
+        .sort((a, b) => compareNatural(a.name, b.name));
     },
     async fetchDetail(name: string): Promise<VM | null> {
       const existing = inFlightDetails.get(name);

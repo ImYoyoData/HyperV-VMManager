@@ -171,6 +171,7 @@ func (c *Client) ListVMSummaries(ctx context.Context) ([]VM, error) {
 	if vms == nil {
 		vms = []VM{}
 	}
+	sortVMsByName(vms)
 	return vms, nil
 }
 
@@ -190,6 +191,7 @@ Write-HvResult @($items)
 	if vms == nil {
 		vms = []VM{}
 	}
+	sortVMsByName(vms)
 	return vms, nil
 }
 

@@ -157,6 +157,16 @@ export function taskStatusType(status: string): TagType {
   }
 }
 
+const naturalCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+/** 按人类习惯比较名称：win10-2 排在 win10-10 前面。 */
+export function compareNatural(a: string, b: string): number {
+  return naturalCollator.compare(a, b);
+}
+
 export function taskKindLabel(kind: string): string {
   switch (kind) {
     case "clone":

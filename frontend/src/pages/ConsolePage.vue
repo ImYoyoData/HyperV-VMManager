@@ -19,7 +19,13 @@ import {
 import type { VM } from "../api";
 import { useVMStore } from "../stores/vms";
 import { useRdpSessionStore } from "../stores/rdpSessions";
-import { formatMB, primaryIPv4, vmStateLabel, vmStateType } from "../utils/format";
+import {
+  compareNatural,
+  formatMB,
+  primaryIPv4,
+  vmStateLabel,
+  vmStateType,
+} from "../utils/format";
 
 const message = useMessage();
 const route = useRoute();
@@ -66,7 +72,7 @@ const filteredVMs = computed(() => {
     // 运行中的虚拟机排在前面，方便直接点开。
     if (a.state === "Running" && b.state !== "Running") return -1;
     if (a.state !== "Running" && b.state === "Running") return 1;
-    return a.name.localeCompare(b.name, "zh-CN");
+    return compareNatural(a.name, b.name);
   });
   if (!keyword) return items;
   return items.filter((vm) => vm.name.toLowerCase().includes(keyword));
