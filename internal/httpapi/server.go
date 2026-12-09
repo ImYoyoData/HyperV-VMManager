@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,7 +321,7 @@ func (s *Server) Apply(cfg Config) Status {
 	}
 
 	srv := &http.Server{
-		Handler:           s.withAuth(s.routes()),
+		Handler:           s.recoverPanics(s.withAuth(s.routes())),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      150 * time.Second,
@@ -529,6 +530,20 @@ func (s *Server) UpdateAuth(cfg Config) {
 	if len(cfg.AuthKey) >= 32 {
 		s.authKey = append([]byte(nil), cfg.AuthKey...)
 	}
+}
+
+// recoverPanics 把 handler 里的 panic 变成可读的 500 响应并记录堆栈，
+// 避免用户只看到“管理服务处理请求时出错”却没有任何日志线索。
+func (s *Server) recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				applog.Error("HTTP 处理异常 %s %s: %v\n%s", r.Method, r.URL.Path, recovered, debug.Stack())
+				writeError(w, http.StatusInternalServerError, errors.New("管理服务内部错误，详情已写入服务端日志"))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) withAuth(next http.Handler) http.Handler {

@@ -71,7 +71,12 @@ func (s *HyperVService) applyTunnelProfiles(profiles []settings.TunnelProfile) {
 		if previous, ok := s.profileConfigs[profile.ID]; ok && reflect.DeepEqual(previous, profile) {
 			continue
 		}
-		runner.Apply(tunnel.ConfigFromProfile(profile))
+		if _, ok := s.profileConfigs[profile.ID]; ok {
+			// 已有客户端时热更新代理列表，避免重启 frpc 断开正在使用的隧道。
+			runner.Update(tunnel.ConfigFromProfile(profile))
+		} else {
+			runner.Apply(tunnel.ConfigFromProfile(profile))
+		}
 		s.profileConfigs[profile.ID] = profile
 	}
 }

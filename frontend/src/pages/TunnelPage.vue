@@ -483,7 +483,6 @@ function applyForwardTarget(value: string | null) {
   if (!proxyForm.name) {
     proxyForm.name = `tcp-${rule.externalPort}`;
   }
-  selectedForward.value = null;
 }
 
 async function saveProxy() {

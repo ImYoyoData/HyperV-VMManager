@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -116,12 +117,17 @@ func HumanizeError(message string) string {
 	return message
 }
 
-// Runner 管理单个内置 frpc 客户端的生命周期；配置变更时整体重启。
+// Runner 管理单个内置 frpc 客户端的生命周期。
+// 添加/删除端口时优先用 UpdateAllConfigurer 热更新，避免重启 frpc 把
+// 正在通过这条隧道访问网页控制台的 HTTP 请求一起断开。
 type Runner struct {
 	mu         sync.Mutex
 	cancel     context.CancelFunc
 	generation int
 	status     Status
+	svc        *frpclient.Service
+	common     *v1.ClientCommonConfig
+	proxyNames []string
 }
 
 // New 创建 Runner。
@@ -237,10 +243,7 @@ func Validate(cfg Config) error {
 }
 
 // Apply 按新配置重启内网穿透。返回应用后的即时状态；
-// 真正的连接结果会异步更新，可通过 Status 查询。
-func (r *Runner) Apply(cfg Config) Status {
-	r.stop()
-
+func normalizeConfig(cfg Config) Config {
 	cfg.ServerAddr = strings.TrimSpace(cfg.ServerAddr)
 	cfg.Token = strings.TrimSpace(cfg.Token)
 	cfg.Protocol = strings.ToLower(strings.TrimSpace(cfg.Protocol))
@@ -254,6 +257,13 @@ func (r *Runner) Apply(cfg Config) Status {
 	if cfg.ServerPort == 0 {
 		cfg.ServerPort = 7000
 	}
+	return cfg
+}
+
+// 真正的连接结果会异步更新，可通过 Status 查询。
+func (r *Runner) Apply(cfg Config) Status {
+	cfg = normalizeConfig(cfg)
+	r.stop()
 
 	if !cfg.Enabled {
 		status := Status{Enabled: false}
@@ -281,7 +291,7 @@ func (r *Runner) Apply(cfg Config) Status {
 		}
 	}
 
-	svc, proxyNames, err := newService(cfg)
+	svc, common, proxyNames, err := newService(cfg)
 	if err != nil {
 		initial.Running = false
 		initial.Error = err.Error()
@@ -301,11 +311,72 @@ func (r *Runner) Apply(cfg Config) Status {
 	generation := r.generation
 	r.cancel = cancel
 	r.status = initial
+	r.svc = svc
+	r.common = common
+	r.proxyNames = proxyNames
 	r.mu.Unlock()
 
 	go r.run(ctx, cancel, generation, svc)
-	go r.watch(ctx, generation, svc, proxyNames)
+	go r.watch(ctx, generation, svc)
 	return initial
+}
+
+// Update 在不重启 frpc 的前提下更新代理列表。
+// 只有服务器地址、Token、协议等连接参数变化，或当前客户端还没运行时才整体重启。
+// 这样新增/删除端口不会把正在通过这条隧道访问的网页控制台连接断开。
+func (r *Runner) Update(cfg Config) Status {
+	cfg = normalizeConfig(cfg)
+	if !cfg.Enabled {
+		return r.Apply(cfg)
+	}
+	if err := Validate(cfg); err != nil {
+		r.mu.Lock()
+		status := r.status
+		status.Error = err.Error()
+		r.mu.Unlock()
+		return status
+	}
+	proxies, names, err := buildProxyConfigs(cfg)
+	if err != nil {
+		r.mu.Lock()
+		status := r.status
+		status.Error = err.Error()
+		r.mu.Unlock()
+		return status
+	}
+	common := buildCommonConfig(cfg)
+
+	r.mu.Lock()
+	svc := r.svc
+	currentCommon := r.common
+	running := r.cancel != nil
+	r.mu.Unlock()
+
+	if svc == nil || !running || currentCommon == nil || !reflect.DeepEqual(currentCommon, common) {
+		return r.Apply(cfg)
+	}
+	if err := svc.UpdateAllConfigurer(proxies, nil); err != nil {
+		r.mu.Lock()
+		status := r.status
+		status.Error = err.Error()
+		r.mu.Unlock()
+		return status
+	}
+
+	r.mu.Lock()
+	r.common = common
+	r.proxyNames = names
+	status := r.status
+	status.Enabled = true
+	status.Running = true
+	status.Error = ""
+	status.Proxies = make([]ProxyStatus, 0, len(names))
+	for _, name := range names {
+		status.Proxies = append(status.Proxies, ProxyStatus{Name: name, Phase: "wait start"})
+	}
+	r.status = status
+	r.mu.Unlock()
+	return status
 }
 
 // Status 返回当前状态快照。
@@ -326,6 +397,9 @@ func (r *Runner) stop() {
 	cancel := r.cancel
 	enabled := r.status.Enabled
 	r.cancel = nil
+	r.svc = nil
+	r.common = nil
+	r.proxyNames = nil
 	r.generation++
 	r.mu.Unlock()
 	if cancel != nil {
@@ -360,7 +434,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, generation 
 	r.mu.Unlock()
 }
 
-func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Service, proxyNames []string) {
+func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Service) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -371,6 +445,7 @@ func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Servi
 			connected := false
 			remoteAddr := ""
 			lastErr := ""
+			proxyNames := r.currentProxyNames()
 			proxies := make([]ProxyStatus, 0, len(proxyNames))
 			for _, name := range proxyNames {
 				working, ok := svc.StatusExporter().GetProxyStatus(name)
@@ -415,9 +490,9 @@ func (r *Runner) watch(ctx context.Context, generation int, svc *frpclient.Servi
 	}
 }
 
-func newService(cfg Config) (*frpclient.Service, []string, error) {
+func buildCommonConfig(cfg Config) *v1.ClientCommonConfig {
 	loginFailExit := true
-	common := &v1.ClientCommonConfig{
+	return &v1.ClientCommonConfig{
 		User:          cfg.User,
 		ServerAddr:    cfg.ServerAddr,
 		ServerPort:    cfg.ServerPort,
@@ -439,8 +514,9 @@ func newService(cfg Config) (*frpclient.Service, []string, error) {
 			DisablePrintColor: true,
 		},
 	}
+}
 
-	configSource := source.NewConfigSource()
+func buildProxyConfigs(cfg Config) ([]v1.ProxyConfigurer, []string, error) {
 	proxies := make([]v1.ProxyConfigurer, 0, 1+len(cfg.Mappings))
 	names := make([]string, 0, 1+len(cfg.Mappings))
 	usedNames := map[string]bool{}
@@ -500,17 +576,33 @@ func newService(cfg Config) (*frpclient.Service, []string, error) {
 	if len(proxies) == 0 {
 		return nil, nil, fmt.Errorf("没有启用的 frp 端口映射")
 	}
-	if err := configSource.ReplaceAll(proxies, nil); err != nil {
-		return nil, nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
-	}
+	return proxies, names, nil
+}
 
+// currentProxyNames 返回当前需要轮询状态的代理名称快照。
+func (r *Runner) currentProxyNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.proxyNames...)
+}
+
+func newService(cfg Config) (*frpclient.Service, *v1.ClientCommonConfig, []string, error) {
+	common := buildCommonConfig(cfg)
+	proxies, names, err := buildProxyConfigs(cfg)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	configSource := source.NewConfigSource()
+	if err := configSource.ReplaceAll(proxies, nil); err != nil {
+		return nil, nil, nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
+	}
 	svc, err := frpclient.NewService(frpclient.ServiceOptions{
 		Common:                 common,
 		ConfigSourceAggregator: source.NewAggregator(configSource),
 		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return svc, names, nil
+	return svc, common, names, nil
 }
