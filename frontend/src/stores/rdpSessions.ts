@@ -19,6 +19,52 @@ export interface RdpSessionStatus {
   text: string;
 }
 
+/** 远程桌面最后一帧的缩略图，按虚拟机名保存，刷新页面后仍然可用。 */
+export interface RdpThumbnail {
+  data: string;
+  at: string;
+}
+
+const THUMBNAIL_STORAGE_KEY = "hvvm.rdp.thumbnails.v1";
+const THUMBNAIL_LIMIT = 60;
+
+function readThumbnails(): Record<string, RdpThumbnail> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(THUMBNAIL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const result: Record<string, RdpThumbnail> = {};
+    for (const [name, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const item = value as Partial<RdpThumbnail>;
+      if (typeof item.data !== "string" || !item.data.startsWith("data:image/")) continue;
+      result[name] = { data: item.data, at: typeof item.at === "string" ? item.at : "" };
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+/** 写入缩略图；localStorage 容量不足时丢弃最旧的记录再试。 */
+function persistThumbnails(map: Record<string, RdpThumbnail>): void {
+  if (typeof window === "undefined") return;
+  const entries = Object.entries(map).sort((a, b) => a[1].at.localeCompare(b[1].at));
+  while (entries.length > 0) {
+    try {
+      window.localStorage.setItem(
+        THUMBNAIL_STORAGE_KEY,
+        JSON.stringify(Object.fromEntries(entries))
+      );
+      return;
+    } catch {
+      entries.shift();
+    }
+  }
+}
+
 let counter = 0;
 
 function nextId(): string {
@@ -53,6 +99,7 @@ export const useRdpSessionStore = defineStore("rdpSessions", {
     topZ: 1400,
     credentials: {} as Record<string, VMCredentialView>,
     statuses: {} as Record<string, RdpSessionStatus>,
+    thumbnails: readThumbnails(),
   }),
   getters: {
     count: (state) => state.windows.length,
@@ -105,6 +152,20 @@ export const useRdpSessionStore = defineStore("rdpSessions", {
     },
     setStatus(id: string, status: RdpSessionStatus) {
       this.statuses[id] = status;
+    },
+    /** 保存某台虚拟机的远程桌面最后一帧（正方形 JPEG Data URL）。 */
+    setThumbnail(vmName: string, data: string) {
+      if (!vmName || !data || !data.startsWith("data:image/")) return;
+      this.thumbnails[vmName] = { data, at: new Date().toISOString() };
+      const entries = Object.entries(this.thumbnails).sort((a, b) =>
+        a[1].at.localeCompare(b[1].at)
+      );
+      if (entries.length > THUMBNAIL_LIMIT) {
+        for (const [name] of entries.slice(0, entries.length - THUMBNAIL_LIMIT)) {
+          delete this.thumbnails[name];
+        }
+      }
+      persistThumbnails(this.thumbnails);
     },
     async loadCredentials() {
       try {

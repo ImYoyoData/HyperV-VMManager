@@ -316,6 +316,14 @@ export function GetVMMetrics(name: string): $CancellablePromise<hyperv$0.VMMetri
 }
 
 /**
+ * GetVMThumbnail 返回虚拟机当前画面的 PNG 缩略图。
+ * 结果缓存 30 秒，网页端每 60 秒刷新一次，避免频繁调用 Hyper-V WMI。
+ */
+export function GetVMThumbnail(name: string): $CancellablePromise<string | null> {
+    return $Call.ByID(1225635365, name);
+}
+
+/**
  * GetVersions 返回应用与 Wails 版本。
  */
 export function GetVersions(): $CancellablePromise<[string, string]> {

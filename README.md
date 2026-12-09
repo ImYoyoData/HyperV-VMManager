@@ -143,6 +143,7 @@ Release 里额外提供两个轻量套壳（`HyperV-Console-Shell-*`）：
 浏览器里可以直接操作虚拟机桌面，不需要 VMConnect，也不需要在虚拟机内安装任何软件：
 
 - 虚拟机列表行菜单或详情抽屉中的“浏览器远程桌面”，侧边栏“虚拟机 → 远程桌面”，或直接访问 `/#/vms/console?vm=<虚拟机名>`。
+- 「远程桌面」列表每张卡片显示正方形缩略图：运行中的虚拟机由服务端通过 Hyper-V WMI 每 60 秒读取当前画面；打开过远程桌面后优先显示该会话的最后一帧。
 - 实现方式：浏览器内用 IronRDP 的 WebAssembly 客户端跑完整 RDP 协议（含 CredSSP/NLA），
   管理服务提供一个 WebSocket 中转端点 `/api/v1/vms/{name}/console`，代替浏览器完成
   TCP + X.224 + TLS 握手并把 TLS 之后的字节流转发进虚拟机。

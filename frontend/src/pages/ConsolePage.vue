@@ -32,6 +32,34 @@ const desktopMode = !isBrowserMode;
 const query = ref("");
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
+// 服务端缩略图：Hyper-V WMI 取当前画面；客户端打开过远程桌面时优先用最后一帧。
+const thumbVersion = ref(0);
+const serverThumbFailed = reactive<Record<string, boolean>>({});
+let thumbTimer: ReturnType<typeof setInterval> | undefined;
+
+function serverThumbUrl(vm: VM): string {
+  return `/api/v1/vms/${encodeURIComponent(vm.name)}/thumbnail?size=256&t=${thumbVersion.value}`;
+}
+
+function showServerThumb(vm: VM): boolean {
+  return (
+    vm.state === "Running" &&
+    !sessionStore.thumbnails[vm.name] &&
+    !serverThumbFailed[vm.name]
+  );
+}
+
+function onServerThumbError(vm: VM) {
+  serverThumbFailed[vm.name] = true;
+}
+
+function refreshServerThumbs() {
+  thumbVersion.value = Date.now();
+  for (const name of Object.keys(serverThumbFailed)) {
+    delete serverThumbFailed[name];
+  }
+}
+
 const filteredVMs = computed(() => {
   const keyword = query.value.trim().toLowerCase();
   const items = [...vmStore.items].sort((a, b) => {
@@ -67,6 +95,20 @@ function credentialsOf(vm: VM) {
 
 function stateDotClass(state: string): string {
   return state || "unknown";
+}
+
+/** 最后一帧的保存时间，用于卡片右下角提示。 */
+function thumbTime(vmName: string): string {
+  const thumb = sessionStore.thumbnails[vmName];
+  if (!thumb?.at) return "";
+  const date = new Date(thumb.at);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 async function refresh() {
@@ -154,10 +196,13 @@ onMounted(async () => {
   refreshTimer = setInterval(() => {
     void vmStore.fetch({ silent: true });
   }, 12000);
+  refreshServerThumbs();
+  thumbTimer = setInterval(refreshServerThumbs, 60000);
 });
 
 onBeforeUnmount(() => {
   if (refreshTimer) clearInterval(refreshTimer);
+  if (thumbTimer) clearInterval(thumbTimer);
 });
 </script>
 
@@ -236,6 +281,32 @@ onBeforeUnmount(() => {
           :class="{ off: vm.state !== 'Running', opened: Boolean(sessionStore.byVM(vm.name)) }"
           @click="openSession(vm)"
         >
+          <div
+            class="vm-thumb"
+            :class="{ empty: !sessionStore.thumbnails[vm.name], off: vm.state !== 'Running' }"
+          >
+            <img
+              v-if="sessionStore.thumbnails[vm.name]"
+              :src="sessionStore.thumbnails[vm.name].data"
+              alt=""
+              loading="lazy"
+            />
+            <img
+              v-else-if="showServerThumb(vm)"
+              :src="serverThumbUrl(vm)"
+              alt=""
+              loading="lazy"
+              @error="onServerThumbError(vm)"
+            />
+            <div v-else class="vm-thumb-empty">
+              <n-icon :component="DesktopOutline" :size="24" />
+              <span>{{ vm.state === "Running" ? "打开桌面后记录最后一帧" : "虚拟机已关机" }}</span>
+            </div>
+            <span v-if="sessionStore.thumbnails[vm.name]" class="vm-thumb-time">
+              最后画面 {{ thumbTime(vm.name) }}
+            </span>
+          </div>
+
           <div class="vm-card-head">
             <span class="vm-state-dot" :class="stateDotClass(vm.state)"></span>
             <span class="vm-name" :title="vm.name">{{ vm.name }}</span>
@@ -442,6 +513,60 @@ onBeforeUnmount(() => {
 
 .vm-card.off {
   opacity: 0.78;
+}
+
+.vm-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #0b0e13;
+  border: 1px solid var(--border-soft);
+}
+
+.vm-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vm-thumb.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-style: dashed;
+}
+
+.vm-thumb.off img {
+  filter: grayscale(1);
+  opacity: 0.72;
+}
+
+.vm-thumb-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.vm-thumb-time {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.5;
+  backdrop-filter: blur(4px);
 }
 
 .vm-card.opened {

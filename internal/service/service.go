@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.5"
+	appVersion   = "0.16.6"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -132,6 +132,15 @@ type HyperVService struct {
 	hostInfoMu sync.Mutex
 	hostInfo   *hyperv.HostInfo
 	hostInfoAt time.Time
+
+	// 远程桌面缩略图缓存：WMI 取画面不便宜，同一台机器 30 秒内复用。
+	thumbnailMu    sync.Mutex
+	thumbnailCache map[string]thumbnailEntry
+}
+
+type thumbnailEntry struct {
+	data []byte
+	at   time.Time
 }
 
 // summaryCall 用于合并并发的摘要查询；等待者共享同一次 PowerShell 结果。
@@ -156,6 +165,7 @@ func New(queue *tasks.Queue, store *settings.Store) *HyperVService {
 		forwardStatuses: map[string]portforward.Status{},
 		dhcpManager:     &dhcp.Manager{},
 		latencyCache:    map[string]latencyEntry{},
+		thumbnailCache:  map[string]thumbnailEntry{},
 	}
 	credentialVault, err := vault.NewStore(filepath.Join(store.DataDir(), "vm-credentials.json"))
 	if err != nil {
@@ -723,6 +733,33 @@ func (s *HyperVService) GetVM(name string) (*hyperv.VM, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	return s.currentClient().GetVM(ctx, name)
+}
+
+// GetVMThumbnail 返回虚拟机当前画面的 PNG 缩略图。
+// 结果缓存 30 秒，网页端每 60 秒刷新一次，避免频繁调用 Hyper-V WMI。
+func (s *HyperVService) GetVMThumbnail(name string) ([]byte, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("虚拟机名称不能为空")
+	}
+	s.thumbnailMu.Lock()
+	if entry, ok := s.thumbnailCache[name]; ok && time.Since(entry.at) < 30*time.Second {
+		data := append([]byte(nil), entry.data...)
+		s.thumbnailMu.Unlock()
+		return data, nil
+	}
+	s.thumbnailMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	data, err := s.currentClient().VMThumbnail(ctx, name, 256, 256)
+	if err != nil {
+		return nil, err
+	}
+	s.thumbnailMu.Lock()
+	s.thumbnailCache[name] = thumbnailEntry{data: data, at: time.Now()}
+	s.thumbnailMu.Unlock()
+	return data, nil
 }
 
 // SuggestCloneDirectory 返回适合存放克隆机的目录（源虚拟机的同级目录）。

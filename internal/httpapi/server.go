@@ -1029,6 +1029,7 @@ func (s *Server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, vm)
 	})
 	mux.HandleFunc("GET /api/v1/vms/{name}/suggest-clone-path", s.handleSuggestClonePath)
+	mux.HandleFunc("GET /api/v1/vms/{name}/thumbnail", s.handleVMThumbnail)
 	// 远程桌面登录凭据：摘要列表、按虚拟机读取/保存/删除。
 	mux.HandleFunc("GET /api/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": s.backend.ListVMCredentials()})
@@ -1851,6 +1852,27 @@ func (s *Server) handleSuggestClonePath(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"directory": dir})
+}
+
+// handleVMThumbnail 返回虚拟机当前画面的 PNG。桌面端和网页端共用同一套
+// Hyper-V WMI 实现；旧版服务端没有这个方法时返回 501，前端会显示占位图。
+func (s *Server) handleVMThumbnail(w http.ResponseWriter, r *http.Request) {
+	provider, ok := s.backend.(interface {
+		GetVMThumbnail(name string) ([]byte, error)
+	})
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("当前服务端不支持虚拟机缩略图"))
+		return
+	}
+	data, err := provider.GetVMThumbnail(r.PathValue("name"))
+	if err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {

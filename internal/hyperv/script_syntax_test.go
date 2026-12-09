@@ -22,6 +22,7 @@ func TestEmbeddedScriptsParse(t *testing.T) {
 		"clone-diff":      buildScript(cloneDifferencingScript, true),
 		"clone-import":    buildScript(cloneImportScript, true),
 		"replace-disks":   buildScript(replaceDisksScript, true),
+		"vm-thumbnail":    buildScript(vmThumbnailScript, true),
 		"edit":            buildScript(editVMScript, true),
 		"environment":     buildScript(environmentScript, true),
 		"nat-list":        buildScript(natScriptHelpers+portProxyFunctions+listNATScript, true),

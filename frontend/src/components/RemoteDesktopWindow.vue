@@ -12,6 +12,7 @@ import {
 } from "@vicons/ionicons5";
 import { HyperVService, errorMessage, getVMCredential, getVMLatency, removeVMCredential, saveVMCredential } from "../api";
 import type { VM, VMCredentialView } from "../api";
+import { useRdpSessionStore } from "../stores/rdpSessions";
 import {
   bindInput,
   connectRdp,
@@ -42,6 +43,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const sessionStore = useRdpSessionStore();
 
 const rootEl = ref<HTMLElement | null>(null);
 const stageWrap = ref<HTMLElement | null>(null);
@@ -102,6 +104,8 @@ let clipboardTimer: ReturnType<typeof setInterval> | undefined;
 let latencyTimer: ReturnType<typeof setInterval> | undefined;
 let frameTimer: ReturnType<typeof setInterval> | undefined;
 let frameSampleCanvas: HTMLCanvasElement | null = null;
+let thumbnailTimer: ReturnType<typeof setInterval> | undefined;
+let thumbnailCanvas: HTMLCanvasElement | null = null;
 let lastLocalText = "";
 let lastRemoteText = "";
 
@@ -355,6 +359,7 @@ async function connect() {
       })
       .finally(() => {
         if (session !== handle) return;
+        if (firstFrame.value) captureThumbnail();
         connected.value = false;
         session = null;
         unbindInput?.();
@@ -593,6 +598,7 @@ function startFrameWatcher() {
     }
     if (canvasHasPixels()) {
       firstFrame.value = true;
+      captureThumbnail();
       stopFrameWatcher();
       return;
     }
@@ -609,6 +615,35 @@ function stopFrameWatcher() {
   if (frameTimer) {
     clearInterval(frameTimer);
     frameTimer = undefined;
+  }
+}
+
+/**
+ * 把当前远程桌面画面裁成正方形并保存为最后一帧缩略图。
+ * 只画到 256×256 的离屏画布，JPEG 压缩后通常只有十几 KB。
+ */
+function captureThumbnail() {
+  const element = canvas.value;
+  if (!element || element.width <= 0 || element.height <= 0) return;
+  try {
+    if (!thumbnailCanvas) {
+      thumbnailCanvas = document.createElement("canvas");
+      thumbnailCanvas.width = 256;
+      thumbnailCanvas.height = 256;
+    }
+    const context = thumbnailCanvas.getContext("2d");
+    if (!context) return;
+    const side = Math.min(element.width, element.height);
+    const sx = (element.width - side) / 2;
+    const sy = (element.height - side) / 2;
+    context.clearRect(0, 0, 256, 256);
+    context.drawImage(element, sx, sy, side, side, 0, 0, 256, 256);
+    const data = thumbnailCanvas.toDataURL("image/jpeg", 0.72);
+    if (data && data.length > 64) {
+      sessionStore.setThumbnail(watchName.value, data);
+    }
+  } catch {
+    // 画布无法导出时忽略；远程桌面本身不受影响。
   }
 }
 
@@ -897,9 +932,18 @@ onMounted(() => {
     // 预加载失败不在这里报错，用户点连接时会看到具体原因。
   });
   void loadSavedCredential();
+  // 每隔 60 秒刷新一次最后一帧，供“远程桌面”列表显示正方形缩略图。
+  thumbnailTimer = setInterval(() => {
+    if (connected.value && firstFrame.value) captureThumbnail();
+  }, 60000);
 });
 
 onBeforeUnmount(() => {
+  if (thumbnailTimer) {
+    clearInterval(thumbnailTimer);
+    thumbnailTimer = undefined;
+  }
+  if (connected.value && firstFrame.value) captureThumbnail();
   disconnect();
   cancelPasteFallback();
   cancelAutoPaste();
