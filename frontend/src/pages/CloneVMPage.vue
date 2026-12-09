@@ -60,6 +60,7 @@ const form = reactive({
   diskMode: "copy" as "copy" | "differencing",
   exportDirectory: "",
   followSource: true,
+  copyCredentials: true,
   stopSourceIfRunning: true,
   startupMB: 4096,
   dynamic: false,
@@ -328,6 +329,7 @@ async function submit() {
       sourceName: form.sourceName,
       sourcePath: sourceVM.value?.path || "",
       newName: form.newName.trim(),
+      copyCredentials: form.copyCredentials,
       targetDirectory: form.targetDirectory.trim(),
       stopSourceIfRunning: form.stopSourceIfRunning,
       diskMode: form.diskMode,
@@ -476,6 +478,12 @@ onMounted(() => {
         <div class="path-line">
           <n-checkbox v-model:checked="form.followSource">跟随源虚拟机所在目录</n-checkbox>
           <span class="form-hint" v-if="sourceDetailLoading">正在读取源盘大小...</span>
+        </div>
+        <div class="path-line">
+          <n-checkbox v-model:checked="form.copyCredentials">
+            同时复制源虚拟机的远程桌面账号密码
+          </n-checkbox>
+          <span class="form-hint">克隆后打开远程桌面不用重新输入</span>
         </div>
         <div class="form-hint" style="margin-bottom: 12px">
           新虚拟机最终目录：<span class="mono-text">{{ finalDirectory }}</span>

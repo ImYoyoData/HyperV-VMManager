@@ -227,7 +227,10 @@ type CloneRequest struct {
 	SourceName string `json:"sourceName"`
 	// SourcePath 是列表摘要里已知的源虚拟机根目录，用于提交前快速校验目标目录，
 	// 避免为了校验再跑一次 Get-VM（克隆进行中时它可能很慢）。
-	SourcePath           string        `json:"sourcePath,omitempty"`
+	SourcePath string `json:"sourcePath,omitempty"`
+	// CopyCredentials 为 true 时，克隆完成后把源虚拟机保存的远程桌面账号密码
+	// 复制到新虚拟机，打开远程桌面时不需要重新输入。
+	CopyCredentials      bool          `json:"copyCredentials,omitempty"`
 	NewName              string        `json:"newName"`
 	TargetDirectory      string        `json:"targetDirectory"`
 	StopSourceIfRunning  bool          `json:"stopSourceIfRunning"`

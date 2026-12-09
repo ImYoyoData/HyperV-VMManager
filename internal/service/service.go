@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.6"
+	appVersion   = "0.16.7"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -364,6 +364,14 @@ func (s *HyperVService) registerHandlers() {
 		rep.Log("克隆源虚拟机 %s -> %s", req.SourceName, req.NewName)
 		if err := client.Clone(ctx, req, rep.Progress); err != nil {
 			return nil, err
+		}
+		if req.CopyCredentials && s.credentialVault != nil {
+			copied, copyErr := s.credentialVault.Copy(req.SourceName, req.NewName)
+			if copyErr != nil {
+				rep.Log("新虚拟机已创建，但复制远程桌面账号密码失败：%v", copyErr)
+			} else if copied {
+				rep.Log("已复制源虚拟机的远程桌面账号密码")
+			}
 		}
 		return map[string]any{"name": req.NewName, "host": task.HostID}, nil
 	})

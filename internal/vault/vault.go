@@ -193,6 +193,38 @@ func (s *Store) Save(vmName, username, domain, password string) (View, error) {
 	return viewOf(item), nil
 }
 
+// Copy 把源虚拟机的凭据复制到目标虚拟机。
+// 直接复制加密后的密码，不经过解密，避免因为 DPAPI 解密失败而丢掉密码。
+func (s *Store) Copy(source, target string) (bool, error) {
+	source = strings.TrimSpace(source)
+	target = strings.TrimSpace(target)
+	if source == "" || target == "" || strings.EqualFold(source, target) {
+		return false, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	item, ok := s.items[source]
+	if !ok {
+		return false, nil
+	}
+	copied := item
+	copied.VMName = target
+	copied.UpdatedAt = time.Now().Format(time.RFC3339)
+	previous, hadPrevious := s.items[target]
+	s.items[target] = copied
+	if err := s.persistLocked(); err != nil {
+		if hadPrevious {
+			s.items[target] = previous
+		} else {
+			delete(s.items, target)
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // Remove 删除一台虚拟机的凭据。
 func (s *Store) Remove(vmName string) error {
 	vmName = strings.TrimSpace(vmName)

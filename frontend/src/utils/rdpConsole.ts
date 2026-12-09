@@ -457,6 +457,28 @@ const SCANCODES: Record<string, number> = {
   MetaLeft: 0xe05b, MetaRight: 0xe05c, ContextMenu: 0xe05d,
 };
 
+/** 根据 KeyboardEvent.code 返回 PS/2 扫描码；不认识的键返回 undefined。 */
+export function scancodeFor(code: string): number | undefined {
+  return SCANCODES[code];
+}
+
+/** 向虚拟机发送一组组合键：按顺序按下，再反序松开。 */
+export function sendKeyCombo(handle: RdpSessionHandle | null, codes: number[]): void {
+  if (!handle || codes.length === 0) return;
+  const tx = new InputTransaction();
+  for (const code of codes) {
+    tx.addEvent(DeviceEvent.keyPressed(code));
+  }
+  for (let i = codes.length - 1; i >= 0; i--) {
+    tx.addEvent(DeviceEvent.keyReleased(codes[i]));
+  }
+  try {
+    handle.session.applyInputs(tx);
+  } catch {
+    // 会话断开时忽略。
+  }
+}
+
 /** 把键盘鼠标事件绑定到画布，返回解绑函数。 */
 export function bindInput(
   canvas: HTMLCanvasElement,
@@ -551,9 +573,14 @@ export function bindInput(
     }
   };
   const onContextMenu = (e: Event) => e.preventDefault();
+  // 焦点离开画布时松开所有按下的键，避免 Ctrl/Shift/Alt 在远端一直处于按下状态。
+  const onBlur = () => {
+    handle()?.releaseInputs();
+  };
 
   canvas.addEventListener("keydown", onKeyDown);
   canvas.addEventListener("keyup", onKeyUp);
+  canvas.addEventListener("blur", onBlur);
   canvas.addEventListener("mousemove", onMouseMove);
   canvas.addEventListener("mousedown", onMouseDown);
   canvas.addEventListener("mouseup", onMouseUp);
@@ -565,6 +592,7 @@ export function bindInput(
   return () => {
     canvas.removeEventListener("keydown", onKeyDown);
     canvas.removeEventListener("keyup", onKeyUp);
+    canvas.removeEventListener("blur", onBlur);
     canvas.removeEventListener("mousemove", onMouseMove);
     canvas.removeEventListener("mousedown", onMouseDown);
     canvas.removeEventListener("mouseup", onMouseUp);

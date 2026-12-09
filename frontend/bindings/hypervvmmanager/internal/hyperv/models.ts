@@ -42,6 +42,12 @@ export interface CloneRequest {
      * 避免为了校验再跑一次 Get-VM（克隆进行中时它可能很慢）。
      */
     "sourcePath"?: string;
+
+    /**
+     * CopyCredentials 为 true 时，克隆完成后把源虚拟机保存的远程桌面账号密码
+     * 复制到新虚拟机，打开远程桌面时不需要重新输入。
+     */
+    "copyCredentials"?: boolean;
     "newName": string;
     "targetDirectory": string;
     "stopSourceIfRunning": boolean;

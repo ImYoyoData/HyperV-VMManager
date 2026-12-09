@@ -729,6 +729,9 @@ const checkedRunning = computed(() =>
 const checkedOff = computed(() =>
   checkedVMs.value.filter((vm) => vm.state === "Off" || vm.state === "Saved")
 );
+const checkedAllOff = computed(
+  () => checkedVMs.value.length > 0 && checkedVMs.value.every((vm) => vm.state === "Off")
+);
 
 // 批量删除需要输入“删除”二次确认，并且可以选择是否连带删除虚拟机文件目录。
 const showBatchDelete = ref(false);
@@ -889,6 +892,106 @@ async function confirmReplaceDisks() {
     message.error(errorMessage(err));
   } finally {
     replaceSubmitting.value = false;
+  }
+}
+
+// ---------- 批量用同一台虚拟机的磁盘覆盖多台目标机 ----------
+const showBatchReplace = ref(false);
+const batchReplaceSource = ref("");
+const batchReplaceDeleteOld = ref(false);
+const batchReplaceSubmitting = ref(false);
+const batchReplaceTargets = computed(() => checkedVMs.value);
+const batchReplaceGeneration = computed(() => {
+  const generations = new Set(batchReplaceTargets.value.map((vm) => vm.generation));
+  return generations.size === 1 ? [...generations][0] : 0;
+});
+const batchReplaceReady = computed(
+  () =>
+    batchReplaceTargets.value.length > 0 &&
+    batchReplaceTargets.value.every((vm) => vm.state === "Off") &&
+    batchReplaceGeneration.value > 0
+);
+// 源虚拟机不能同时是目标，所以从候选里排除所有已勾选的虚拟机。
+const batchReplaceCandidates = computed(() => {
+  if (!batchReplaceGeneration.value) return [];
+  return vmStore.items.filter(
+    (vm) =>
+      vm.state === "Off" &&
+      vm.generation === batchReplaceGeneration.value &&
+      !checkedNames.value.includes(vm.name)
+  );
+});
+const batchReplaceSourceOptions = computed(() =>
+  batchReplaceCandidates.value.map((vm) => ({
+    label: `${vm.name}（第 ${vm.generation} 代）`,
+    value: vm.name,
+  }))
+);
+
+watch(checkedNames, () => {
+  if (batchReplaceSource.value && checkedNames.value.includes(batchReplaceSource.value)) {
+    batchReplaceSource.value = "";
+  }
+});
+
+function openBatchReplace() {
+  if (!batchReplaceTargets.value.length) return;
+  if (!checkedAllOff.value) {
+    message.warning("请先关闭所有选中的虚拟机，再批量覆盖硬盘");
+    return;
+  }
+  if (!batchReplaceGeneration.value) {
+    message.warning("所选虚拟机的代数不同，请只选择同一代的目标后再覆盖");
+    return;
+  }
+  batchReplaceSource.value = "";
+  batchReplaceDeleteOld.value = false;
+  showBatchReplace.value = true;
+}
+
+async function confirmBatchReplace() {
+  const targets = batchReplaceTargets.value.slice();
+  const source = batchReplaceSource.value;
+  if (!source || targets.length === 0 || batchReplaceSubmitting.value) return;
+  if (targets.some((vm) => vm.name === source)) {
+    message.warning("源虚拟机不能同时作为被覆盖的目标");
+    return;
+  }
+  batchReplaceSubmitting.value = true;
+  const results = await Promise.allSettled(
+    targets.map((vm) =>
+      HyperVService.SubmitReplaceDisks({
+        sourceName: source,
+        targetName: vm.name,
+        deleteOldDisks: batchReplaceDeleteOld.value,
+      })
+    )
+  );
+  batchReplaceSubmitting.value = false;
+  let submitted = 0;
+  const failures: string[] = [];
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      submitted += 1;
+    } else {
+      failures.push(`${targets[index].name}：${errorMessage(result.reason)}`);
+    }
+  });
+  void taskStore.fetch();
+  if (submitted > 0) {
+    showBatchReplace.value = false;
+    checkedNames.value = [];
+  }
+  if (failures.length === 0) {
+    message.success(`已提交 ${submitted} 个覆盖硬盘任务，可在任务队列查看进度`);
+  } else if (submitted === 0) {
+    message.error(`全部 ${failures.length} 台提交失败：${failures[0]}`);
+  } else {
+    message.warning(
+      `已提交 ${submitted} 个任务，${failures.length} 台失败：${failures[0]}${
+        failures.length > 1 ? " 等" : ""
+      }`
+    );
   }
 }
 
@@ -2015,6 +2118,14 @@ async function restartElevated() {
       >
         批量删除{{ checkedNames.length > 0 ? `（${checkedNames.length}）` : "" }}
       </n-button>
+      <n-button
+        size="small"
+        :disabled="!batchReplaceReady"
+        title="需要所选虚拟机全部关机、代数相同，并且源虚拟机不能是目标之一"
+        @click="openBatchReplace"
+      >
+        批量覆盖硬盘{{ checkedNames.length > 0 ? `（${checkedNames.length}）` : "" }}
+      </n-button>
       <n-button size="small" quaternary @click="checkedNames = []">取消选择</n-button>
     </div>
   </transition>
@@ -3013,6 +3124,69 @@ async function restartElevated() {
           @click="confirmReplaceDisks"
         >
           开始覆盖
+        </n-button>
+      </n-space>
+    </template>
+  </n-modal>
+
+  <n-modal
+    v-model:show="showBatchReplace"
+    preset="card"
+    title="批量覆盖硬盘"
+    style="width: 640px"
+  >
+    <div v-if="batchReplaceTargets.length > 0">
+      <n-alert type="warning" :show-icon="true" style="margin-bottom: 14px">
+        会用同一台源虚拟机的硬盘内容覆盖选中的 {{ batchReplaceTargets.length }} 台虚拟机。
+        目标机的名称、内存、网络配置保持不变，但系统、软件和数据都会变成源机的。
+        所有目标必须已关机、代数相同、硬盘数量和格式一致，且没有检查点。
+        覆盖后不要同时运行源机和目标机，避免客户机磁盘签名冲突。
+      </n-alert>
+      <div class="batch-delete-list">
+        <n-tag
+          v-for="vm in batchReplaceTargets"
+          :key="vm.name"
+          size="small"
+          type="warning"
+          :bordered="false"
+        >
+          {{ vm.name }}
+        </n-tag>
+      </div>
+      <n-form label-placement="top" size="small" style="margin-top: 12px">
+        <n-form-item label="用哪台虚拟机的硬盘覆盖这些目标">
+          <n-select
+            v-model:value="batchReplaceSource"
+            :options="batchReplaceSourceOptions"
+            filterable
+            placeholder="选择一台未被勾选、已关机、同代的其他虚拟机"
+          />
+        </n-form-item>
+        <n-alert v-if="batchReplaceCandidates.length === 0" type="info" :show-icon="true">
+          没有可用的源虚拟机：需要一台未被勾选、已关机、代数相同且不在目标列表里的虚拟机。
+        </n-alert>
+        <n-checkbox v-model:checked="batchReplaceDeleteOld" style="margin-top: 8px">
+          覆盖成功后删除每台目标原来的硬盘备份文件（不可恢复）
+        </n-checkbox>
+      </n-form>
+    </div>
+    <template #footer>
+      <n-space justify="end">
+        <n-button
+          size="small"
+          :disabled="batchReplaceSubmitting"
+          @click="showBatchReplace = false"
+        >
+          取消
+        </n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :loading="batchReplaceSubmitting"
+          :disabled="!batchReplaceSource || batchReplaceSubmitting"
+          @click="confirmBatchReplace"
+        >
+          开始覆盖 {{ batchReplaceTargets.length }} 台
         </n-button>
       </n-space>
     </template>

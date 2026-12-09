@@ -19,7 +19,9 @@ import {
   getWasmProgress,
   onWasmProgress,
   prepareWasm,
+  scancodeFor,
   sendClipboardText,
+  sendKeyCombo,
   sendPasteShortcut,
   type RdpSessionHandle,
 } from "../utils/rdpConsole";
@@ -72,6 +74,10 @@ const firstFrame = ref(false);
 const waitingTooLong = ref(false);
 const sessionEnded = ref(false);
 const showCredentialForm = ref(true);
+// 组合键面板：Windows 键、Alt+Tab、Ctrl+Alt+Del 会被本机系统截获，
+// 只能由页面主动把完整组合序列发送给虚拟机。
+const showComboPanel = ref(false);
+const winComboArmed = ref(false);
 // 远程桌面 WASM 组件的下载进度；窗口一打开就开始后台预载。
 const wasmRatio = ref(getWasmProgress());
 
@@ -434,6 +440,8 @@ function disconnect() {
   }
   unbindInput?.();
   unbindInput = null;
+  showComboPanel.value = false;
+  winComboArmed.value = false;
   stopClipboardSync();
   stopLatencyPolling();
   statusText.value = "已断开";
@@ -914,6 +922,77 @@ function changeAccount() {
   });
 }
 
+// ---------- 键盘组合键 ----------
+// 浏览器/Windows 会先截获 Win、Alt+Tab、Ctrl+Alt+Del 等系统快捷键，
+// 页面收不到这些按键。这里由用户点选组合键，直接把完整按下/松开序列
+// 通过 RDP 输入通道发送给虚拟机。
+function focusCanvas() {
+  if (!connected.value) return;
+  canvas.value?.focus({ preventScroll: true });
+}
+
+function toggleComboPanel() {
+  if (!connected.value) return;
+  showComboPanel.value = !showComboPanel.value;
+  if (showComboPanel.value) {
+    session?.releaseInputs();
+  } else {
+    void nextTick(() => canvas.value?.focus());
+  }
+}
+
+function closeComboPanel() {
+  showComboPanel.value = false;
+  void nextTick(() => canvas.value?.focus());
+}
+
+function sendCombo(codes: number[]) {
+  if (!session) return;
+  sendKeyCombo(session, codes);
+  closeComboPanel();
+}
+
+function armWinCombo() {
+  showComboPanel.value = false;
+  winComboArmed.value = true;
+  session?.releaseInputs();
+  void nextTick(() => canvas.value?.focus());
+  message.info("请按下一个按键，将发送 Windows + 该键 到虚拟机；按 Esc 取消");
+}
+
+function onGlobalKeyDown(event: KeyboardEvent) {
+  if (winComboArmed.value) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.code === "Escape") {
+      winComboArmed.value = false;
+      return;
+    }
+    const scancode = scancodeFor(event.code);
+    if (scancode !== undefined) {
+      sendKeyCombo(session, [0xe05b, scancode]);
+    }
+    winComboArmed.value = false;
+    return;
+  }
+  // 全屏时窗口工具栏是隐藏的，用一个不容易和虚拟机冲突的快捷键打开组合键面板。
+  if (event.ctrlKey && event.altKey && event.shiftKey && event.code === "KeyK") {
+    const active = document.activeElement;
+    if (!canvas.value?.matches(":focus") && !(active instanceof Node && rootEl.value?.contains(active))) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    toggleComboPanel();
+    return;
+  }
+  if (showComboPanel.value && event.code === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeComboPanel();
+  }
+}
+
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
   // 捕获阶段监听整个页面，但只处理落在远程桌面窗口内的文件拖拽。
@@ -923,6 +1002,7 @@ onMounted(() => {
   window.addEventListener("dragleave", onGlobalDragLeave, true);
   window.addEventListener("drop", onGlobalDrop, true);
   window.addEventListener("dragend", onGlobalDragEnd, true);
+  window.addEventListener("keydown", onGlobalKeyDown, true);
   // 打开窗口就开始预下载 WASM 组件，避免点“连接”后才开始等 5MB；
   // 同一个页面里多个窗口会共用这次下载和编译结果。
   unsubscribeWasmProgress = onWasmProgress((ratio) => {
@@ -952,6 +1032,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("dragleave", onGlobalDragLeave, true);
   window.removeEventListener("drop", onGlobalDrop, true);
   window.removeEventListener("dragend", onGlobalDragEnd, true);
+  window.removeEventListener("keydown", onGlobalKeyDown, true);
   unsubscribeWasmProgress?.();
   unsubscribeWasmProgress = null;
   if (resizeTimer) clearTimeout(resizeTimer);
@@ -1018,6 +1099,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div v-if="showComboPanel" class="combo-panel" @pointerdown.stop @click.stop>
+        <div class="combo-title">发送组合键</div>
+        <div class="combo-grid">
+          <button type="button" @click="sendCombo([0xe05b])">Windows 键</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x13])">Win + R</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x12])">Win + E</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x20])">Win + D</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x17])">Win + I</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x2d])">Win + X</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x26])">Win + L</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x2f])">Win + V</button>
+          <button type="button" @click="sendCombo([0xe05b, 0x2a, 0x1f])">Win + Shift + S</button>
+          <button type="button" @click="sendCombo([0x1d, 0x38, 0xe053])">Ctrl + Alt + Del</button>
+          <button type="button" @click="sendCombo([0x1d, 0x2a, 0x01])">Ctrl + Shift + Esc</button>
+          <button type="button" @click="sendCombo([0x38, 0x0f])">Alt + Tab</button>
+          <button type="button" @click="sendCombo([0x38, 0x3e])">Alt + F4</button>
+        </div>
+        <button type="button" class="combo-arm" @click="armWinCombo">
+          下一个按键作为 Win 组合键…
+        </button>
+        <div class="combo-tip">
+          Windows 键、Alt+Tab、Ctrl+Alt+Del 会被本机系统截获，请用这里发送。全屏时按
+          Ctrl+Alt+Shift+K 打开。
+        </div>
+      </div>
+
+      <div v-if="winComboArmed" class="combo-armed-hint">
+        请按下一个键发送 Windows 组合键（Esc 取消）
+      </div>
+
       <div v-if="!isFullscreen" v-show="!minimized" class="window-toolbar">
           <div class="toolbar-left">
             <span class="toolbar-label">剪贴板同步</span>
@@ -1031,6 +1142,14 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="toolbar-right">
+            <n-button
+              size="tiny"
+              :disabled="!connected"
+              title="Windows 键、Alt+Tab、Ctrl+Alt+Del 等系统快捷键请从这里发送；全屏时按 Ctrl+Alt+Shift+K"
+              @click="toggleComboPanel"
+            >
+              组合键
+            </n-button>
             <n-button
               size="tiny"
               :disabled="!connected"
@@ -1056,7 +1175,7 @@ onBeforeUnmount(() => {
           ref="stageWrap"
           class="window-body"
         >
-          <canvas ref="canvas" class="rdp-canvas" tabindex="0"></canvas>
+          <canvas ref="canvas" class="rdp-canvas" tabindex="0" @mouseenter="focusCanvas"></canvas>
 
           <div v-if="showCredentialOverlay" class="connect-overlay">
             <div class="connect-card">
@@ -1315,6 +1434,83 @@ onBeforeUnmount(() => {
   padding: 0 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+}
+
+.combo-panel {
+  position: absolute;
+  top: 74px;
+  right: 12px;
+  z-index: 30;
+  width: min(340px, calc(100% - 24px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+}
+
+.rdp-window.fullscreen .combo-panel {
+  top: 12px;
+}
+
+.combo-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 8px;
+}
+
+.combo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.combo-grid button,
+.combo-arm {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.combo-grid button:hover,
+.combo-arm:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.combo-arm {
+  width: 100%;
+  margin-top: 8px;
+  text-align: center;
+}
+
+.combo-tip {
+  margin-top: 8px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.combo-armed-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 31;
+  padding: 6px 12px;
+  border-radius: 7px;
+  background: rgba(10, 13, 18, 0.88);
+  border: 1px solid var(--primary);
+  color: var(--text-1);
+  font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .toolbar-left,

@@ -122,6 +122,9 @@ func (s *HyperVService) deployOne(item template.Template, req template.DeployReq
 		}
 		clone := *item.Clone
 		clone.NewName = name
+		// 模板部署可能一次生成很多台虚拟机，不把源机的远程桌面账号密码
+		// 扩散到每一台；需要的话可以部署后单独设置。
+		clone.CopyCredentials = false
 		if dir := strings.TrimSpace(req.Directory); dir != "" {
 			clone.TargetDirectory = dir
 		}
