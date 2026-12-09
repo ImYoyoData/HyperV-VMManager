@@ -1067,7 +1067,7 @@ async function handleAction(key: string, vm: VM) {
     case "turnoff":
       dialog.warning({
         title: "强制断电",
-        content: `将立即切断「${vm.name}」的电源，不做正常关机流程。虚拟机内未保存的数据会丢失，文件系统也可能损坏。确定继续？`,
+        content: `将强制关闭「${vm.name}」，不做正常关机流程。如果虚拟机卡在关机或 Windows 更新状态，会等待并重试，仍无响应时会终止该虚拟机的 Hyper-V 工作进程。虚拟机内未保存的数据会丢失，文件系统也可能损坏。确定继续？`,
         positiveText: "强制断电",
         negativeText: "取消",
         onPositiveClick: () => submitPower(vm, key),

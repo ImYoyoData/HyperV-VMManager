@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.7"
+	appVersion   = "0.16.8"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -442,7 +442,10 @@ func (s *HyperVService) registerHandlers() {
 		client := s.client
 		action := hyperv.PowerAction(req.Action)
 		rep.Log("%s虚拟机 %s", hyperv.PowerActionLabel(action), req.Name)
-		if err := client.Power(ctx, req.Name, action); err != nil {
+		if action == hyperv.PowerTurnOff {
+			rep.Log("如果虚拟机卡在 Stopping 或 Windows 更新状态，会等待并重试，必要时终止卡住的 Hyper-V 工作进程")
+		}
+		if err := client.PowerWithProgress(ctx, req.Name, action, rep.Progress); err != nil {
 			return nil, err
 		}
 		return map[string]any{"name": req.Name, "action": req.Action, "host": req.HostID}, nil
