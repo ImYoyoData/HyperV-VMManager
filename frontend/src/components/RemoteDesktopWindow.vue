@@ -23,6 +23,7 @@ import {
   sendClipboardText,
   sendKeyCombo,
   sendPasteShortcut,
+  describeIronError,
   type RdpSessionHandle,
 } from "../utils/rdpConsole";
 import { copyText, readText } from "../utils/clipboard";
@@ -415,6 +416,11 @@ async function connect() {
 
 function describeRdpError(err: unknown): string {
   const text = errorMessage(err);
+  // wasm-bindgen 的 IronError 直接 JSON.stringify 会得到 {"__wbg_ptr":...}，
+  // 这种对象要交给 describeIronError 读取 kind()/backtrace()。
+  if (/__wbg_ptr|\[object Object\]/i.test(text)) {
+    return describeIronError(err);
+  }
   if (/未登录|401/i.test(text)) {
     return "登录状态已失效，请刷新页面重新登录。";
   }

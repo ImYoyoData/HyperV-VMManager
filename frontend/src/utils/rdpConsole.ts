@@ -373,7 +373,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
 }
 
 /** 把 WASM IronError 的 kind()/backtrace() 翻译成用户能看懂的中文。 */
-function describeIronError(err: unknown): string {
+export function describeIronError(err: unknown): string {
   const record = err as { kind?: () => number; backtrace?: () => string };
   let kind: number | undefined;
   let backtrace = "";

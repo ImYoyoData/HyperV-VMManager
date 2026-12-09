@@ -323,9 +323,11 @@ func (s *Server) Apply(cfg Config) Status {
 	srv := &http.Server{
 		Handler:           s.recoverPanics(s.withAuth(s.routes())),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      150 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// 远程桌面是长连接 WebSocket，不能设置整体读写超时，
+		// 否则固定时间后连接会被 net/http 的 deadline 掐断。
+		ReadTimeout:  0,
+		WriteTimeout: 0,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	s.mu.Lock()

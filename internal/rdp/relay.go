@@ -85,6 +85,26 @@ func Relay(ws *websocket.Conn, target Target) error {
 	relayCtx, relayCancel := context.WithCancel(context.Background())
 	defer relayCancel()
 
+	// 远程桌面静止时可能长时间没有数据，定期发 WebSocket ping 保活，
+	// 避免中间代理或操作系统的空闲超时把连接清掉。
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-relayCtx.Done():
+				return
+			case <-ticker.C:
+				pingCtx, pingCancel := context.WithTimeout(relayCtx, 10*time.Second)
+				err := ws.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	client := websocket.NetConn(relayCtx, ws, websocket.MessageBinary)
 	defer client.Close()
 
