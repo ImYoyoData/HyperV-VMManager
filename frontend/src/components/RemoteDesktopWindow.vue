@@ -218,7 +218,7 @@ const stateTitle = computed(() => {
 const stateHint = computed(() => {
   if (connecting.value || autoConnecting.value) {
     if (statusText.value.includes("加载远程桌面组件")) {
-      return "首次使用需要下载约 5MB 的远程桌面组件，完成后浏览器会缓存，下次打开会快很多。";
+      return "首次使用需要下载约 4MB 的远程桌面组件，完成后浏览器会缓存，下次打开会快很多。";
     }
     return "正在与虚拟机建立远程桌面连接，请稍候。";
   }
@@ -1178,7 +1178,7 @@ onMounted(() => {
   window.addEventListener("drop", onGlobalDrop, true);
   window.addEventListener("dragend", onGlobalDragEnd, true);
   window.addEventListener("keydown", onGlobalKeyDown, true);
-  // 打开窗口就开始预下载 WASM 组件，避免点“连接”后才开始等 5MB；
+  // 打开窗口就开始预下载 WASM 组件，避免点“连接”后才开始等组件加载；
   // 同一个页面里多个窗口会共用这次下载和编译结果。
   unsubscribeWasmProgress = onWasmProgress((ratio) => {
     wasmRatio.value = ratio;
@@ -1511,7 +1511,7 @@ onBeforeUnmount(() => {
                     processing
                     style="width: 100%"
                   />
-                  <span>正在加载远程桌面组件…（首次约 5MB，之后会使用浏览器缓存）</span>
+                  <span>正在加载远程桌面组件…（首次约 4MB，之后会使用浏览器缓存）</span>
                 </div>
                 <div class="connect-actions">
                   <n-button type="primary" size="small" :loading="connecting" @click="connect">
@@ -1548,7 +1548,7 @@ onBeforeUnmount(() => {
                 style="width: 100%"
               />
               <div v-if="wasmRatio > 0 && wasmRatio < 1" class="state-progress">
-                正在加载远程桌面组件…（首次约 5MB，之后会使用浏览器缓存）
+                正在加载远程桌面组件…（首次约 4MB，之后会使用浏览器缓存）
               </div>
               <div v-if="stateHint" class="state-hint">{{ stateHint }}</div>
               <div v-if="canReconnect" class="state-actions">

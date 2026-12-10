@@ -63,8 +63,13 @@ export class RdpAudioPlayer {
         this.stopAll();
         this.serverVolume = 1;
         return;
-      default:
+      default: {
+        // 保持对 RdpAudioMessage 联合类型的穷尽检查：以后新增消息类型时
+        // 这里会直接编译失败，而不是被静默忽略。
+        const exhaustive: never = message.type;
+        void exhaustive;
         return;
+      }
     }
   }
 

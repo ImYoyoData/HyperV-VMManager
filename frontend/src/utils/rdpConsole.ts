@@ -8,8 +8,8 @@
 
 import { readText } from "./clipboard";
 
-// 只在打开远程桌面时才动态加载 6MB 的 WASM 客户端，避免主界面首屏被它拖慢。
-type RdpApi = typeof import("@devolutions/iron-remote-desktop-rdp");
+// 只在打开远程桌面时才动态加载约 4MB 的 WASM 客户端，避免主界面首屏被它拖慢。
+type RdpApi = typeof import("../rdp-wasm");
 type RdpSession = Awaited<
   ReturnType<InstanceType<RdpApi["Backend"]["SessionBuilder"]>["connect"]>
 >;
@@ -98,7 +98,7 @@ export interface RdpConnectOptions {
 export interface RdpFileDescriptor {
   name: string;
   size: number;
-  lastModified?: number;
+  lastModified: number;
 }
 
 export interface RdpSessionHandle {
@@ -146,7 +146,7 @@ export function prepareWasm(): Promise<unknown> {
   if (!wasmReady) {
     setWasmProgress(0.05);
     const ready = (async () => {
-      const api = await import("@devolutions/iron-remote-desktop-rdp");
+      const api = await import("../rdp-wasm");
       rdpApi = api;
       await api.init("warn");
       setWasmProgress(1);

@@ -2,6 +2,17 @@
 
 本项目每个版本都会在 GitHub Release 中提供完整说明和文件用途。这里保留一份简化索引。
 
+## v0.16.14（2026-12-10）
+
+### 自编译 IronRDP + WebGL2 渲染
+
+- 远程桌面改用从 IronRDP 对应源码提交自编译的 WASM，不再依赖 npm 预编译包。
+- Canvas 脏区域从 `putImageData` 改为 WebGL2 纹理上传 + 全屏 quad 绘制，并保留 2D 回退。
+- 本地基准中，按真实脏区域方式，512×512/256×256 区域绘制提交约快 3 倍，大量小区域快数倍。
+- 移除 `@devolutions/iron-remote-desktop-rdp` 和 `@devolutions/iron-remote-desktop` 依赖。
+- 远程桌面组件从约 6.15MB JS bundle 变为约 4.4MB 独立 WASM，按需下载并缓存。
+- 自编译来源与构建步骤记录在 `frontend/src/rdp-wasm/README.md`。
+
 ## v0.16.13（2026-12-10）
 
 ### 远程桌面声音与画质
