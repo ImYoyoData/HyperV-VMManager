@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	appVersion   = "0.16.14"
+	appVersion   = "0.16.15"
 	wailsVersion = "3.1.0"
 	// localHostID 是任务历史里用来标识本机的固定值。
 	// 应用只管理本机，保留字段是为了兼容旧的任务记录与 API 响应。
@@ -414,6 +414,22 @@ func (s *HyperVService) registerHandlers() {
 		rep.Log("编辑虚拟机 %s", req.Name)
 		if err := client.Update(ctx, req.Name, req.Request, rep.Progress); err != nil {
 			return nil, err
+		}
+		// 改名成功后，把按名称关联的数据一起迁移：
+		// 远程桌面账号密码、租期记录。否则新名称看起来像“密码丢了”，
+		// 租期也会和改名后的虚拟机脱钩。
+		newName := strings.TrimSpace(req.Request.NewName)
+		if newName != "" && !strings.EqualFold(newName, req.Name) {
+			if s.credentialVault != nil {
+				moved, moveErr := s.credentialVault.Rename(req.Name, newName)
+				if moveErr != nil {
+					rep.Log("虚拟机已改名，但迁移远程桌面账号密码失败：%v", moveErr)
+				} else if moved {
+					rep.Log("已把远程桌面账号密码迁移到新名称")
+				}
+			}
+			s.renameLeaseForVM(req.Name, newName)
+			req.Name = newName
 		}
 		return map[string]any{"name": req.Name, "host": req.HostID}, nil
 	})

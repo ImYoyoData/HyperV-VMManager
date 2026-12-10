@@ -45,6 +45,7 @@ import { useTaskStore } from "../stores/tasks";
 import { useVMStore } from "../stores/vms";
 import { useRdpSessionStore } from "../stores/rdpSessions";
 import {
+  compareNatural,
   formatDateTime,
   formatDuration,
   formatMB,
@@ -302,6 +303,26 @@ function vmSwitch(vm: VM): string {
   return names.length > 0 ? names[0] : "";
 }
 
+// 按运行状态排序时，把“正在运行”放最前面，过渡态其次，关机放最后。
+// 用户点状态列表头时通常是想先看到正在跑的机器，而不是字母序。
+const STATE_SORT_RANK: Record<string, number> = {
+  Running: 0,
+  Resuming: 1,
+  Starting: 1,
+  Restoring: 1,
+  Recovering: 1,
+  Paused: 2,
+  Saving: 3,
+  Stopping: 3,
+  Pausing: 3,
+  Saved: 4,
+  Off: 9,
+};
+
+function stateSortWeight(state: string): number {
+  return STATE_SORT_RANK[state] ?? 5;
+}
+
 const columns: DataTableColumns<VM> = [
   // 勾选列是批量启停、批量删除的入口。之前只有 checked-row-keys 绑定
   // 而没有这一列，导致批量操作栏永远不出现，整段批量逻辑实际不可达。
@@ -316,6 +337,7 @@ const columns: DataTableColumns<VM> = [
     key: "name",
     width: 200,
     fixed: "left",
+    sorter: (a, b) => compareNatural(a.name, b.name),
     render: (row) =>
       h("div", null, [
         h("div", { class: "vm-name" }, [
@@ -335,6 +357,9 @@ const columns: DataTableColumns<VM> = [
     title: "状态",
     key: "state",
     width: 84,
+    sorter: (a, b) =>
+      stateSortWeight(a.state) - stateSortWeight(b.state) ||
+      compareNatural(a.name, b.name),
     render: (row) => h(VmStateTag, { state: row.state }),
   },
   responsive(
@@ -342,6 +367,7 @@ const columns: DataTableColumns<VM> = [
       title: "CPU",
       key: "processorCount",
       width: 68,
+      sorter: (a, b) => a.processorCount - b.processorCount,
       render: (row) => h("span", { class: "cell-strong" }, `${row.processorCount} 核`),
     },
     { hideOnMobile: true }
@@ -351,6 +377,7 @@ const columns: DataTableColumns<VM> = [
       title: "内存",
       key: "memoryStartupMB",
       width: 120,
+      sorter: (a, b) => a.memoryStartupMB - b.memoryStartupMB,
       render: (row) =>
         h("div", null, [
           h("div", { class: "cell-strong" }, formatMB(row.memoryStartupMB)),
@@ -364,6 +391,21 @@ const columns: DataTableColumns<VM> = [
         ]),
     },
     { hideOnMobile: true }
+  ),
+  responsive(
+    {
+      title: "运行时长",
+      key: "uptimeSeconds",
+      width: 110,
+      sorter: (a, b) => a.uptimeSeconds - b.uptimeSeconds,
+      render: (row) =>
+        h(
+          "span",
+          { class: "cell-strong" },
+          row.state === "Running" ? formatDuration(row.uptimeSeconds) : "—"
+        ),
+    },
+    { hideOnTablet: true }
   ),
   {
     title: "网络",
@@ -1014,6 +1056,10 @@ function actionOptions(vm: VM): DropdownOption[] {
       key: "credential",
     },
     {
+      label: "设置租期",
+      key: "lease",
+    },
+    {
       label: "端口转发",
       key: "forward",
     },
@@ -1055,6 +1101,10 @@ async function handleAction(key: string, vm: VM) {
       return;
     case "credential":
       openCredential(vm);
+      return;
+    case "lease":
+      // 跳到租期页，并让它自动打开这台虚拟机的纳管/编辑弹窗。
+      void router.push({ path: "/leases", query: { vm: vm.name } });
       return;
     case "forward":
       openPortForward(vm);

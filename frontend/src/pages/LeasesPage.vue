@@ -7,10 +7,11 @@ import {
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import {
   AddCircleOutline,
   AlarmOutline,
+  LinkOutline,
   RefreshOutline,
   TimeOutline,
   TrashOutline,
@@ -18,15 +19,17 @@ import {
 } from "@vicons/ionicons5";
 import PageHeader from "../components/PageHeader.vue";
 import { HyperVService, errorMessage } from "../api";
-import type { Lease, VMTemplate } from "../api";
+import type { Lease, VM, VMTemplate } from "../api";
 import { adaptColumns, responsive, useViewport } from "../utils/responsive";
 
 const message = useMessage();
 const dialog = useDialog();
 const router = useRouter();
+const route = useRoute();
 
 const leases = ref<Lease[]>([]);
 const templates = ref<VMTemplate[]>([]);
+const vms = ref<VM[]>([]);
 const loading = ref(false);
 const loadError = ref("");
 
@@ -55,14 +58,41 @@ async function loadLeaseHealth(): Promise<string> {
   }
 }
 
+async function loadVMs() {
+  // 虚拟机列表只用于“纳管现有虚拟机”；读不到时不影响租期列表本身。
+  try {
+    vms.value = (await HyperVService.ListVMSummaries()) ?? [];
+  } catch {
+    vms.value = [];
+  }
+}
+
 onMounted(async () => {
   await load();
+  void loadVMs();
   try {
     templates.value = (await HyperVService.ListTemplates()) ?? [];
   } catch {
     // 模板列表读不到不影响租期管理，开通对话框会提示。
   }
+  await openFromQuery();
 });
+
+/**
+ * 支持从虚拟机列表点「设置租期」跳转过来：/leases?vm=名称。
+ * 已有租期记录时直接打开编辑，否则打开纳管对话框并预选这台虚拟机。
+ */
+async function openFromQuery() {
+  const requested = typeof route.query.vm === "string" ? route.query.vm : "";
+  if (!requested) return;
+  void router.replace({ path: "/leases" });
+  const existing = leases.value.find((item) => item.vmName === requested);
+  if (existing) {
+    openEditLease(existing);
+    return;
+  }
+  openAttach(requested);
+}
 
 // ---------- 状态与时间展示 ----------
 
@@ -285,6 +315,81 @@ function formatDateTime(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+// ---------- 纳管现有虚拟机 ----------
+const showAttach = ref(false);
+const attaching = ref(false);
+const attachError = ref("");
+const attachForm = reactive({
+  vmName: "",
+  days: 30,
+  graceDays: 3,
+  autoDelete: false,
+  externalID: "",
+  note: "",
+});
+
+// 已有租期记录的虚拟机不再出现在“纳管”下拉框里，避免重复绑定。
+const attachOptions = computed(() =>
+  vms.value
+    .filter((vm) => !leases.value.some((item) => item.vmName === vm.name))
+    .map((vm) => ({
+      label: `${vm.name}（${vm.state}）`,
+      value: vm.name,
+    }))
+);
+
+function openAttach(vmName = "") {
+  attachError.value = "";
+  attachForm.vmName = vmName;
+  attachForm.days = 30;
+  attachForm.graceDays = 3;
+  attachForm.autoDelete = false;
+  attachForm.externalID = "";
+  attachForm.note = "";
+  void loadVMs();
+  showAttach.value = true;
+}
+
+async function submitAttach() {
+  if (!attachForm.vmName) {
+    attachError.value = "请选择要纳管的虚拟机";
+    return;
+  }
+  if (attachForm.days < 1 || attachForm.days > 3650) {
+    attachError.value = "租期天数必须在 1 到 3650 之间";
+    return;
+  }
+  if (attachForm.graceDays < 0 || attachForm.graceDays > 365) {
+    attachError.value = "宽容期天数必须在 0 到 365 之间";
+    return;
+  }
+  attaching.value = true;
+  attachError.value = "";
+  try {
+    await HyperVService.SaveLease({
+      id: "",
+      vmName: attachForm.vmName,
+      expiresAt: new Date(
+        Date.now() + attachForm.days * 86400000
+      ).toISOString(),
+      graceDays: attachForm.graceDays,
+      autoDelete: attachForm.autoDelete,
+      status: "active",
+      createdAt: "",
+      updatedAt: "",
+      externalId: attachForm.externalID.trim() || undefined,
+      note: attachForm.note.trim() || undefined,
+    });
+    message.success(`已把「${attachForm.vmName}」纳入租期管理`);
+    showAttach.value = false;
+    await load();
+  } catch (err) {
+    attachError.value = errorMessage(err);
+  } finally {
+    attaching.value = false;
+  }
+}
+
 // ---------- 开通 ----------
 const showProvision = ref(false);
 const provisioning = ref(false);
@@ -469,6 +574,10 @@ async function submitEditLease() {
           <template #icon><n-icon :component="RefreshOutline" /></template>
           刷新
         </n-button>
+        <n-button size="small" @click="openAttach()">
+          <template #icon><n-icon :component="LinkOutline" /></template>
+          纳管现有虚拟机
+        </n-button>
         <n-button size="small" type="primary" @click="openProvision">
           <template #icon><n-icon :component="AddCircleOutline" /></template>
           开通虚拟机
@@ -536,12 +645,71 @@ async function submitEditLease() {
             <n-icon :component="AlarmOutline" size="28" />
             <p>还没有租期记录</p>
             <p class="form-hint">
-              点击「开通虚拟机」按模板创建一台，并设置到期时间与宽容期。
+              可以直接纳管一台已有虚拟机，或按模板开通一台新虚拟机并设置到期时间。
             </p>
+            <div class="empty-actions">
+              <n-button size="small" type="primary" @click="openProvision">
+                开通虚拟机
+              </n-button>
+              <n-button size="small" @click="openAttach()">
+                纳管现有虚拟机
+              </n-button>
+            </div>
           </div>
         </template>
       </n-data-table>
     </div>
+
+    <!-- 纳管现有虚拟机 -->
+    <n-modal
+      v-model:show="showAttach"
+      preset="card"
+      title="纳管现有虚拟机"
+      style="width: 520px; max-width: calc(100vw - 32px)"
+    >
+      <n-alert v-if="attachError" type="error" :bordered="false" style="margin-bottom: 14px">
+        {{ attachError }}
+      </n-alert>
+      <n-form label-placement="top" size="small">
+        <n-form-item label="虚拟机">
+          <n-select
+            v-model:value="attachForm.vmName"
+            :options="attachOptions"
+            filterable
+            placeholder="选择一台还没有租期记录的虚拟机"
+          />
+        </n-form-item>
+        <div class="form-grid">
+          <n-form-item label="租期（天）">
+            <n-input-number v-model:value="attachForm.days" :min="1" :max="3650" style="width: 100%" />
+          </n-form-item>
+          <n-form-item label="宽容期（天）">
+            <n-input-number v-model:value="attachForm.graceDays" :min="0" :max="365" style="width: 100%" />
+          </n-form-item>
+        </div>
+        <n-form-item label="外部订单号（可选）">
+          <n-input v-model:value="attachForm.externalID" placeholder="便于和计费系统对账" />
+        </n-form-item>
+        <n-form-item label="备注（可选）">
+          <n-input v-model:value="attachForm.note" />
+        </n-form-item>
+        <n-checkbox v-model:checked="attachForm.autoDelete">
+          宽容期结束后自动删除虚拟机与虚拟硬盘（不可恢复）
+        </n-checkbox>
+        <div class="form-hint" style="margin-top: 10px; line-height: 1.7">
+          纳管后到期会自动关机并进入宽容期；续费后可在虚拟机列表手动启动。
+          自动定时开机暂不支持。
+        </div>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer">
+          <n-button @click="showAttach = false">取消</n-button>
+          <n-button type="primary" :loading="attaching" @click="submitAttach">
+            纳管
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <!-- 开通 -->
     <n-modal
@@ -679,6 +847,14 @@ async function submitEditLease() {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.empty-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 @media (max-width: 720px) {

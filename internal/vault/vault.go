@@ -225,6 +225,43 @@ func (s *Store) Copy(source, target string) (bool, error) {
 	return true, nil
 }
 
+// Rename 把源虚拟机的凭据迁移到新名称。
+//
+// 虚拟机改名后如果仍按旧名称保存，网页端会认为新名称没有保存过密码，
+// 用户就会看到账号密码“丢失”。这里直接移动加密后的记录，不经过解密，
+// 避免因为 DPAPI 解密失败而丢掉密码。
+// 目标名称已有凭据时不覆盖，返回 false，避免误伤另一台虚拟机的账号。
+func (s *Store) Rename(oldName, newName string) (bool, error) {
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if oldName == "" || newName == "" || strings.EqualFold(oldName, newName) {
+		return false, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	item, ok := s.items[oldName]
+	if !ok {
+		return false, nil
+	}
+	if _, exists := s.items[newName]; exists {
+		return false, nil
+	}
+
+	moved := item
+	moved.VMName = newName
+	moved.UpdatedAt = time.Now().Format(time.RFC3339)
+	s.items[newName] = moved
+	delete(s.items, oldName)
+	if err := s.persistLocked(); err != nil {
+		delete(s.items, newName)
+		s.items[oldName] = item
+		return false, err
+	}
+	return true, nil
+}
+
 // Remove 删除一台虚拟机的凭据。
 func (s *Store) Remove(vmName string) error {
 	vmName = strings.TrimSpace(vmName)

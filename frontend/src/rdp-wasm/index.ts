@@ -73,6 +73,24 @@ export const Backend = {
   DeviceEvent,
 };
 
+export interface RdpCredentials {
+  username: string;
+  password: string;
+  domain?: string;
+  kdcProxyUrl?: string;
+}
+
+/**
+ * 新版 IronRDP 不再使用 SessionBuilder.username/password，
+ * CredSSP 认证前会通过这个回调取账号密码。回调必须返回
+ * { username, password, domain? }，否则会以 LogonFailure 结束。
+ */
+export function credentialsCallback(
+  callback: (requirement: string) => RdpCredentials | Promise<RdpCredentials>
+): Extension {
+  return new Extension("credentials_callback", callback);
+}
+
 export function displayControl(enable: boolean): Extension {
   return new Extension("display_control", enable);
 }

@@ -186,11 +186,16 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   onStatus?.("正在连接虚拟机…");
   const api = currentRdp();
   const builder = new api.Backend.SessionBuilder();
-  builder.username(options.username);
-  builder.password(options.password);
-  if (options.domain) {
-    builder.serverDomain(options.domain);
-  }
+  // 新版 IronRDP 的 SessionBuilder.username/password 是空实现，凭据必须
+  // 通过 credentials_callback 扩展传入；否则 CredSSP 会拿空账号去登录，
+  // 即使密码正确也会报“远程登录认证失败”。
+  builder.extension(
+    api.credentialsCallback(() => ({
+      username: options.username,
+      password: options.password,
+      domain: options.domain?.trim() || undefined,
+    }))
+  );
   // destination 只用于 RDCleanPath 日志与 PCB；真正的目标地址由服务端
   // 根据虚拟机当前 IPv4 解析，前端无法指定任意主机。
   builder.destination(options.destination ?? `${options.vmName}:3389`);

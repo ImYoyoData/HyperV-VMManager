@@ -278,6 +278,36 @@ func (s *HyperVService) GetLeaseByVM(vmName string) (*lease.Lease, bool) {
 	return item, true
 }
 
+// renameLeaseForVM 在虚拟机改名后把租期记录迁移到新名称。
+//
+// 租期以虚拟机名称为业务主键；不迁移的话，改名后的虚拟机会脱离租期管理，
+// 旧记录则会在巡检时因为找不到虚拟机而被误判为回收/失败。
+func (s *HyperVService) renameLeaseForVM(oldName, newName string) {
+	if s.leaseStore == nil {
+		return
+	}
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if oldName == "" || newName == "" || strings.EqualFold(oldName, newName) {
+		return
+	}
+	item, ok := s.leaseStore.GetByVM(oldName)
+	if !ok {
+		return
+	}
+	if _, exists := s.leaseStore.GetByVM(newName); exists {
+		applog.Warn("虚拟机 %s 改名为 %s，但新名称已有一条租期记录，未自动迁移", oldName, newName)
+		return
+	}
+	if _, _, err := s.leaseStore.Update(item.ID, time.Now(), func(current *lease.Lease) {
+		current.VMName = newName
+	}); err != nil {
+		applog.Warn("迁移虚拟机 %s -> %s 的租期记录失败: %v", oldName, newName, err)
+		return
+	}
+	applog.Info("已把虚拟机 %s 的租期记录迁移到 %s", oldName, newName)
+}
+
 // forgetLeaseForVM 在虚拟机被手工删除后清理租期记录。
 func (s *HyperVService) forgetLeaseForVM(vmName string) {
 	if s.leaseStore == nil {
