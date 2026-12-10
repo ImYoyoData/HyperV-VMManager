@@ -8,7 +8,10 @@ import {
   ExpandOutline,
   RemoveOutline,
   SendOutline,
+  SpeedometerOutline,
   SquareOutline,
+  VolumeHighOutline,
+  VolumeMuteOutline,
 } from "@vicons/ionicons5";
 import { HyperVService, errorMessage, getVMCredential, getVMLatency, removeVMCredential, saveVMCredential } from "../api";
 import type { VM, VMCredentialView } from "../api";
@@ -24,9 +27,11 @@ import {
   sendKeyCombo,
   sendPasteShortcut,
   describeIronError,
+  type RdpQuality,
   type RdpSessionHandle,
 } from "../utils/rdpConsole";
 import { copyText, readText } from "../utils/clipboard";
+import { RdpAudioPlayer } from "../utils/rdpAudio";
 
 const props = defineProps<{
   vm: VM;
@@ -47,6 +52,47 @@ const emit = defineEmits<{
 
 const message = useMessage();
 const sessionStore = useRdpSessionStore();
+const audioPlayer = new RdpAudioPlayer();
+
+const AUDIO_ENABLED_KEY = "hvvm.rdp.audio.enabled";
+const LEGACY_AUDIO_MUTED_KEY = "hvvm.rdp.audio.muted";
+const AUDIO_VOLUME_KEY = "hvvm.rdp.audio.volume";
+const QUALITY_KEY = "hvvm.rdp.quality";
+
+// 默认关闭声音：远程播放会占用额外带宽，也避免浏览器自动播放策略弹提示。
+function readAudioEnabled(): boolean {
+  try {
+    const stored = localStorage.getItem(AUDIO_ENABLED_KEY);
+    if (stored === "1") return true;
+    if (stored === "0") return false;
+    // 兼容上一版“静音”开关：muted=0 表示用户主动开过声音。
+    return localStorage.getItem(LEGACY_AUDIO_MUTED_KEY) === "0";
+  } catch {
+    return false;
+  }
+}
+
+function readAudioVolume(): number {
+  try {
+    const value = Number(localStorage.getItem(AUDIO_VOLUME_KEY));
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? value : 70;
+  } catch {
+    return 70;
+  }
+}
+
+function readQuality(): RdpQuality {
+  try {
+    return localStorage.getItem(QUALITY_KEY) === "smooth" ? "smooth" : "high";
+  } catch {
+    return "high";
+  }
+}
+
+const audioEnabled = ref(readAudioEnabled());
+const audioVolume = ref(readAudioVolume());
+// 默认清晰：32 位色、字体平滑，高分屏按设备像素渲染。
+const quality = ref<RdpQuality>(readQuality());
 
 const rootEl = ref<HTMLElement | null>(null);
 const stageWrap = ref<HTMLElement | null>(null);
@@ -58,6 +104,7 @@ const y = ref(props.initial.y);
 const width = ref(props.initial.width);
 const height = ref(props.initial.height);
 const minimized = computed(() => props.minimized);
+const pageHidden = ref(typeof document !== "undefined" && document.visibilityState === "hidden");
 const maximized = ref(false);
 const isFullscreen = ref(false);
 const dragOver = ref(false);
@@ -87,6 +134,9 @@ const domain = ref(props.saved?.domain ?? "");
 const password = ref("");
 const remember = ref(true);
 const savedPassword = ref("");
+// 仅保存在内存里的上一次密码：即使没勾选“记住”，画质切换或手动重连
+// 也不需要重新输入；关闭窗口后自然丢失。
+const lastPassword = ref("");
 const hasSavedPassword = ref(Boolean(props.saved?.hasPassword));
 
 const clipboardSync = ref(readClipboardPreference());
@@ -168,7 +218,7 @@ const stateTitle = computed(() => {
 const stateHint = computed(() => {
   if (connecting.value || autoConnecting.value) {
     if (statusText.value.includes("加载远程桌面组件")) {
-      return "首次使用需要下载约 5MB 的远程桌面组件，下载进度见下方；完成后浏览器会缓存，下次打开会快很多。";
+      return "首次使用需要下载约 5MB 的远程桌面组件，完成后浏览器会缓存，下次打开会快很多。";
     }
     return "正在与虚拟机建立远程桌面连接，请稍候。";
   }
@@ -202,8 +252,12 @@ watch(clipboardSync, (enabled) => {
   } catch {
     // 忽略隐私模式下的存储失败。
   }
-  if (enabled) {
-    void syncLocalClipboard(true);
+  if (!enabled) {
+    stopClipboardSync();
+    return;
+  }
+  if (connected.value) {
+    startClipboardSync();
   }
 });
 
@@ -266,7 +320,7 @@ async function loadSavedCredential() {
 
 async function connect() {
   if (connecting.value || connected.value) return;
-  const pwd = password.value || savedPassword.value;
+  const pwd = password.value || savedPassword.value || lastPassword.value;
   if (!username.value.trim()) {
     connectError.value = "请输入虚拟机里的 Windows 用户名";
     autoConnecting.value = false;
@@ -335,6 +389,8 @@ async function connect() {
       network,
       width: size.width,
       height: size.height,
+      quality: quality.value,
+      desktopScale: size.scale,
       canvas: canvas.value,
       shouldSyncClipboard: () => clipboardSync.value,
       onStatus: (text) => {
@@ -343,16 +399,26 @@ async function connect() {
       onClipboardText: (text) => {
         onRemoteClipboard(text);
       },
+      onAudio: (audioMessage) => {
+        audioPlayer.handle(audioMessage);
+      },
     });
     session = handle;
     connected.value = true;
     autoConnecting.value = false;
     connectError.value = "";
     statusText.value = "已连接";
+    // 记住本次实际使用的密码，供“重新连接”和切换画质时复用。
+    lastPassword.value = pwd;
     emit("connected", watchName.value);
     startFrameWatcher();
     startClipboardSync();
     startLatencyPolling();
+    applyAudioSettings();
+    // 连接期间窗口可能已经最小化或页面在后台：先暂停画面更新，
+    // 恢复时由 displayUpdates(true) 触发整屏重绘。
+    displayUpdatesPaused = false;
+    syncDisplayUpdates();
 
     // 先启动 RDP 渲染循环，再异步保存凭据；凭据保存慢或失败不能影响桌面。
     handle.session
@@ -376,6 +442,7 @@ async function connect() {
         stopLatencyPolling();
         stopFrameWatcher();
         firstFrame.value = false;
+        displayUpdatesPaused = false;
         showCredentialForm.value = false;
         // 异常结束保留 connectError，让界面显示“连接失败”；
         // 正常结束或用户主动断开则显示“远程桌面已断开”。
@@ -434,7 +501,68 @@ function describeRdpError(err: unknown): string {
   return text;
 }
 
+function applyAudioSettings() {
+  audioPlayer.setVolume(audioVolume.value / 100);
+  // 默认关闭：只有用户主动打开时才创建 AudioContext 并播放远端声音。
+  audioPlayer.setEnabled(connected.value && audioEnabled.value);
+  try {
+    localStorage.setItem(AUDIO_ENABLED_KEY, audioEnabled.value ? "1" : "0");
+    localStorage.setItem(AUDIO_VOLUME_KEY, String(audioVolume.value));
+  } catch {
+    // 隐私模式下 localStorage 可能不可用。
+  }
+}
+
+function applyQuality(value: string | number | boolean) {
+  const mode: RdpQuality = value === "smooth" ? "smooth" : "high";
+  if (quality.value === mode) return;
+  quality.value = mode;
+  try {
+    localStorage.setItem(QUALITY_KEY, mode);
+  } catch {
+    // 忽略隐私模式下的存储失败。
+  }
+  // 色深和性能标志在 RDP 握手时协商，切换后必须重连才能生效。
+  if (connected.value) {
+    message.info(mode === "high" ? "已切换到清晰画质，正在重新连接…" : "已切换到流畅画质，正在重新连接…");
+    void reconnect();
+  }
+}
+
+// ---------- 最小化/后台时暂停画面 ----------
+// RDP 的 Suppress Output PDU 可以让服务器停止发送画面；窗口最小化或
+// 页面切到后台时暂停，能明显降低 CPU 和带宽占用，恢复时自动整屏重绘。
+let displayUpdatesPaused = false;
+
+function syncDisplayUpdates() {
+  if (!session) return;
+  const shouldPause = minimized.value || pageHidden.value;
+  if (displayUpdatesPaused === shouldPause) return;
+  displayUpdatesPaused = shouldPause;
+  session.setDisplayUpdates(!shouldPause);
+  if (!shouldPause) {
+    // 恢复画面时顺手刷新一次延迟和剪贴板，不用等下一个轮询周期。
+    void pollLatency();
+    void syncLocalClipboard(true);
+  }
+  // 在后台停留超过首帧检测的超时时间时，检测器已经停了；
+  // 恢复画面时重新启动，确保整屏重绘后能正确结束“等待画面”状态。
+  if (!shouldPause && !firstFrame.value) {
+    startFrameWatcher();
+  }
+}
+
+function onVisibilityChange() {
+  pageHidden.value = document.visibilityState === "hidden";
+  syncDisplayUpdates();
+}
+
+watch([minimized, pageHidden], () => {
+  syncDisplayUpdates();
+});
+
 function disconnect() {
+  audioPlayer.reset();
   const handle = session;
   session = null;
   connected.value = false;
@@ -456,6 +584,7 @@ function disconnect() {
   firstFrame.value = false;
   waitingTooLong.value = false;
   showCredentialForm.value = false;
+  displayUpdatesPaused = false;
   stopFrameWatcher();
 }
 
@@ -464,13 +593,24 @@ async function reconnect() {
   await connect();
 }
 
-function stageSize(): { width: number; height: number } {
+/** 高分屏下按设备像素渲染的缩放百分比：上限 200%，避免把带宽拉满。 */
+function renderScale(): number {
+  if (quality.value !== "high") return 100;
+  const dpr = window.devicePixelRatio || 1;
+  return Math.max(100, Math.min(200, Math.round(dpr * 100)));
+}
+
+function stageSize(): { width: number; height: number; scale: number } {
   const box = stageWrap.value?.getBoundingClientRect();
-  const fallbackWidth = Math.round(window.innerWidth * 0.7);
-  const fallbackHeight = Math.round(window.innerHeight * 0.65);
+  const cssWidth = Math.max(800, Math.round(box?.width || window.innerWidth * 0.7));
+  const cssHeight = Math.max(600, Math.round(box?.height || window.innerHeight * 0.65));
+  // width/height 是设备像素：配合 desktopScaleFactor，高分屏下画布按 1:1
+  // 映射到物理像素，文字更锐利；100% 屏幕上结果与原来一致。
+  const scale = renderScale();
   return {
-    width: Math.max(800, Math.round(box?.width || fallbackWidth)),
-    height: Math.max(600, Math.round(box?.height || fallbackHeight)),
+    width: Math.round((cssWidth * scale) / 100),
+    height: Math.round((cssHeight * scale) / 100),
+    scale,
   };
 }
 
@@ -482,7 +622,7 @@ function resizeRemote() {
     const size = stageSize();
     // 只让 WASM 客户端处理分辨率变化；不要再手动改 canvas.width/height，
     // 那样会清空画布，静态桌面会变成一片黑屏。
-    session.resize(size.width, size.height);
+    session.resize(size.width, size.height, size.scale);
   }, 260);
 }
 
@@ -526,6 +666,8 @@ function toggleMinimize() {
   if (minimized.value) {
     emit("restore");
   } else {
+    // 最小化前保存一次当前画面，之后暂停截图。
+    if (connected.value && firstFrame.value) captureThumbnail();
     emit("minimize");
   }
 }
@@ -533,11 +675,13 @@ function toggleMinimize() {
 // ---------- 剪贴板同步 ----------
 function startClipboardSync() {
   stopClipboardSync();
-  // 先推一次当前剪贴板，之后轮询本机变化。
+  if (!clipboardSync.value || !connected.value) return;
+  // 先推一次当前剪贴板，之后轮询本机变化。1.5 秒足够及时，
+  // 也能减少读取系统剪贴板对渲染线程的打扰。
   void syncLocalClipboard(true);
   clipboardTimer = setInterval(() => {
     void syncLocalClipboard(false);
-  }, 900);
+  }, 1500);
 }
 
 function stopClipboardSync() {
@@ -549,6 +693,8 @@ function stopClipboardSync() {
 
 async function syncLocalClipboard(force: boolean) {
   if (!clipboardSync.value || !session || !connected.value) return;
+  // 窗口最小化或页面在后台时不需要同步剪贴板。
+  if (minimized.value || pageHidden.value) return;
   if (!force && !document.hasFocus()) return;
   const text = await readText();
   if (!text) return;
@@ -569,12 +715,17 @@ function onRemoteClipboard(text: string) {
 // ---------- 延迟测量 ----------
 // 通过管理服务对虚拟机 3389 做一次 TCP 连接测量，再加上浏览器到管理
 // 服务的这一圈耗时，近似得到"这台远程桌面现在有多卡"。
+// 15 秒采样一次即可：每次测量都会对 3389 建一条短连接，过于频繁
+// 反而会增加虚拟机 RDP 服务的连接抖动。
+const LATENCY_POLL_MS = 15000;
+const MANAGEMENT_RTT_TTL_MS = 30000;
+
 function startLatencyPolling() {
   stopLatencyPolling();
   void pollLatency();
   latencyTimer = setInterval(() => {
     void pollLatency();
-  }, 3000);
+  }, LATENCY_POLL_MS);
 }
 
 function stopLatencyPolling() {
@@ -586,10 +737,10 @@ function stopLatencyPolling() {
 }
 
 async function pollLatency() {
-  if (!connected.value) return;
+  if (!connected.value || minimized.value || pageHidden.value) return;
   const [vmResult] = await Promise.allSettled([
     getVMLatency(watchName.value, activeNetwork.value),
-    pingManagementServer(),
+    refreshManagementRTT(),
   ]);
   const vmMs =
     vmResult.status === "fulfilled" && Number.isFinite(vmResult.value.milliseconds)
@@ -695,6 +846,16 @@ function canvasHasPixels(): boolean {
 }
 
 let managementRTT = 0;
+let managementRTTAt = 0;
+
+async function refreshManagementRTT(): Promise<void> {
+  // 到管理服务的往返时间变化不大，30 秒刷新一次即可，避免每次测延迟
+  // 都额外打一条 HTTP 请求。
+  if (managementRTTAt > 0 && Date.now() - managementRTTAt < MANAGEMENT_RTT_TTL_MS) {
+    return;
+  }
+  await pingManagementServer();
+}
 
 async function pingManagementServer(): Promise<void> {
   const started = performance.now();
@@ -704,6 +865,7 @@ async function pingManagementServer(): Promise<void> {
   } catch {
     managementRTT = 0;
   }
+  managementRTTAt = Date.now();
 }
 
 // ---------- 文件传输 ----------
@@ -914,6 +1076,7 @@ async function forgetCredential() {
   try {
     await removeVMCredential(watchName.value);
     savedPassword.value = "";
+    lastPassword.value = "";
     hasSavedPassword.value = false;
     password.value = "";
     message.success("已删除保存的账号密码");
@@ -1006,6 +1169,7 @@ function onGlobalKeyDown(event: KeyboardEvent) {
 
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   // 捕获阶段监听整个页面，但只处理落在远程桌面窗口内的文件拖拽。
   // 这样不会依赖某个子元素是否阻止冒泡，也能覆盖 WASM 画布。
   window.addEventListener("dragenter", onGlobalDragEnter, true);
@@ -1031,15 +1195,19 @@ onMounted(() => {
     });
     stageObserver.observe(stageWrap.value);
   }
-  // 每隔 60 秒刷新一次最后一帧，供“远程桌面”列表显示正方形缩略图。
+  // 每隔两分钟刷新一次最后一帧，供“远程桌面”列表显示正方形缩略图；
+  // 最小化或页面在后台时不截图，避免无意义的画布读取和 JPEG 编码。
   thumbnailTimer = setInterval(() => {
-    if (connected.value && firstFrame.value) captureThumbnail();
-  }, 60000);
+    if (connected.value && firstFrame.value && !minimized.value && !pageHidden.value) {
+      captureThumbnail();
+    }
+  }, 120000);
 });
 
 onBeforeUnmount(() => {
   stageObserver?.disconnect();
   stageObserver = undefined;
+  audioPlayer.dispose();
   if (thumbnailTimer) {
     clearInterval(thumbnailTimer);
     thumbnailTimer = undefined;
@@ -1058,6 +1226,7 @@ onBeforeUnmount(() => {
   unsubscribeWasmProgress = null;
   if (resizeTimer) clearTimeout(resizeTimer);
   document.removeEventListener("fullscreenchange", onFullscreenChange);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 </script>
 
@@ -1163,6 +1332,79 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="toolbar-right">
+            <n-popover trigger="click" placement="bottom-end">
+              <template #trigger>
+                <n-button
+                  size="tiny"
+                  quaternary
+                  :title="quality === 'high' ? '画质：清晰' : '画质：流畅'"
+                >
+                  <template #icon>
+                    <n-icon :component="SpeedometerOutline" />
+                  </template>
+                  画质
+                </n-button>
+              </template>
+              <div class="quality-panel">
+                <div class="quality-title">画质</div>
+                <n-radio-group
+                  :value="quality"
+                  size="small"
+                  :disabled="connecting || autoConnecting"
+                  @update:value="applyQuality"
+                >
+                  <n-radio value="high">
+                    <div class="quality-text">
+                      <span class="quality-name">清晰（推荐）</span>
+                      <span class="quality-hint">32 位色、字体平滑，高分屏按原生分辨率渲染</span>
+                    </div>
+                  </n-radio>
+                  <n-radio value="smooth">
+                    <div class="quality-text">
+                      <span class="quality-name">流畅</span>
+                      <span class="quality-hint">16 位色并关闭壁纸和动画，适合弱网</span>
+                    </div>
+                  </n-radio>
+                </n-radio-group>
+                <div class="audio-hint">切换后会自动重新连接。</div>
+              </div>
+            </n-popover>
+            <n-popover trigger="click" placement="bottom-end">
+              <template #trigger>
+                <n-button
+                  size="tiny"
+                  quaternary
+                  :title="audioEnabled ? '远程声音已打开' : '远程声音已关闭（默认）'"
+                >
+                  <template #icon>
+                    <n-icon :component="audioEnabled ? VolumeHighOutline : VolumeMuteOutline" />
+                  </template>
+                </n-button>
+              </template>
+              <div class="audio-panel">
+                <div class="audio-row">
+                  <span>远程声音</span>
+                  <n-switch
+                    v-model:value="audioEnabled"
+                    size="small"
+                    @update:value="applyAudioSettings"
+                  />
+                </div>
+                <div class="audio-row">
+                  <span>音量</span>
+                  <n-slider
+                    v-model:value="audioVolume"
+                    :min="0"
+                    :max="100"
+                    style="width: 120px"
+                    @update:value="applyAudioSettings"
+                  />
+                </div>
+                <div class="audio-hint">
+                  默认关闭；打开后由浏览器播放虚拟机声音，会占用少量带宽。
+                </div>
+              </div>
+            </n-popover>
             <n-button
               size="tiny"
               :disabled="!connected"
@@ -1262,11 +1504,14 @@ onBeforeUnmount(() => {
                 <div v-if="wasmRatio > 0 && wasmRatio < 1" class="connect-progress">
                   <n-progress
                     type="line"
-                    :percentage="Math.round(wasmRatio * 100)"
+                    :percentage="100"
                     :height="6"
+                    :show-indicator="false"
+                    status="info"
+                    processing
                     style="width: 100%"
                   />
-                  <span>正在下载远程桌面组件 {{ Math.round(wasmRatio * 100) }}%（首次约 5MB）</span>
+                  <span>正在加载远程桌面组件…（首次约 5MB，之后会使用浏览器缓存）</span>
                 </div>
                 <div class="connect-actions">
                   <n-button type="primary" size="small" :loading="connecting" @click="connect">
@@ -1295,12 +1540,15 @@ onBeforeUnmount(() => {
               <n-progress
                 v-if="wasmRatio > 0 && wasmRatio < 1"
                 type="line"
-                :percentage="Math.round(wasmRatio * 100)"
+                :percentage="100"
                 :height="6"
+                :show-indicator="false"
+                status="info"
+                processing
                 style="width: 100%"
               />
               <div v-if="wasmRatio > 0 && wasmRatio < 1" class="state-progress">
-                正在下载远程桌面组件 {{ Math.round(wasmRatio * 100) }}%
+                正在加载远程桌面组件…（首次约 5MB，之后会使用浏览器缓存）
               </div>
               <div v-if="stateHint" class="state-hint">{{ stateHint }}</div>
               <div v-if="canReconnect" class="state-actions">
@@ -1468,6 +1716,68 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: var(--panel);
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+}
+
+.quality-panel {
+  width: 268px;
+  padding: 4px 2px;
+}
+
+.quality-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 8px;
+}
+
+.quality-panel :deep(.n-radio) {
+  display: flex;
+  align-items: flex-start;
+  margin: 6px 0;
+}
+
+.quality-panel :deep(.n-radio__label) {
+  display: block;
+  line-height: 1.45;
+}
+
+.quality-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.quality-name {
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.quality-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.audio-panel {
+  width: 210px;
+  padding: 4px 2px;
+}
+
+.audio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.audio-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.6;
 }
 
 .rdp-window.fullscreen .combo-panel {

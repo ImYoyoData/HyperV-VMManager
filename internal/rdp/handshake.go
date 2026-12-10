@@ -57,6 +57,11 @@ func Handshake(ctx context.Context, target Target, x224Request []byte) ([]byte, 
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("无法连接 %s: %w", target.Addr(), err)
 	}
+	// 远程桌面是典型的小包交互流量，关掉 Nagle 可以避免输入事件和
+	// 画面分片被合并等待。Go 默认已经开启，这里显式设置以防未来改动。
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
 	ok := false
 	defer func() {
 		if !ok {

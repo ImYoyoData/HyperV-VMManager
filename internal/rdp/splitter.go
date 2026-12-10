@@ -17,11 +17,12 @@ const maxTPKTLength = 0xffff
 // tpktSplitter 把 RDP 连接建立阶段的服务端字节流按 TPKT 包边界拆开，
 // 每个包单独作为一条 WebSocket 消息发给浏览器。
 //
-// 背景：ironrdp-wasm 的 connect() 读完服务端 Font Map PDU 后，会把帧缓冲里
-// 剩余的字节直接丢掉（Framed::into_inner_no_leftover，debug_assert 在
-// release 版本不生效）。如果同一个 WebSocket 消息里既包含 Font Map，又包含
-// 服务器紧接着发来的首批画面更新，这些更新就被静默丢弃，表现为“已连接但
-// 一直黑屏”，而且是否出现取决于 TCP / WebSocket 的拆包时机，所以时好时坏。
+// 背景：浏览器端 RDP 客户端（IronRDP）的 connect() 读完服务端 Font Map PDU 后，
+// 会把帧缓冲里剩余的字节直接丢掉（Framed::into_inner_no_leftover，
+// debug_assert 在 release 版本不生效）。如果同一个 WebSocket 消息里既包含
+// Font Map，又包含服务器紧接着发来的首批画面更新，这些更新就被静默丢弃，
+// 表现为“已连接但一直黑屏”，而且是否出现取决于 TCP / WebSocket 的拆包时机，
+// 所以时好时坏。
 //
 // 连接建立阶段的服务器数据全部是 TPKT（slow-path），逐包发送可以保证 Font
 // Map 恰好落在一条消息的末尾；之后的数据由会话循环（run）读取，它会把
@@ -111,7 +112,7 @@ func writeWSMessage(dst io.Writer, data []byte) error {
 // TPKT 发送，之后原样转发。
 func copyServerToClient(dst io.Writer, src net.Conn) error {
 	splitter := newTPKTSplitter()
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, relayCopyBufferSize)
 	deadlineSet := false
 	for {
 		// 只在等待半包时设置读超时；拆分结束后不再反复调整 deadline。

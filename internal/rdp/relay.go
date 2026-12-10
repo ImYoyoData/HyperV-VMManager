@@ -14,6 +14,10 @@ import (
 // 首帧 RDCleanPath 请求的上限，正常只有几百字节。
 const maxRequestSize = 1 << 20
 
+// relayCopyBufferSize 是双向转发使用的缓冲区大小。64KB 与常见 RDP
+// 静态通道分片接近，可以减少系统调用次数，又不会额外增加等待延迟。
+const relayCopyBufferSize = 64 * 1024
+
 // Relay 在已建立的 WebSocket 与 RDP 目标之间完成 RDCleanPath 握手并双向转发。
 //
 // 流程：
@@ -110,13 +114,16 @@ func Relay(ws *websocket.Conn, target Target) error {
 
 	errCh := make(chan error, 2)
 	go func() {
-		_, copyErr := io.Copy(upstream, client)
+		// 用户输入和剪贴板走 WebSocket → TLS 连接；固定 64KB 缓冲区，
+		// 避免 io.Copy 每次分配默认的 32KB 缓冲并减少读写次数。
+		buf := make([]byte, relayCopyBufferSize)
+		_, copyErr := io.CopyBuffer(upstream, client, buf)
 		errCh <- copyErr
 	}()
 	go func() {
 		// 服务端 → 浏览器的数据在连接建立阶段按 TPKT 包拆分发送：
-		// ironrdp-wasm 的 connect() 会丢弃读完 Font Map 后帧缓冲里剩余的
-		// 字节，同一条 WebSocket 消息里的首批画面更新会因此丢失，导致
+		// 浏览器端 IronRDP 客户端的 connect() 会丢弃读完 Font Map 后帧缓冲里
+		// 剩余的字节，同一条 WebSocket 消息里的首批画面更新会因此丢失，导致
 		// 连接成功却一直黑屏。详见 splitter.go。
 		copyErr := copyServerToClient(client, upstream)
 		errCh <- copyErr

@@ -1,20 +1,68 @@
-// 浏览器内的 RDP 远程桌面：把 ironrdp-wasm 与我们的 WebSocket 中转端点接起来。
+// 浏览器内的 RDP 远程桌面：把 IronRDP 官方 WASM 客户端与我们的 WebSocket
+// 中转端点接起来。
 //
 // 数据流：
 //   浏览器(WASM) --WebSocket--> 本机管理服务 /api/v1/vms/{name}/console --> 虚拟机:3389
 // WASM 客户端在浏览器里跑完整的 RDP 协议（含 CredSSP/NLA），
 // 只有 TLS 之后的字节流通过 WebSocket 中转，因此不需要在虚拟机里装任何东西。
 
-import init, {
-  SessionBuilder,
-  DesktopSize,
-  Extension,
-  DeviceEvent,
-  InputTransaction,
-  ClipboardData,
-  type Session,
-} from "ironrdp-wasm";
 import { readText } from "./clipboard";
+
+// 只在打开远程桌面时才动态加载 6MB 的 WASM 客户端，避免主界面首屏被它拖慢。
+type RdpApi = typeof import("@devolutions/iron-remote-desktop-rdp");
+type RdpSession = Awaited<
+  ReturnType<InstanceType<RdpApi["Backend"]["SessionBuilder"]>["connect"]>
+>;
+type RdpDeviceEvent = Parameters<
+  InstanceType<RdpApi["Backend"]["InputTransaction"]>["addEvent"]
+>[0];
+type RdpClipboardData = InstanceType<RdpApi["Backend"]["ClipboardData"]>;
+
+let rdpApi: RdpApi | null = null;
+
+function currentRdp(): RdpApi {
+  if (!rdpApi) {
+    throw new Error("远程桌面组件尚未加载");
+  }
+  return rdpApi;
+}
+
+/** 远程桌面音频回调收到的消息；由 IronRDP 以 JS 对象形式传入。 */
+export interface RdpAudioMessage {
+  type: "wave" | "volume" | "close";
+  sampleRate?: number;
+  channels?: number;
+  data?: Uint8Array;
+  left?: number;
+  right?: number;
+}
+
+/**
+ * 画质档位。
+ * - high：32 位色 + 字体平滑 + 桌面合成，高分屏按设备像素渲染（局域网推荐）。
+ * - smooth：16 位色并关闭壁纸/动画等效果，优先保证弱网下的流畅度。
+ */
+export type RdpQuality = "high" | "smooth";
+
+// MS-RDPBCGR 2.2.1.11.1.1.1 的 performanceFlags 位。
+const PERF_DISABLE_WALLPAPER = 0x01;
+const PERF_DISABLE_FULLWINDOWDRAG = 0x02;
+const PERF_DISABLE_MENUANIMATIONS = 0x04;
+const PERF_DISABLE_THEMING = 0x08;
+const PERF_DISABLE_CURSOR_SHADOW = 0x20;
+const PERF_ENABLE_FONT_SMOOTHING = 0x80;
+const PERF_ENABLE_DESKTOP_COMPOSITION = 0x100;
+
+/** 清晰优先：保留壁纸和窗口动画，启用字体平滑与桌面合成。 */
+const QUALITY_PERFORMANCE_FLAGS =
+  PERF_ENABLE_FONT_SMOOTHING | PERF_ENABLE_DESKTOP_COMPOSITION;
+/** 流畅优先：关闭壁纸、拖动/菜单动画、主题和光标阴影，减少带宽与 CPU。 */
+const SMOOTH_PERFORMANCE_FLAGS =
+  PERF_DISABLE_WALLPAPER |
+  PERF_DISABLE_FULLWINDOWDRAG |
+  PERF_DISABLE_MENUANIMATIONS |
+  PERF_DISABLE_THEMING |
+  PERF_DISABLE_CURSOR_SHADOW;
 
 /** 会话建立所需参数。 */
 export interface RdpConnectOptions {
@@ -28,6 +76,13 @@ export interface RdpConnectOptions {
   network?: string;
   width: number;
   height: number;
+  /** 画质档位，默认 high。 */
+  quality?: RdpQuality;
+  /**
+   * 桌面缩放百分比（100–500）。高分屏下传入 125/150 时，
+   * width/height 应使用设备像素尺寸，Windows 会按比例放大界面元素。
+   */
+  desktopScale?: number;
   canvas: HTMLCanvasElement;
   onClipboardText?: (text: string) => void;
   onCursor?: (cursor: string) => void;
@@ -36,6 +91,8 @@ export interface RdpConnectOptions {
   shouldSyncClipboard?: () => boolean;
   /** 远程剪贴板出现可下载文件时触发（目前用于提示，不自动下载）。 */
   onRemoteFiles?: (files: { name: string; fileSize: number }[]) => void;
+  /** 远端音频 PCM / 音量 / 关闭通知。 */
+  onAudio?: (message: RdpAudioMessage) => void;
 }
 
 export interface RdpFileDescriptor {
@@ -45,20 +102,21 @@ export interface RdpFileDescriptor {
 }
 
 export interface RdpSessionHandle {
-  session: Session;
+  session: RdpSession;
   close(): void;
   releaseInputs(): void;
-  resize(width: number, height: number): void;
+  resize(width: number, height: number, scaleFactor?: number): void;
+  /** 暂停/恢复远端画面更新；窗口最小化或页面切到后台时用，恢复时会整屏重绘。 */
+  setDisplayUpdates(allow: boolean): void;
   /** 通过 CLIPRDR 发起文件复制；虚拟机内按 Ctrl+V 即可粘贴到资源管理器。 */
   sendFiles(files: File[]): number;
 }
 
 let wasmReady: Promise<unknown> | null = null;
-let wasmModulePromise: Promise<WebAssembly.Module> | null = null;
 let wasmDownloadRatio = 0;
 const wasmProgressListeners = new Set<(ratio: number) => void>();
 
-/** 远程桌面 WASM 组件的下载进度（0–1）；加载完成或未开始时为对应值。 */
+/** 远程桌面 WASM 组件的加载进度（0–1）；加载完成或未开始时为对应值。 */
 export function getWasmProgress(): number {
   return wasmDownloadRatio;
 }
@@ -83,71 +141,23 @@ function setWasmProgress(ratio: number): void {
   }
 }
 
-// Vite 会把 node_modules 里的 WASM 输出成带哈希的静态资源；
-// 自己下载可以统计进度，也能把编译结果留在内存里复用。
-// 这里用相对文件路径而不是包名，因为 ironrdp-wasm 的 exports 只暴露入口 JS。
-const WASM_URL = new URL(
-  "../../node_modules/ironrdp-wasm/pkg/rdp_client_bg.wasm",
-  import.meta.url
-).href;
-
-async function loadWasmModule(): Promise<WebAssembly.Module> {
-  if (!wasmModulePromise) {
-    wasmModulePromise = (async () => {
-      const response = await fetch(WASM_URL, { cache: "force-cache" });
-      if (!response.ok) {
-        throw new Error(`加载远程桌面组件失败（HTTP ${response.status}）`);
-      }
-      const total = Number(response.headers.get("Content-Length") ?? 0);
-      const reader = response.body?.getReader();
-      if (!reader) {
-        const buffer = await response.arrayBuffer();
-        setWasmProgress(0.98);
-        const module = await WebAssembly.compile(buffer);
-        setWasmProgress(1);
-        return module;
-      }
-      const chunks: Uint8Array[] = [];
-      let loaded = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.length > 0) {
-          chunks.push(value);
-          loaded += value.length;
-          if (total > 0) {
-            // 留出最后 2% 给编译阶段，避免进度条停在 100% 却还没就绪。
-            setWasmProgress(Math.min(0.98, loaded / total));
-          }
-        }
-      }
-      const bytes = new Uint8Array(loaded);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      const module = await WebAssembly.compile(bytes);
+/** 预加载并初始化远程桌面 WASM；重复调用会复用同一个 Promise。 */
+export function prepareWasm(): Promise<unknown> {
+  if (!wasmReady) {
+    setWasmProgress(0.05);
+    const ready = (async () => {
+      const api = await import("@devolutions/iron-remote-desktop-rdp");
+      rdpApi = api;
+      await api.init("warn");
       setWasmProgress(1);
-      return module;
     })().catch((err) => {
-      wasmModulePromise = null;
+      wasmReady = null;
+      rdpApi = null;
       setWasmProgress(0);
       throw err;
     });
-  }
-  return wasmModulePromise;
-}
-
-/** 预加载并初始化远程桌面 WASM；重复调用会复用同一个 Promise 和模块。 */
-export function prepareWasm(): Promise<unknown> {
-  if (!wasmReady) {
-    wasmReady = loadWasmModule()
-      .then((module) => init({ module_or_path: module }))
-      .catch((err) => {
-        wasmReady = null;
-        throw err;
-      });
+    wasmReady = ready;
+    return ready;
   }
   return wasmReady;
 }
@@ -174,7 +184,8 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   await ensureWasm();
 
   onStatus?.("正在连接虚拟机…");
-  const builder = new SessionBuilder();
+  const api = currentRdp();
+  const builder = new api.Backend.SessionBuilder();
   builder.username(options.username);
   builder.password(options.password);
   if (options.domain) {
@@ -187,17 +198,43 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // RDCleanPath 的 proxy_auth 字段必填；服务端不校验其内容，
   // 只作为中转授权的占位符。
   builder.authToken("hvvm-console");
-  builder.desktopSize(new DesktopSize(options.width, options.height));
+  builder.desktopSize(new api.Backend.DesktopSize(options.width, options.height));
+  const quality: RdpQuality = options.quality === "smooth" ? "smooth" : "high";
+  const desktopScale = Math.round(options.desktopScale ?? 100);
+  if (quality === "high" && desktopScale > 100) {
+    // 高分屏：width/height 是设备像素，缩放比例告诉 Windows 按同样比例
+    // 放大界面元素，这样文字和图标是原生分辨率，不会先放大再被浏览器糊掉。
+    builder.extension(api.desktopScaleFactor(Math.min(500, desktopScale)));
+  }
+  // 默认的 16 位色会把渐变压成色带，也无法启用 ClearType 字体平滑；
+  // 局域网 / 本机 Hyper-V 直接用 32 位色。
+  builder.extension(api.colorDepth(quality === "high" ? 32 : 16));
+  // 清晰档对齐 mstsc 的“局域网”体验：保留壁纸、窗口拖动和动画，
+  // 同时启用字体平滑与桌面合成。流畅档关闭这些效果，节省带宽。
+  builder.extension(
+    api.performanceFlags(
+      quality === "high" ? QUALITY_PERFORMANCE_FLAGS : SMOOTH_PERFORMANCE_FLAGS
+    )
+  );
   // 不要在 renderCanvas 之前改 canvas.width/height：WASM 渲染器初始化时会
   // 记录画布尺寸，之后再改会让它的绘制缓冲区与画布不同步，表现为整屏黑。
   // 画布尺寸在 connect() 之后按远端协商的 desktopSize 设置一次。
   builder.renderCanvas(canvas);
   // RDP 服务器普遍使用自签名证书；WASM 客户端通过 RDCleanPath 拿到证书链，
   // 这里不启用严格校验，与 VMConnect 的行为一致。
-  builder.extension(new Extension("enable_credssp", true));
+  builder.extension(api.enableCredssp(true));
   // 启用显示控制动态通道：进入/退出全屏、最大化时才能让虚拟机真正切换
   // 分辨率，否则 session.resize() 只是发个请求，远端桌面大小不会变。
-  builder.extension(new Extension("display_control", true));
+  builder.extension(api.displayControl(true));
+  // 光标由前端绘制，移动更跟手。
+  builder.extension(api.enableServerPointer(true));
+  // 有 WebCodecs H.264 解码时优先使用 AVC420，降低位图和 PNG 解码的 CPU 占用。
+  builder.extension(api.gfxH264(true));
+  if (options.onAudio) {
+    builder.extension(api.audioPlayback((message: unknown) => {
+      options.onAudio?.(message as RdpAudioMessage);
+    }));
+  }
 
   builder.setCursorStyleCallbackContext(canvas);
   builder.setCursorStyleCallback((style: string) => {
@@ -205,7 +242,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     options.onCursor?.(style || "default");
   });
 
-  builder.remoteClipboardChangedCallback((data: ClipboardData) => {
+  builder.remoteClipboardChangedCallback((data: RdpClipboardData) => {
     try {
       if (!data || data.isEmpty()) return;
       const text = data
@@ -227,16 +264,16 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // 跨多次复制持续自增的编号。之前用一个全局自增 Map，第一次复制之后
   // 所有请求都会找不到文件，客户端只能回错误，虚拟机里就表现为拒绝访问。
   let uploadedFiles: File[] = [];
-  let connectedSession: Session | null = null;
+  let connectedSession: RdpSession | null = null;
 
   builder.extension(
-    new Extension("files_available_callback", (files: { name?: string; fileSize?: number }[]) => {
+    api.filesAvailableCallback((files: { name?: string; size?: number }[]) => {
       try {
         if (Array.isArray(files) && files.length > 0) {
           options.onRemoteFiles?.(
             files.map((file, index) => ({
               name: file.name || `file_${index}`,
-              fileSize: Number(file.fileSize) || 0,
+              fileSize: Number(file.size) || 0,
             }))
           );
         }
@@ -247,7 +284,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   );
 
   builder.extension(
-    new Extension("file_contents_request_callback", async (request: {
+    api.fileContentsRequestCallback(async (request: {
       streamId: number;
       index: number;
       flags: number;
@@ -259,7 +296,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
       const submit = (isError: boolean, data: Uint8Array) => {
         try {
           active.invokeExtension(
-            new Extension("submit_file_contents", {
+            api.submitFileContents({
               stream_id: request.streamId,
               is_error: isError,
               data,
@@ -300,7 +337,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
       if (!active) return;
       try {
         const text = options.shouldSyncClipboard?.() === false ? "" : await readText();
-        const data = new ClipboardData();
+        const data = new api.Backend.ClipboardData();
         if (text) data.addText("text/plain", text);
         await active.onClipboardPaste(data);
       } catch {
@@ -309,7 +346,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
     })();
   });
 
-  let session: Session;
+  let session: RdpSession;
   try {
     session = await builder.connect();
   } catch (err) {
@@ -348,11 +385,24 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
         // 忽略。
       }
     },
-    resize(width: number, height: number) {
+    resize(width: number, height: number, scaleFactor?: number) {
       try {
-        session.resize(width, height);
+        session.resize(
+          width,
+          height,
+          scaleFactor && scaleFactor > 100 ? scaleFactor : null
+        );
       } catch {
         // 部分服务器不支持动态分辨率，忽略即可。
+      }
+    },
+    setDisplayUpdates(allow: boolean) {
+      try {
+        // Suppress Output PDU：最小化或切到后台时让服务器停止发送画面，
+        // 恢复时会自动整屏重绘；服务器不支持时该调用会被忽略。
+        session.invokeExtension(api.displayUpdates(allow));
+      } catch {
+        // 会话已断开或服务器不支持时忽略。
       }
     },
     sendFiles(files: File[]): number {
@@ -366,7 +416,7 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
         // 只传根级文件，显式标记非目录，避免 Windows 把条目当成文件夹。
         isDirectory: false,
       }));
-      session.invokeExtension(new Extension("initiate_file_copy", descriptors));
+      session.invokeExtension(api.initiateFileCopy(descriptors));
       return descriptors.length;
     },
   };
@@ -465,12 +515,13 @@ export function scancodeFor(code: string): number | undefined {
 /** 向虚拟机发送一组组合键：按顺序按下，再反序松开。 */
 export function sendKeyCombo(handle: RdpSessionHandle | null, codes: number[]): void {
   if (!handle || codes.length === 0) return;
-  const tx = new InputTransaction();
+  const api = currentRdp();
+  const tx = new api.Backend.InputTransaction();
   for (const code of codes) {
-    tx.addEvent(DeviceEvent.keyPressed(code));
+    tx.addEvent(api.Backend.DeviceEvent.keyPressed(code));
   }
   for (let i = codes.length - 1; i >= 0; i--) {
-    tx.addEvent(DeviceEvent.keyReleased(codes[i]));
+    tx.addEvent(api.Backend.DeviceEvent.keyReleased(codes[i]));
   }
   try {
     handle.session.applyInputs(tx);
@@ -486,10 +537,11 @@ export function bindInput(
   forwardPaste?: () => boolean,
   onLocalPaste?: () => void
 ): () => void {
-  const send = (event: DeviceEvent) => {
+  const api = currentRdp();
+  const send = (event: RdpDeviceEvent) => {
     const active = handle();
     if (!active) return;
-    const tx = new InputTransaction();
+    const tx = new api.Backend.InputTransaction();
     tx.addEvent(event);
     try {
       active.session.applyInputs(tx);
@@ -520,7 +572,7 @@ export function bindInput(
     }
     e.preventDefault();
     e.stopPropagation();
-    send(DeviceEvent.keyPressed(scancode));
+    send(api.Backend.DeviceEvent.keyPressed(scancode));
   };
   const onKeyUp = (e: KeyboardEvent) => {
     const scancode = SCANCODES[e.code];
@@ -531,7 +583,7 @@ export function bindInput(
     }
     e.preventDefault();
     e.stopPropagation();
-    send(DeviceEvent.keyReleased(scancode));
+    send(api.Backend.DeviceEvent.keyReleased(scancode));
   };
   // 高刷新率鼠标每秒可能产生上千个 mousemove，逐个跨 WASM 边界调用
   // applyInputs 会占满主线程，表现为桌面发卡。这里按动画帧合并，
@@ -542,7 +594,7 @@ export function bindInput(
     moveFrame = undefined;
     const pending = pendingMove;
     pendingMove = null;
-    if (pending) send(DeviceEvent.mouseMove(pending.x, pending.y));
+    if (pending) send(api.Backend.DeviceEvent.mouseMove(pending.x, pending.y));
   };
   const onMouseMove = (e: MouseEvent) => {
     const rect = canvas.getBoundingClientRect();
@@ -557,19 +609,19 @@ export function bindInput(
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
     canvas.focus();
-    send(DeviceEvent.mouseButtonPressed(e.button));
+    send(api.Backend.DeviceEvent.mouseButtonPressed(e.button));
   };
   const onMouseUp = (e: MouseEvent) => {
     e.preventDefault();
-    send(DeviceEvent.mouseButtonReleased(e.button));
+    send(api.Backend.DeviceEvent.mouseButtonReleased(e.button));
   };
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
     if (e.deltaY !== 0) {
-      send(DeviceEvent.wheelRotations(true, e.deltaY > 0 ? -1 : 1, 1));
+      send(api.Backend.DeviceEvent.wheelRotations(true, e.deltaY > 0 ? -1 : 1, 1));
     }
     if (e.deltaX !== 0) {
-      send(DeviceEvent.wheelRotations(false, e.deltaX > 0 ? -1 : 1, 1));
+      send(api.Backend.DeviceEvent.wheelRotations(false, e.deltaX > 0 ? -1 : 1, 1));
     }
   };
   const onContextMenu = (e: Event) => e.preventDefault();
@@ -614,7 +666,7 @@ export async function sendClipboardText(
 ): Promise<boolean> {
   if (!handle) return false;
   try {
-    const data = new ClipboardData();
+    const data = new (currentRdp().Backend.ClipboardData)();
     if (text) data.addText("text/plain", text);
     await handle.session.onClipboardPaste(data);
     return true;
@@ -626,11 +678,12 @@ export async function sendClipboardText(
 /** 向虚拟机发送一次 Ctrl+V 组合键（先同步剪贴板，再调用它）。 */
 export function sendPasteShortcut(handle: RdpSessionHandle | null): void {
   if (!handle) return;
-  const tx = new InputTransaction();
-  tx.addEvent(DeviceEvent.keyPressed(0x1d)); // ControlLeft
-  tx.addEvent(DeviceEvent.keyPressed(0x2f)); // KeyV
-  tx.addEvent(DeviceEvent.keyReleased(0x2f));
-  tx.addEvent(DeviceEvent.keyReleased(0x1d));
+  const api = currentRdp();
+  const tx = new api.Backend.InputTransaction();
+  tx.addEvent(api.Backend.DeviceEvent.keyPressed(0x1d)); // ControlLeft
+  tx.addEvent(api.Backend.DeviceEvent.keyPressed(0x2f)); // KeyV
+  tx.addEvent(api.Backend.DeviceEvent.keyReleased(0x2f));
+  tx.addEvent(api.Backend.DeviceEvent.keyReleased(0x1d));
   try {
     handle.session.applyInputs(tx);
   } catch {
