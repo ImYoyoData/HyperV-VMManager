@@ -113,6 +113,7 @@ let frameTimer: ReturnType<typeof setInterval> | undefined;
 let frameSampleCanvas: HTMLCanvasElement | null = null;
 let thumbnailTimer: ReturnType<typeof setInterval> | undefined;
 let thumbnailCanvas: HTMLCanvasElement | null = null;
+let stageObserver: ResizeObserver | undefined;
 let lastLocalText = "";
 let lastRemoteText = "";
 
@@ -614,6 +615,10 @@ function startFrameWatcher() {
       firstFrame.value = true;
       captureThumbnail();
       stopFrameWatcher();
+      // 连接时窗口可能已经是最大化/全屏，或者 RDP 服务端先协商了默认小分辨率。
+      // 首帧到达后再按当前可见区域同步一次，避免必须“还原 → 再最大化”才生效。
+      setTimeout(resizeRemote, 350);
+      setTimeout(resizeRemote, 1000);
       return;
     }
     if (Date.now() - startedAt > 4000) {
@@ -1018,6 +1023,14 @@ onMounted(() => {
     // 预加载失败不在这里报错，用户点连接时会看到具体原因。
   });
   void loadSavedCredential();
+  // 窗口最大化、全屏、浏览器缩放都会改变 stage 尺寸；连接成功后自动同步远端分辨率，
+  // 不需要用户手动还原再最大化。
+  if (typeof ResizeObserver !== "undefined" && stageWrap.value) {
+    stageObserver = new ResizeObserver(() => {
+      if (connected.value && firstFrame.value) resizeRemote();
+    });
+    stageObserver.observe(stageWrap.value);
+  }
   // 每隔 60 秒刷新一次最后一帧，供“远程桌面”列表显示正方形缩略图。
   thumbnailTimer = setInterval(() => {
     if (connected.value && firstFrame.value) captureThumbnail();
@@ -1025,6 +1038,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stageObserver?.disconnect();
+  stageObserver = undefined;
   if (thumbnailTimer) {
     clearInterval(thumbnailTimer);
     thumbnailTimer = undefined;

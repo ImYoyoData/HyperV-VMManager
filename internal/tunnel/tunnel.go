@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -127,6 +126,7 @@ type Runner struct {
 	status     Status
 	svc        *frpclient.Service
 	common     *v1.ClientCommonConfig
+	proxies    []v1.ProxyConfigurer
 	proxyNames []string
 }
 
@@ -291,7 +291,7 @@ func (r *Runner) Apply(cfg Config) Status {
 		}
 	}
 
-	svc, common, proxyNames, err := newService(cfg)
+	svc, common, proxies, proxyNames, err := newService(cfg)
 	if err != nil {
 		initial.Running = false
 		initial.Error = err.Error()
@@ -313,6 +313,7 @@ func (r *Runner) Apply(cfg Config) Status {
 	r.status = initial
 	r.svc = svc
 	r.common = common
+	r.proxies = proxies
 	r.proxyNames = proxyNames
 	r.mu.Unlock()
 
@@ -349,12 +350,17 @@ func (r *Runner) Update(cfg Config) Status {
 	r.mu.Lock()
 	svc := r.svc
 	currentCommon := r.common
+	oldProxies := append([]v1.ProxyConfigurer(nil), r.proxies...)
 	running := r.cancel != nil
 	r.mu.Unlock()
 
-	if svc == nil || !running || currentCommon == nil || !reflect.DeepEqual(currentCommon, common) {
+	if svc == nil || !running || !sameConnectionConfig(currentCommon, common) {
 		return r.Apply(cfg)
 	}
+	// 未变化的代理复用原来的配置对象。frp 的 UpdateAll 用 reflect.DeepEqual
+	// 判断代理是否变化；如果每次都传新对象，网页控制台所在的 tcp-17890 也会
+	// 被停掉重建，表现为每次增删端口都短暂断一下。
+	proxies = reuseProxyConfigs(oldProxies, proxies)
 	if err := svc.UpdateAllConfigurer(proxies, nil); err != nil {
 		r.mu.Lock()
 		status := r.status
@@ -365,6 +371,7 @@ func (r *Runner) Update(cfg Config) Status {
 
 	r.mu.Lock()
 	r.common = common
+	r.proxies = proxies
 	r.proxyNames = names
 	status := r.status
 	status.Enabled = true
@@ -399,6 +406,7 @@ func (r *Runner) stop() {
 	r.cancel = nil
 	r.svc = nil
 	r.common = nil
+	r.proxies = nil
 	r.proxyNames = nil
 	r.generation++
 	r.mu.Unlock()
@@ -586,15 +594,77 @@ func (r *Runner) currentProxyNames() []string {
 	return append([]string(nil), r.proxyNames...)
 }
 
-func newService(cfg Config) (*frpclient.Service, *v1.ClientCommonConfig, []string, error) {
+// sameConnectionConfig 只比较真正影响 frpc 连接和登录的字段。
+// 不能直接 DeepEqual 整个 ClientCommonConfig：日志配置、默认值指针等
+// 无关变化会被误判成需要重连，导致增删端口时把隧道断一下。
+func sameConnectionConfig(a, b *v1.ClientCommonConfig) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.ServerAddr != b.ServerAddr || a.ServerPort != b.ServerPort || a.User != b.User {
+		return false
+	}
+	if a.Auth.Method != b.Auth.Method || a.Auth.Token != b.Auth.Token {
+		return false
+	}
+	if a.Transport.Protocol != b.Transport.Protocol {
+		return false
+	}
+	return sameBoolPtr(a.Transport.TLS.Enable, b.Transport.TLS.Enable) &&
+		sameBoolPtr(a.Transport.TLS.DisableCustomTLSFirstByte, b.Transport.TLS.DisableCustomTLSFirstByte)
+}
+
+func sameBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// reuseProxyConfigs 对未变化的代理复用旧配置对象，让 frp 的
+// UpdateAll 能通过 reflect.DeepEqual 判断出这些代理不用重启。
+func reuseProxyConfigs(old, next []v1.ProxyConfigurer) []v1.ProxyConfigurer {
+	byName := make(map[string]v1.ProxyConfigurer, len(old))
+	for _, proxy := range old {
+		byName[proxy.GetBaseConfig().Name] = proxy
+	}
+	for i, proxy := range next {
+		previous, ok := byName[proxy.GetBaseConfig().Name]
+		if ok && sameProxyConfig(previous, proxy) {
+			next[i] = previous
+		}
+	}
+	return next
+}
+
+func sameProxyConfig(a, b v1.ProxyConfigurer) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	baseA := a.GetBaseConfig()
+	baseB := b.GetBaseConfig()
+	if baseA.Name != baseB.Name || baseA.Type != baseB.Type {
+		return false
+	}
+	tcpA, okA := a.(*v1.TCPProxyConfig)
+	tcpB, okB := b.(*v1.TCPProxyConfig)
+	if !okA || !okB {
+		return false
+	}
+	return tcpA.LocalIP == tcpB.LocalIP &&
+		tcpA.LocalPort == tcpB.LocalPort &&
+		tcpA.RemotePort == tcpB.RemotePort
+}
+
+func newService(cfg Config) (*frpclient.Service, *v1.ClientCommonConfig, []v1.ProxyConfigurer, []string, error) {
 	common := buildCommonConfig(cfg)
 	proxies, names, err := buildProxyConfigs(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	configSource := source.NewConfigSource()
 	if err := configSource.ReplaceAll(proxies, nil); err != nil {
-		return nil, nil, nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("生成 frp 代理配置失败: %w", err)
 	}
 	svc, err := frpclient.NewService(frpclient.ServiceOptions{
 		Common:                 common,
@@ -602,7 +672,7 @@ func newService(cfg Config) (*frpclient.Service, *v1.ClientCommonConfig, []strin
 		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return svc, common, names, nil
+	return svc, common, proxies, names, nil
 }
