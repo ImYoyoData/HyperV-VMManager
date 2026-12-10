@@ -544,37 +544,12 @@ export function sendKeyCombo(handle: RdpSessionHandle | null, codes: number[]): 
   }
 }
 
-/** 把一段文本通过 RDP Unicode 键盘事件送进虚拟机。返回 false 表示服务器不支持。 */
-export function sendUnicodeText(handle: RdpSessionHandle | null, text: string): boolean {
-  if (!handle || !text) return false;
-  try {
-    if (!handle.session.supportsUnicodeKeyboardShortcuts()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  const api = currentRdp();
-  const tx = new api.Backend.InputTransaction();
-  for (const char of Array.from(text)) {
-    tx.addEvent(api.Backend.DeviceEvent.unicodePressed(char));
-    tx.addEvent(api.Backend.DeviceEvent.unicodeReleased(char));
-  }
-  try {
-    handle.session.applyInputs(tx);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** 把键盘鼠标事件绑定到画布，返回解绑函数。 */
 export function bindInput(
   canvas: HTMLCanvasElement,
   handle: () => RdpSessionHandle | null,
   forwardPaste?: () => boolean,
-  onLocalPaste?: () => void,
-  imeInput?: HTMLTextAreaElement | null
+  onLocalPaste?: () => void
 ): () => void {
   const api = currentRdp();
   const send = (event: RdpDeviceEvent) => {
@@ -589,39 +564,6 @@ export function bindInput(
     }
   };
 
-  // 有透明输入框时，键盘焦点放在它上面，本地输入法（中文/日文等）
-  // 才能正常弹出候选窗口；画布本身只负责鼠标和渲染。
-  const keyTarget: HTMLElement = imeInput ?? canvas;
-  let composing = false;
-  // Ctrl+V 会被页面自己的 paste 逻辑处理；抑制输入框随后产生的 input，
-  // 避免同一段文本既走粘贴又走 Unicode 输入。
-  let suppressInputUntil = 0;
-
-  const focusKeyTarget = (clientX?: number, clientY?: number) => {
-    if (imeInput) {
-      if (clientX !== undefined && clientY !== undefined) {
-        // 把输入框放到鼠标点击处，输入法候选框会出现在相近位置。
-        imeInput.style.left = `${Math.round(clientX)}px`;
-        imeInput.style.top = `${Math.round(clientY)}px`;
-      }
-      imeInput.focus({ preventScroll: true });
-      imeInput.value = "";
-    } else {
-      canvas.focus({ preventScroll: true });
-    }
-  };
-
-  const commitText = (text: string) => {
-    if (!text) return;
-    const active = handle();
-    if (!active) return;
-    if (sendUnicodeText(active, text)) return;
-    // 服务器不支持 Unicode 输入时退回剪贴板：先写远端剪贴板，再发 Ctrl+V。
-    void sendClipboardText(active, text).then((ok) => {
-      if (ok) sendPasteShortcut(active);
-    });
-  };
-
   const isPasteShortcut = (e: KeyboardEvent) =>
     e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
   // 拖入/发送文件后，虚拟机剪贴板里已经有文件列表，此时必须把 Ctrl+V
@@ -629,13 +571,9 @@ export function bindInput(
   let pasteForwardActive = false;
 
   const onKeyDown = (e: KeyboardEvent) => {
-    // 输入法组合期间（拼音候选阶段）不能把原始按键当扫描码发过去，
-    // 否则虚拟机会先收到一串字母，再收到上屏文本。
-    if (composing || e.isComposing || e.keyCode === 229) return;
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
     if (isPasteShortcut(e)) {
-      suppressInputUntil = performance.now() + 300;
       if (!forwardPaste?.()) {
         // 本机剪贴板里有内容时交给页面里的 paste 事件处理：
         // 这样可以拿到本机文件并走 CLIPRDR，也能在非 HTTPS 下可靠地粘贴文字。
@@ -662,28 +600,6 @@ export function bindInput(
     send(api.Backend.DeviceEvent.keyReleased(scancode));
   };
 
-  const onCompositionStart = () => {
-    composing = true;
-    if (imeInput) imeInput.value = "";
-  };
-  const onCompositionEnd = (e: CompositionEvent) => {
-    composing = false;
-    const text = e.data || imeInput?.value || "";
-    if (imeInput) imeInput.value = "";
-    commitText(text);
-  };
-  const onInput = () => {
-    if (!imeInput || composing) return;
-    if (performance.now() < suppressInputUntil) {
-      imeInput.value = "";
-      return;
-    }
-    const text = imeInput.value;
-    if (!text) return;
-    imeInput.value = "";
-    commitText(text);
-  };
-
   // 高刷新率鼠标每秒可能产生上千个 mousemove，逐个跨 WASM 边界调用
   // applyInputs 会占满主线程，表现为桌面发卡。这里按动画帧合并，
   // 只把当帧最新的位置发给虚拟机。
@@ -707,7 +623,7 @@ export function bindInput(
   };
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
-    focusKeyTarget(e.clientX, e.clientY);
+    canvas.focus({ preventScroll: true });
     send(api.Backend.DeviceEvent.mouseButtonPressed(e.button));
   };
   const onMouseUp = (e: MouseEvent) => {
@@ -729,43 +645,32 @@ export function bindInput(
     handle()?.releaseInputs();
   };
 
-  keyTarget.addEventListener("keydown", onKeyDown);
-  keyTarget.addEventListener("keyup", onKeyUp);
-  keyTarget.addEventListener("blur", onBlur);
+  canvas.addEventListener("keydown", onKeyDown);
+  canvas.addEventListener("keyup", onKeyUp);
+  canvas.addEventListener("blur", onBlur);
   canvas.addEventListener("mousemove", onMouseMove);
   canvas.addEventListener("mousedown", onMouseDown);
   canvas.addEventListener("mouseup", onMouseUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
-  if (imeInput) {
-    imeInput.addEventListener("compositionstart", onCompositionStart);
-    imeInput.addEventListener("compositionend", onCompositionEnd);
-    imeInput.addEventListener("input", onInput);
-  }
   // 逃逸键要能被浏览器收走，否则全屏后无法退出。
   canvas.tabIndex = 0;
 
   return () => {
-    keyTarget.removeEventListener("keydown", onKeyDown);
-    keyTarget.removeEventListener("keyup", onKeyUp);
-    keyTarget.removeEventListener("blur", onBlur);
+    canvas.removeEventListener("keydown", onKeyDown);
+    canvas.removeEventListener("keyup", onKeyUp);
+    canvas.removeEventListener("blur", onBlur);
     canvas.removeEventListener("mousemove", onMouseMove);
     canvas.removeEventListener("mousedown", onMouseDown);
     canvas.removeEventListener("mouseup", onMouseUp);
     canvas.removeEventListener("wheel", onWheel);
     canvas.removeEventListener("contextmenu", onContextMenu);
-    if (imeInput) {
-      imeInput.removeEventListener("compositionstart", onCompositionStart);
-      imeInput.removeEventListener("compositionend", onCompositionEnd);
-      imeInput.removeEventListener("input", onInput);
-    }
     if (moveFrame !== undefined) {
       cancelAnimationFrame(moveFrame);
       moveFrame = undefined;
     }
     pendingMove = null;
     pasteForwardActive = false;
-    composing = false;
   };
 }
 

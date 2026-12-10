@@ -115,7 +115,6 @@ const effectiveQuality = ref<RdpQuality>("high");
 const rootEl = ref<HTMLElement | null>(null);
 const stageWrap = ref<HTMLElement | null>(null);
 const canvas = ref<HTMLCanvasElement | null>(null);
-const imeInput = ref<HTMLTextAreaElement | null>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 
 const x = ref(props.initial.x);
@@ -313,7 +312,7 @@ function focusWindow(event?: PointerEvent) {
   if (target?.closest("button, input, textarea, select, .n-switch, .n-input, .n-base-selection")) {
     return;
   }
-  focusTextInput();
+  focusCanvas();
 }
 
 async function loadSavedCredential() {
@@ -396,8 +395,7 @@ async function connect() {
       // 保证虚拟机内部的复制粘贴可用；本机→虚拟机的文字同步需要 HTTPS。
       return !clipboardReadable.value;
     },
-    schedulePasteFallback,
-    imeInput.value
+    schedulePasteFallback
   );
 
   try {
@@ -522,7 +520,7 @@ async function connect() {
     autoConnecting.value = false;
   } finally {
     connecting.value = false;
-    void nextTick(() => focusTextInput());
+    void nextTick(() => focusCanvas());
   }
 }
 
@@ -1204,14 +1202,9 @@ function changeAccount() {
 // 浏览器/Windows 会先截获 Win、Alt+Tab、Ctrl+Alt+Del 等系统快捷键，
 // 页面收不到这些按键。这里由用户点选组合键，直接把完整按下/松开序列
 // 通过 RDP 输入通道发送给虚拟机。
-function focusTextInput() {
+function focusCanvas() {
   if (!connected.value) return;
-  // 透明输入框承载本地输入法组合；没有它时才退回画布。
-  if (imeInput.value) {
-    imeInput.value.focus({ preventScroll: true });
-  } else {
-    canvas.value?.focus({ preventScroll: true });
-  }
+  canvas.value?.focus({ preventScroll: true });
 }
 
 function toggleComboPanel() {
@@ -1220,7 +1213,7 @@ function toggleComboPanel() {
   if (showComboPanel.value) {
     session?.releaseInputs();
   } else {
-    void nextTick(() => focusTextInput());
+    void nextTick(() => focusCanvas());
   }
 }
 
@@ -1563,18 +1556,7 @@ onBeforeUnmount(() => {
           ref="stageWrap"
           class="window-body"
         >
-          <canvas ref="canvas" class="rdp-canvas" tabindex="0"></canvas>
-          <!-- 透明输入层：接收本地输入法的组合/候选，再把上屏文本通过
-               RDP Unicode 输入事件送进虚拟机。这样中文输入法才能正常工作。 -->
-          <textarea
-            ref="imeInput"
-            class="rdp-ime-input"
-            aria-label="远程桌面文本输入"
-            autocomplete="off"
-            autocorrect="off"
-            autocapitalize="off"
-            spellcheck="false"
-          ></textarea>
+          <canvas ref="canvas" class="rdp-canvas" tabindex="0" @mouseenter="focusCanvas"></canvas>
 
           <div v-if="showCredentialOverlay" class="connect-overlay">
             <div class="connect-card">
@@ -2060,28 +2042,6 @@ onBeforeUnmount(() => {
   outline: none;
   background: #000;
   image-rendering: auto;
-}
-
-/* 透明输入层只用于接收本地输入法，不参与鼠标命中测试。
-   位置会在鼠标点击画布时更新到点击点，让候选框出现在附近。 */
-.rdp-ime-input {
-  position: fixed;
-  left: 0;
-  top: 0;
-  z-index: 5;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: 0;
-  border: 0;
-  opacity: 0;
-  resize: none;
-  overflow: hidden;
-  pointer-events: none;
-  font-size: 16px;
-  color: transparent;
-  background: transparent;
-  caret-color: transparent;
 }
 
 .rdp-window.fullscreen .rdp-canvas,

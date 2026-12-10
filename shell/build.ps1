@@ -9,10 +9,10 @@
     没有安装也可以编译，只是 exe 使用默认图标。
 
 .EXAMPLE
-    .\shell\build.ps1 -Version 0.16.17
+    .\shell\build.ps1 -Version 0.16.18
 
 .EXAMPLE
-    .\shell\build.ps1 -Version 0.16.17 -Arch arm64 -Output dist
+    .\shell\build.ps1 -Version 0.16.18 -Arch arm64 -Output dist
 #>
 [CmdletBinding()]
 param(
