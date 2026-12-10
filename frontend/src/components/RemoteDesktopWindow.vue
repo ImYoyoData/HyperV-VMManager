@@ -305,6 +305,8 @@ function clamp(value: number, min: number, max: number): number {
 function focusWindow(event?: PointerEvent) {
   emit("focus");
   if (!connected.value || !event) return;
+  // 用户回到/点击远程桌面窗口时立即刷新一次延迟，不用等 5 秒定时器。
+  pollLatencyFromInteraction();
   // 多开窗口时，点击哪个窗口就把键盘焦点交给它的画布，
   // 否则键盘输入可能仍然发给上一个窗口。
   const target = event.target as HTMLElement | null;
@@ -775,9 +777,9 @@ function onRemoteClipboard(text: string) {
 // ---------- 延迟测量 ----------
 // 通过管理服务对虚拟机 3389 做一次 TCP 连接测量，再加上浏览器到管理
 // 服务的这一圈耗时，近似得到"这台远程桌面现在有多卡"。
-// 15 秒采样一次即可：每次测量都会对 3389 建一条短连接，过于频繁
-// 反而会增加虚拟机 RDP 服务的连接抖动。
-const LATENCY_POLL_MS = 15000;
+// 5 秒采样一次，并在重新进入窗口时立即补测一次；每次测量都会对 3389
+// 建一条短连接，频率不宜再高。
+const LATENCY_POLL_MS = 5000;
 const MANAGEMENT_RTT_TTL_MS = 30000;
 
 function startLatencyPolling() {
@@ -807,6 +809,19 @@ async function pollLatency() {
       ? vmResult.value.milliseconds
       : 0;
   latency.value = managementRTT > 0 ? Math.max(1, Math.round(managementRTT + vmMs)) : null;
+}
+
+// 点击/返回窗口时立即补测，但 2 秒内只触发一次，避免连续点击把 3389 打满。
+let lastInteractiveLatencyPollAt = 0;
+function pollLatencyFromInteraction() {
+  const now = Date.now();
+  if (now - lastInteractiveLatencyPollAt < 2000) return;
+  lastInteractiveLatencyPollAt = now;
+  void pollLatency();
+}
+
+function onWindowFocus() {
+  if (connected.value) pollLatencyFromInteraction();
 }
 
 /** 按连接前的实测延迟推荐画质。60ms 内超清，150ms 内高清，再高用流畅。 */
@@ -1264,6 +1279,7 @@ function onGlobalKeyDown(event: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("focus", onWindowFocus);
   // 捕获阶段监听整个页面，但只处理落在远程桌面窗口内的文件拖拽。
   // 这样不会依赖某个子元素是否阻止冒泡，也能覆盖 WASM 画布。
   window.addEventListener("dragenter", onGlobalDragEnter, true);
@@ -1321,6 +1337,7 @@ onBeforeUnmount(() => {
   if (resizeTimer) clearTimeout(resizeTimer);
   document.removeEventListener("fullscreenchange", onFullscreenChange);
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  window.removeEventListener("focus", onWindowFocus);
 });
 </script>
 
@@ -1353,7 +1370,7 @@ onBeforeUnmount(() => {
         <span class="window-state" :class="vm.state"></span>
         <span class="window-title">{{ vm.name }}</span>
         <span class="window-status">{{ statusText }}</span>
-        <span class="latency header-latency" :class="latencyClass" title="远程桌面延迟（每 15 秒采样）">
+        <span class="latency header-latency" :class="latencyClass" title="远程桌面延迟（每 5 秒采样，回到窗口时立即刷新）">
           <i class="latency-dot"></i>
           {{ latency === null ? "--" : latency }} ms
         </span>
