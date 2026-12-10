@@ -81,22 +81,41 @@ function readAudioVolume(): number {
   }
 }
 
-function readQuality(): RdpQuality {
+type QualityMode = "auto" | RdpQuality;
+
+const QUALITY_LABELS: Record<RdpQuality, string> = {
+  smooth: "流畅",
+  high: "高清",
+  ultra: "超清",
+};
+
+function qualityLabel(value: RdpQuality): string {
+  return QUALITY_LABELS[value];
+}
+
+function readQuality(): QualityMode {
   try {
-    return localStorage.getItem(QUALITY_KEY) === "smooth" ? "smooth" : "high";
+    const value = localStorage.getItem(QUALITY_KEY);
+    if (value === "smooth" || value === "high" || value === "ultra" || value === "auto") {
+      return value;
+    }
+    return "auto";
   } catch {
-    return "high";
+    return "auto";
   }
 }
 
 const audioEnabled = ref(readAudioEnabled());
 const audioVolume = ref(readAudioVolume());
-// 默认清晰：32 位色、字体平滑，高分屏按设备像素渲染。
-const quality = ref<RdpQuality>(readQuality());
+// 默认自动：连接时按实测网络延迟推荐流畅/高清/超清。
+const quality = ref<QualityMode>(readQuality());
+// 本次会话实际使用的档位；自动模式下由连接前测得的延迟决定。
+const effectiveQuality = ref<RdpQuality>("high");
 
 const rootEl = ref<HTMLElement | null>(null);
 const stageWrap = ref<HTMLElement | null>(null);
 const canvas = ref<HTMLCanvasElement | null>(null);
+const imeInput = ref<HTMLTextAreaElement | null>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 
 const x = ref(props.initial.x);
@@ -148,6 +167,9 @@ const clipboardReadable = computed(
 );
 
 let session: RdpSessionHandle | null = null;
+// 本次会话是否已经协商了远程音频通道。声音开关变化时需要重连才能
+// 建立/移除 RDPSND 通道；关闭时不应让虚拟机继续发送音频数据。
+let audioNegotiated = false;
 let unbindInput: (() => void) | null = null;
 // 拖入/发送文件后，虚拟机剪贴板里是文件列表：下一次 Ctrl+V 要原样送进虚拟机，
 // 而不是被页面的本机剪贴板粘贴逻辑吞掉。
@@ -174,6 +196,13 @@ const latencyClass = computed(() => {
   if (latency.value <= 60) return "latency-good";
   if (latency.value <= 120) return "latency-ok";
   return "latency-bad";
+});
+
+const qualityTitle = computed(() => {
+  if (quality.value === "auto") {
+    return `画质：自动（推荐${qualityLabel(effectiveQuality.value)}）`;
+  }
+  return `画质：${qualityLabel(quality.value)}`;
 });
 
 const showCredentialOverlay = computed(
@@ -282,7 +311,7 @@ function focusWindow(event?: PointerEvent) {
   if (target?.closest("button, input, textarea, select, .n-switch, .n-input, .n-base-selection")) {
     return;
   }
-  canvas.value?.focus();
+  focusTextInput();
 }
 
 async function loadSavedCredential() {
@@ -365,7 +394,8 @@ async function connect() {
       // 保证虚拟机内部的复制粘贴可用；本机→虚拟机的文字同步需要 HTTPS。
       return !clipboardReadable.value;
     },
-    schedulePasteFallback
+    schedulePasteFallback,
+    imeInput.value
   );
 
   try {
@@ -379,6 +409,15 @@ async function connect() {
     await HyperVService.CheckVMConsole(watchName.value, network);
     activeNetwork.value = network;
 
+    // 自动画质必须在 stageSize() 之前定下来：高分屏的设备像素倍率
+    // 会依赖最终档位。
+    if (quality.value === "auto") {
+      statusText.value = "正在检测网络质量…";
+      effectiveQuality.value = recommendQuality(await measureQualityLatency());
+    } else {
+      effectiveQuality.value = quality.value;
+    }
+
     const size = stageSize();
     const handle = await connectRdp({
       vmName: watchName.value,
@@ -389,7 +428,8 @@ async function connect() {
       network,
       width: size.width,
       height: size.height,
-      quality: quality.value,
+      quality: effectiveQuality.value,
+      audio: audioEnabled.value,
       desktopScale: size.scale,
       canvas: canvas.value,
       shouldSyncClipboard: () => clipboardSync.value,
@@ -408,6 +448,7 @@ async function connect() {
     autoConnecting.value = false;
     connectError.value = "";
     statusText.value = "已连接";
+    audioNegotiated = audioEnabled.value;
     // 记住本次实际使用的密码，供“重新连接”和切换画质时复用。
     lastPassword.value = pwd;
     emit("connected", watchName.value);
@@ -436,6 +477,7 @@ async function connect() {
         if (firstFrame.value) captureThumbnail();
         connected.value = false;
         session = null;
+        audioNegotiated = false;
         unbindInput?.();
         unbindInput = null;
         stopClipboardSync();
@@ -478,7 +520,7 @@ async function connect() {
     autoConnecting.value = false;
   } finally {
     connecting.value = false;
-    void nextTick(() => canvas.value?.focus());
+    void nextTick(() => focusTextInput());
   }
 }
 
@@ -514,7 +556,10 @@ function applyAudioSettings() {
 }
 
 function applyQuality(value: string | number | boolean) {
-  const mode: RdpQuality = value === "smooth" ? "smooth" : "high";
+  const mode: QualityMode =
+    value === "smooth" || value === "high" || value === "ultra" || value === "auto"
+      ? value
+      : "auto";
   if (quality.value === mode) return;
   quality.value = mode;
   try {
@@ -524,10 +569,23 @@ function applyQuality(value: string | number | boolean) {
   }
   // 色深和性能标志在 RDP 握手时协商，切换后必须重连才能生效。
   if (connected.value) {
-    message.info(mode === "high" ? "已切换到清晰画质，正在重新连接…" : "已切换到流畅画质，正在重新连接…");
+    message.info("画质已切换，正在按新档位重新连接…");
     void reconnect();
   }
 }
+
+// 声音开关变化时，只有当前会话的音频通道状态不一致才重连：
+// 关闭状态连上的会话不会注册 audio_playback，虚拟机不会发送声音数据；
+// 打开声音后重连一次，才会真正建立 RDPSND 通道。
+watch(audioEnabled, (enabled) => {
+  applyAudioSettings();
+  if (!connected.value) return;
+  if (enabled === audioNegotiated) return;
+  message.info(
+    enabled ? "正在重新连接以启用远程声音…" : "正在重新连接以停止传输远程声音…"
+  );
+  void reconnect();
+});
 
 // ---------- 最小化/后台时暂停画面 ----------
 // RDP 的 Suppress Output PDU 可以让服务器停止发送画面；窗口最小化或
@@ -577,6 +635,7 @@ function disconnect() {
   unbindInput = null;
   showComboPanel.value = false;
   winComboArmed.value = false;
+  audioNegotiated = false;
   stopClipboardSync();
   stopLatencyPolling();
   statusText.value = "已断开";
@@ -593,11 +652,12 @@ async function reconnect() {
   await connect();
 }
 
-/** 高分屏下按设备像素渲染的缩放百分比：上限 200%，避免把带宽拉满。 */
+/** 高分屏下按设备像素渲染的缩放百分比。高清最高 150%，超清最高 200%。 */
 function renderScale(): number {
-  if (quality.value !== "high") return 100;
+  if (effectiveQuality.value === "smooth") return 100;
   const dpr = window.devicePixelRatio || 1;
-  return Math.max(100, Math.min(200, Math.round(dpr * 100)));
+  const cap = effectiveQuality.value === "ultra" ? 200 : 150;
+  return Math.max(100, Math.min(cap, Math.round(dpr * 100)));
 }
 
 function stageSize(): { width: number; height: number; scale: number } {
@@ -747,6 +807,35 @@ async function pollLatency() {
       ? vmResult.value.milliseconds
       : 0;
   latency.value = managementRTT > 0 ? Math.max(1, Math.round(managementRTT + vmMs)) : null;
+}
+
+/** 按连接前的实测延迟推荐画质。60ms 内超清，150ms 内高清，再高用流畅。 */
+function recommendQuality(latencyMs: number | null): RdpQuality {
+  if (latencyMs === null || !Number.isFinite(latencyMs)) return "high";
+  if (latencyMs <= 60) return "ultra";
+  if (latencyMs <= 150) return "high";
+  return "smooth";
+}
+
+/**
+ * 连接前测一次浏览器→管理服务→虚拟机 3389 的近似延迟。
+ * 失败时返回 null，由 recommendQuality 退回高清。
+ */
+async function measureQualityLatency(): Promise<number | null> {
+  const [vmResult] = await Promise.allSettled([
+    getVMLatency(watchName.value, activeNetwork.value),
+    refreshManagementRTT(),
+  ]);
+  const vmMs =
+    vmResult.status === "fulfilled" && Number.isFinite(vmResult.value.milliseconds)
+      ? vmResult.value.milliseconds
+      : 0;
+  const total = managementRTT > 0 ? Math.max(1, Math.round(managementRTT + vmMs)) : vmMs;
+  if (total > 0) {
+    latency.value = total;
+    return total;
+  }
+  return null;
 }
 
 // ---------- 首帧检测 ----------
@@ -1100,9 +1189,14 @@ function changeAccount() {
 // 浏览器/Windows 会先截获 Win、Alt+Tab、Ctrl+Alt+Del 等系统快捷键，
 // 页面收不到这些按键。这里由用户点选组合键，直接把完整按下/松开序列
 // 通过 RDP 输入通道发送给虚拟机。
-function focusCanvas() {
+function focusTextInput() {
   if (!connected.value) return;
-  canvas.value?.focus({ preventScroll: true });
+  // 透明输入框承载本地输入法组合；没有它时才退回画布。
+  if (imeInput.value) {
+    imeInput.value.focus({ preventScroll: true });
+  } else {
+    canvas.value?.focus({ preventScroll: true });
+  }
 }
 
 function toggleComboPanel() {
@@ -1111,7 +1205,7 @@ function toggleComboPanel() {
   if (showComboPanel.value) {
     session?.releaseInputs();
   } else {
-    void nextTick(() => canvas.value?.focus());
+    void nextTick(() => focusTextInput());
   }
 }
 
@@ -1259,7 +1353,7 @@ onBeforeUnmount(() => {
         <span class="window-state" :class="vm.state"></span>
         <span class="window-title">{{ vm.name }}</span>
         <span class="window-status">{{ statusText }}</span>
-        <span class="latency header-latency" :class="latencyClass" title="远程桌面延迟（每 3 秒采样）">
+        <span class="latency header-latency" :class="latencyClass" title="远程桌面延迟（每 15 秒采样）">
           <i class="latency-dot"></i>
           {{ latency === null ? "--" : latency }} ms
         </span>
@@ -1337,7 +1431,7 @@ onBeforeUnmount(() => {
                 <n-button
                   size="tiny"
                   quaternary
-                  :title="quality === 'high' ? '画质：清晰' : '画质：流畅'"
+                  :title="qualityTitle"
                 >
                   <template #icon>
                     <n-icon :component="SpeedometerOutline" />
@@ -1353,16 +1447,30 @@ onBeforeUnmount(() => {
                   :disabled="connecting || autoConnecting"
                   @update:value="applyQuality"
                 >
-                  <n-radio value="high">
+                  <n-radio value="auto">
                     <div class="quality-text">
-                      <span class="quality-name">清晰（推荐）</span>
-                      <span class="quality-hint">32 位色、字体平滑，高分屏按原生分辨率渲染</span>
+                      <span class="quality-name">自动（推荐）</span>
+                      <span class="quality-hint">
+                        连接时检测：≤60ms 超清，≤150ms 高清，否则流畅
+                      </span>
                     </div>
                   </n-radio>
                   <n-radio value="smooth">
                     <div class="quality-text">
                       <span class="quality-name">流畅</span>
                       <span class="quality-hint">16 位色并关闭壁纸和动画，适合弱网</span>
+                    </div>
+                  </n-radio>
+                  <n-radio value="high">
+                    <div class="quality-text">
+                      <span class="quality-name">高清</span>
+                      <span class="quality-hint">32 位色、字体平滑，高分屏最高 150% 渲染</span>
+                    </div>
+                  </n-radio>
+                  <n-radio value="ultra">
+                    <div class="quality-text">
+                      <span class="quality-name">超清</span>
+                      <span class="quality-hint">32 位色、完整效果，高分屏最高 200% 渲染</span>
                     </div>
                   </n-radio>
                 </n-radio-group>
@@ -1387,7 +1495,7 @@ onBeforeUnmount(() => {
                   <n-switch
                     v-model:value="audioEnabled"
                     size="small"
-                    @update:value="applyAudioSettings"
+                    :disabled="connecting || autoConnecting"
                   />
                 </div>
                 <div class="audio-row">
@@ -1401,7 +1509,7 @@ onBeforeUnmount(() => {
                   />
                 </div>
                 <div class="audio-hint">
-                  默认关闭；打开后由浏览器播放虚拟机声音，会占用少量带宽。
+                  默认关闭；关闭时不建立音频通道、不传输声音数据。切换会短暂重连。
                 </div>
               </div>
             </n-popover>
@@ -1438,7 +1546,18 @@ onBeforeUnmount(() => {
           ref="stageWrap"
           class="window-body"
         >
-          <canvas ref="canvas" class="rdp-canvas" tabindex="0" @mouseenter="focusCanvas"></canvas>
+          <canvas ref="canvas" class="rdp-canvas" tabindex="0"></canvas>
+          <!-- 透明输入层：接收本地输入法的组合/候选，再把上屏文本通过
+               RDP Unicode 输入事件送进虚拟机。这样中文输入法才能正常工作。 -->
+          <textarea
+            ref="imeInput"
+            class="rdp-ime-input"
+            aria-label="远程桌面文本输入"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+          ></textarea>
 
           <div v-if="showCredentialOverlay" class="connect-overlay">
             <div class="connect-card">
@@ -1924,6 +2043,28 @@ onBeforeUnmount(() => {
   outline: none;
   background: #000;
   image-rendering: auto;
+}
+
+/* 透明输入层只用于接收本地输入法，不参与鼠标命中测试。
+   位置会在鼠标点击画布时更新到点击点，让候选框出现在附近。 */
+.rdp-ime-input {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  font-size: 16px;
+  color: transparent;
+  background: transparent;
+  caret-color: transparent;
 }
 
 .rdp-window.fullscreen .rdp-canvas,

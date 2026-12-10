@@ -39,10 +39,11 @@ export interface RdpAudioMessage {
 
 /**
  * 画质档位。
- * - high：32 位色 + 字体平滑 + 桌面合成，高分屏按设备像素渲染（局域网推荐）。
+ * - high：32 位色 + 字体平滑 + 桌面合成，高分屏最高按 150% 设备像素渲染。
+ * - ultra：同样的 32 位色和完整视觉效果，高分屏最高按 200% 渲染，最清晰但带宽最高。
  * - smooth：16 位色并关闭壁纸/动画等效果，优先保证弱网下的流畅度。
  */
-export type RdpQuality = "high" | "smooth";
+export type RdpQuality = "high" | "ultra" | "smooth";
 
 // MS-RDPBCGR 2.2.1.11.1.1.1 的 performanceFlags 位。
 const PERF_DISABLE_WALLPAPER = 0x01;
@@ -78,6 +79,11 @@ export interface RdpConnectOptions {
   height: number;
   /** 画质档位，默认 high。 */
   quality?: RdpQuality;
+  /**
+   * 是否协商远程音频通道。默认 false：不建立 RDPSND 通道，
+   * 虚拟机不会发送任何声音数据；需要声音时必须在连接前打开。
+   */
+  audio?: boolean;
   /**
    * 桌面缩放百分比（100–500）。高分屏下传入 125/150 时，
    * width/height 应使用设备像素尺寸，Windows 会按比例放大界面元素。
@@ -204,21 +210,22 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // 只作为中转授权的占位符。
   builder.authToken("hvvm-console");
   builder.desktopSize(new api.Backend.DesktopSize(options.width, options.height));
-  const quality: RdpQuality = options.quality === "smooth" ? "smooth" : "high";
+  const quality: RdpQuality =
+    options.quality === "smooth" ? "smooth" : options.quality === "ultra" ? "ultra" : "high";
   const desktopScale = Math.round(options.desktopScale ?? 100);
-  if (quality === "high" && desktopScale > 100) {
+  if (quality !== "smooth" && desktopScale > 100) {
     // 高分屏：width/height 是设备像素，缩放比例告诉 Windows 按同样比例
     // 放大界面元素，这样文字和图标是原生分辨率，不会先放大再被浏览器糊掉。
     builder.extension(api.desktopScaleFactor(Math.min(500, desktopScale)));
   }
   // 默认的 16 位色会把渐变压成色带，也无法启用 ClearType 字体平滑；
-  // 局域网 / 本机 Hyper-V 直接用 32 位色。
-  builder.extension(api.colorDepth(quality === "high" ? 32 : 16));
-  // 清晰档对齐 mstsc 的“局域网”体验：保留壁纸、窗口拖动和动画，
+  // 高清/超清使用 32 位色，流畅档用 16 位色省带宽。
+  builder.extension(api.colorDepth(quality === "smooth" ? 16 : 32));
+  // 高清/超清对齐 mstsc 的“局域网”体验：保留壁纸、窗口拖动和动画，
   // 同时启用字体平滑与桌面合成。流畅档关闭这些效果，节省带宽。
   builder.extension(
     api.performanceFlags(
-      quality === "high" ? QUALITY_PERFORMANCE_FLAGS : SMOOTH_PERFORMANCE_FLAGS
+      quality === "smooth" ? SMOOTH_PERFORMANCE_FLAGS : QUALITY_PERFORMANCE_FLAGS
     )
   );
   // 不要在 renderCanvas 之前改 canvas.width/height：WASM 渲染器初始化时会
@@ -235,7 +242,9 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   builder.extension(api.enableServerPointer(true));
   // 有 WebCodecs H.264 解码时优先使用 AVC420，降低位图和 PNG 解码的 CPU 占用。
   builder.extension(api.gfxH264(true));
-  if (options.onAudio) {
+  // 只有明确要求声音时才协商 RDPSND。关闭时虚拟机根本不会发送音频数据，
+  // 而不是收到后再在前端丢弃。
+  if (options.audio && options.onAudio) {
     builder.extension(api.audioPlayback((message: unknown) => {
       options.onAudio?.(message as RdpAudioMessage);
     }));
@@ -535,12 +544,37 @@ export function sendKeyCombo(handle: RdpSessionHandle | null, codes: number[]): 
   }
 }
 
+/** 把一段文本通过 RDP Unicode 键盘事件送进虚拟机。返回 false 表示服务器不支持。 */
+export function sendUnicodeText(handle: RdpSessionHandle | null, text: string): boolean {
+  if (!handle || !text) return false;
+  try {
+    if (!handle.session.supportsUnicodeKeyboardShortcuts()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const api = currentRdp();
+  const tx = new api.Backend.InputTransaction();
+  for (const char of Array.from(text)) {
+    tx.addEvent(api.Backend.DeviceEvent.unicodePressed(char));
+    tx.addEvent(api.Backend.DeviceEvent.unicodeReleased(char));
+  }
+  try {
+    handle.session.applyInputs(tx);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 把键盘鼠标事件绑定到画布，返回解绑函数。 */
 export function bindInput(
   canvas: HTMLCanvasElement,
   handle: () => RdpSessionHandle | null,
   forwardPaste?: () => boolean,
-  onLocalPaste?: () => void
+  onLocalPaste?: () => void,
+  imeInput?: HTMLTextAreaElement | null
 ): () => void {
   const api = currentRdp();
   const send = (event: RdpDeviceEvent) => {
@@ -555,6 +589,39 @@ export function bindInput(
     }
   };
 
+  // 有透明输入框时，键盘焦点放在它上面，本地输入法（中文/日文等）
+  // 才能正常弹出候选窗口；画布本身只负责鼠标和渲染。
+  const keyTarget: HTMLElement = imeInput ?? canvas;
+  let composing = false;
+  // Ctrl+V 会被页面自己的 paste 逻辑处理；抑制输入框随后产生的 input，
+  // 避免同一段文本既走粘贴又走 Unicode 输入。
+  let suppressInputUntil = 0;
+
+  const focusKeyTarget = (clientX?: number, clientY?: number) => {
+    if (imeInput) {
+      if (clientX !== undefined && clientY !== undefined) {
+        // 把输入框放到鼠标点击处，输入法候选框会出现在相近位置。
+        imeInput.style.left = `${Math.round(clientX)}px`;
+        imeInput.style.top = `${Math.round(clientY)}px`;
+      }
+      imeInput.focus({ preventScroll: true });
+      imeInput.value = "";
+    } else {
+      canvas.focus({ preventScroll: true });
+    }
+  };
+
+  const commitText = (text: string) => {
+    if (!text) return;
+    const active = handle();
+    if (!active) return;
+    if (sendUnicodeText(active, text)) return;
+    // 服务器不支持 Unicode 输入时退回剪贴板：先写远端剪贴板，再发 Ctrl+V。
+    void sendClipboardText(active, text).then((ok) => {
+      if (ok) sendPasteShortcut(active);
+    });
+  };
+
   const isPasteShortcut = (e: KeyboardEvent) =>
     e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
   // 拖入/发送文件后，虚拟机剪贴板里已经有文件列表，此时必须把 Ctrl+V
@@ -562,9 +629,13 @@ export function bindInput(
   let pasteForwardActive = false;
 
   const onKeyDown = (e: KeyboardEvent) => {
+    // 输入法组合期间（拼音候选阶段）不能把原始按键当扫描码发过去，
+    // 否则虚拟机会先收到一串字母，再收到上屏文本。
+    if (composing || e.isComposing || e.keyCode === 229) return;
     const scancode = SCANCODES[e.code];
     if (scancode === undefined) return;
     if (isPasteShortcut(e)) {
+      suppressInputUntil = performance.now() + 300;
       if (!forwardPaste?.()) {
         // 本机剪贴板里有内容时交给页面里的 paste 事件处理：
         // 这样可以拿到本机文件并走 CLIPRDR，也能在非 HTTPS 下可靠地粘贴文字。
@@ -590,6 +661,29 @@ export function bindInput(
     e.stopPropagation();
     send(api.Backend.DeviceEvent.keyReleased(scancode));
   };
+
+  const onCompositionStart = () => {
+    composing = true;
+    if (imeInput) imeInput.value = "";
+  };
+  const onCompositionEnd = (e: CompositionEvent) => {
+    composing = false;
+    const text = e.data || imeInput?.value || "";
+    if (imeInput) imeInput.value = "";
+    commitText(text);
+  };
+  const onInput = () => {
+    if (!imeInput || composing) return;
+    if (performance.now() < suppressInputUntil) {
+      imeInput.value = "";
+      return;
+    }
+    const text = imeInput.value;
+    if (!text) return;
+    imeInput.value = "";
+    commitText(text);
+  };
+
   // 高刷新率鼠标每秒可能产生上千个 mousemove，逐个跨 WASM 边界调用
   // applyInputs 会占满主线程，表现为桌面发卡。这里按动画帧合并，
   // 只把当帧最新的位置发给虚拟机。
@@ -613,7 +707,7 @@ export function bindInput(
   };
   const onMouseDown = (e: MouseEvent) => {
     e.preventDefault();
-    canvas.focus();
+    focusKeyTarget(e.clientX, e.clientY);
     send(api.Backend.DeviceEvent.mouseButtonPressed(e.button));
   };
   const onMouseUp = (e: MouseEvent) => {
@@ -635,32 +729,43 @@ export function bindInput(
     handle()?.releaseInputs();
   };
 
-  canvas.addEventListener("keydown", onKeyDown);
-  canvas.addEventListener("keyup", onKeyUp);
-  canvas.addEventListener("blur", onBlur);
+  keyTarget.addEventListener("keydown", onKeyDown);
+  keyTarget.addEventListener("keyup", onKeyUp);
+  keyTarget.addEventListener("blur", onBlur);
   canvas.addEventListener("mousemove", onMouseMove);
   canvas.addEventListener("mousedown", onMouseDown);
   canvas.addEventListener("mouseup", onMouseUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
+  if (imeInput) {
+    imeInput.addEventListener("compositionstart", onCompositionStart);
+    imeInput.addEventListener("compositionend", onCompositionEnd);
+    imeInput.addEventListener("input", onInput);
+  }
   // 逃逸键要能被浏览器收走，否则全屏后无法退出。
   canvas.tabIndex = 0;
 
   return () => {
-    canvas.removeEventListener("keydown", onKeyDown);
-    canvas.removeEventListener("keyup", onKeyUp);
-    canvas.removeEventListener("blur", onBlur);
+    keyTarget.removeEventListener("keydown", onKeyDown);
+    keyTarget.removeEventListener("keyup", onKeyUp);
+    keyTarget.removeEventListener("blur", onBlur);
     canvas.removeEventListener("mousemove", onMouseMove);
     canvas.removeEventListener("mousedown", onMouseDown);
     canvas.removeEventListener("mouseup", onMouseUp);
     canvas.removeEventListener("wheel", onWheel);
     canvas.removeEventListener("contextmenu", onContextMenu);
+    if (imeInput) {
+      imeInput.removeEventListener("compositionstart", onCompositionStart);
+      imeInput.removeEventListener("compositionend", onCompositionEnd);
+      imeInput.removeEventListener("input", onInput);
+    }
     if (moveFrame !== undefined) {
       cancelAnimationFrame(moveFrame);
       moveFrame = undefined;
     }
     pendingMove = null;
     pasteForwardActive = false;
+    composing = false;
   };
 }
 
