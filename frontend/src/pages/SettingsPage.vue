@@ -142,6 +142,17 @@ watch(
 );
 
 watch(
+  () => form.autoStart,
+  (enabled) => {
+    // 反向也互斥：如果用户主动打开“开机自启动”，就关掉“无需登录”的计划任务。
+    // 否则后端保存时仍会按 BootStart 把 AutoStart 强制清掉，用户会以为开关失效。
+    if (enabled && form.bootStart) {
+      form.bootStart = false;
+    }
+  }
+);
+
+watch(
   form,
   () => {
     if (!hydrated) return;
@@ -379,6 +390,9 @@ async function toggleServer() {
   const enabled = !webRunning.value;
   form.web.enabled = enabled;
   try {
+    // 先把设置页里尚未自动保存的改动（尤其是开机自启）写入，
+    // 避免旧快照在启动服务端时把它们覆盖掉。
+    await save(false);
     await app.setWebServerEnabled(enabled);
     message.success(enabled ? "网页服务端已启动" : "网页服务端已停止");
   } catch (err) {
@@ -821,6 +835,7 @@ onMounted(() => {
             <HelpTip>
               <p>开启后会把当前程序路径写入当前用户的 Windows 启动项。</p>
               <p>移动程序文件后需要重新保存一次设置，或关闭再开启此选项。</p>
+              <p>开启后会关闭“开机启动（无需登录）”，避免两个实例冲突。</p>
             </HelpTip>
           </template>
           <n-switch v-model:value="form.autoStart" />

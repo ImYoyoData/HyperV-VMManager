@@ -105,6 +105,29 @@ function readQuality(): QualityMode {
   }
 }
 
+const MAXIMIZED_KEY_PREFIX = "hvvm.rdp.maximized.";
+
+/** 每台虚拟机单独记住远程桌面窗口是否最大化过，下次打开默认最大化。 */
+function readMaximized(vmName: string): boolean {
+  try {
+    return localStorage.getItem(MAXIMIZED_KEY_PREFIX + vmName) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function persistMaximized(vmName: string, value: boolean): void {
+  try {
+    if (value) {
+      localStorage.setItem(MAXIMIZED_KEY_PREFIX + vmName, "1");
+    } else {
+      localStorage.removeItem(MAXIMIZED_KEY_PREFIX + vmName);
+    }
+  } catch {
+    // 隐私模式下 localStorage 可能不可用。
+  }
+}
+
 const audioEnabled = ref(readAudioEnabled());
 const audioVolume = ref(readAudioVolume());
 // 默认自动：连接时按实测网络延迟推荐流畅/高清/超清。
@@ -123,7 +146,7 @@ const width = ref(props.initial.width);
 const height = ref(props.initial.height);
 const minimized = computed(() => props.minimized);
 const pageHidden = ref(typeof document !== "undefined" && document.visibilityState === "hidden");
-const maximized = ref(false);
+const maximized = ref(readMaximized(props.vm.name));
 const isFullscreen = ref(false);
 const dragOver = ref(false);
 
@@ -169,6 +192,10 @@ let session: RdpSessionHandle | null = null;
 // 本次会话是否已经协商了远程音频通道。声音开关变化时需要重连才能
 // 建立/移除 RDPSND 通道；关闭时不应让虚拟机继续发送音频数据。
 let audioNegotiated = false;
+// 最近一次发给服务器的目标分辨率（像素尺寸@缩放百分比）。
+// ResizeObserver 在最小化恢复、返回窗口时可能以相同尺寸再次触发，
+// 重复发送 session.resize 会让远端重新切换分辨率，屏幕闪一下。
+let lastResizeKey = "";
 let unbindInput: (() => void) | null = null;
 // 拖入/发送文件后，虚拟机剪贴板里是文件列表：下一次 Ctrl+V 要原样送进虚拟机，
 // 而不是被页面的本机剪贴板粘贴逻辑吞掉。
@@ -449,6 +476,12 @@ async function connect() {
     connectError.value = "";
     statusText.value = "已连接";
     audioNegotiated = audioEnabled.value;
+    // 如果服务器协商出来的尺寸就是请求值，首帧后的 ResizeObserver /
+    // 补发 resize 都不需要再发一次，避免连接完成时屏幕闪一下。
+    lastResizeKey =
+      handle.desktopWidth === size.width && handle.desktopHeight === size.height
+        ? `${size.width}x${size.height}@${size.scale}`
+        : "";
     // 记住本次实际使用的密码，供“重新连接”和切换画质时复用。
     lastPassword.value = pwd;
     emit("connected", watchName.value);
@@ -478,6 +511,7 @@ async function connect() {
         connected.value = false;
         session = null;
         audioNegotiated = false;
+        lastResizeKey = "";
         unbindInput?.();
         unbindInput = null;
         stopClipboardSync();
@@ -636,6 +670,7 @@ function disconnect() {
   showComboPanel.value = false;
   winComboArmed.value = false;
   audioNegotiated = false;
+  lastResizeKey = "";
   stopClipboardSync();
   stopLatencyPolling();
   statusText.value = "已断开";
@@ -680,6 +715,11 @@ function resizeRemote() {
   resizeTimer = setTimeout(() => {
     if (!session || !firstFrame.value) return;
     const size = stageSize();
+    const key = `${size.width}x${size.height}@${size.scale}`;
+    // 尺寸和缩放都没变时不要重复请求远端切换分辨率。最小化恢复、
+    // 返回窗口、ResizeObserver 抖动都可能以相同尺寸触发这里，重发会让屏幕闪。
+    if (key === lastResizeKey) return;
+    lastResizeKey = key;
     // 只让 WASM 客户端处理分辨率变化；不要再手动改 canvas.width/height，
     // 那样会清空画布，静态桌面会变成一片黑屏。
     session.resize(size.width, size.height, size.scale);
@@ -716,6 +756,8 @@ async function toggleFullscreen() {
 
 function toggleMaximize() {
   maximized.value = !maximized.value;
+  // 按虚拟机记住最大化偏好，下次再打开/连接这台虚拟机时默认最大化。
+  persistMaximized(watchName.value, maximized.value);
   if (maximized.value && minimized.value) emit("restore");
   // 最大化/还原后按窗口实际尺寸调整远端分辨率；窗口布局需要一帧稳定。
   void nextTick(resizeRemote);

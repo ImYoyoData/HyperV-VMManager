@@ -109,6 +109,9 @@ export interface RdpFileDescriptor {
 
 export interface RdpSessionHandle {
   session: RdpSession;
+  /** 远端实际协商的桌面像素尺寸，用于判断是否需要再次发送 resize。 */
+  desktopWidth: number;
+  desktopHeight: number;
   close(): void;
   releaseInputs(): void;
   resize(width: number, height: number, scaleFactor?: number): void;
@@ -372,9 +375,13 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   // RDP 服务器协商后的桌面尺寸不一定等于请求值（虚拟机可能不允许动态分辨率）。
   // WASM 渲染器按 canvas 的内部像素尺寸绘制，尺寸不一致时会整屏黑掉，
   // 所以连接成功后按远端返回的桌面尺寸校准一次，且必须在首帧渲染前完成。
+  let negotiatedWidth = options.width;
+  let negotiatedHeight = options.height;
   try {
     const desktop = session.desktopSize();
     if (desktop && desktop.width > 0 && desktop.height > 0) {
+      negotiatedWidth = desktop.width;
+      negotiatedHeight = desktop.height;
       canvas.width = desktop.width;
       canvas.height = desktop.height;
     }
@@ -385,6 +392,8 @@ export async function connectRdp(options: RdpConnectOptions): Promise<RdpSession
   onStatus?.("已连接");
   return {
     session,
+    desktopWidth: negotiatedWidth,
+    desktopHeight: negotiatedHeight,
     close() {
       try {
         session.shutdown();

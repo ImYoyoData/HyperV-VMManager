@@ -121,12 +121,22 @@ export const useAppStore = defineStore("app", {
     },
     /** 启动或停止内置网页服务端；桌面端和网页端共用同一套任务队列。 */
     async setWebServerEnabled(enabled: boolean): Promise<Settings> {
-      if (!this.settings) {
+      // 先向服务端读最新设置再只改 web.enabled。不能直接用本地缓存的
+      // this.settings：设置页里的“开机自启动”等改动可能还没自动保存，
+      // 旧快照会在启动/停止服务端时把刚改的值覆盖回去。
+      let base = this.settings;
+      try {
+        const latest = await HyperVService.GetSettings();
+        if (latest) base = latest;
+      } catch {
+        // 读取失败时退回本地缓存
+      }
+      if (!base) {
         throw new Error("设置尚未加载");
       }
       const value: Settings = {
-        ...this.settings,
-        web: { ...this.settings.web, enabled },
+        ...base,
+        web: { ...base.web, enabled },
       };
       const saved = await this.saveSettings(value);
       // 服务端重启是延迟执行的，等监听状态稳定后再刷新一次。
